@@ -131,6 +131,7 @@ internal static class AvaloniaThemeResources
         DrawingColor controlDark = ResolveSystemColor(settings, KnownColor.ControlDark);
         DrawingColor controlLight = ResolveSystemColor(settings, KnownColor.ControlLight);
         DrawingColor dialogControlsBackground = controlLight.MakeDarkerBy(-0.04);
+        DrawingColor dialogFooterDivider = controlLight.MakeDarkerBy(0.04);
         DrawingColor readOnlyTextInputBackground = isDark
             ? ResolveSystemColor(settings, KnownColor.ControlDarkDark)
             : control;
@@ -270,6 +271,7 @@ internal static class AvaloniaThemeResources
         SetBrush(resources, "GitExtensionsCommitEditorBackgroundBrush", commitEditorBackground);
         SetBrush(resources, "GitExtensionsTextInputBackgroundBrush", textInputBackground);
         SetBrush(resources, "GitExtensionsDialogControlsBackgroundBrush", dialogControlsBackground);
+        SetBrush(resources, "GitExtensionsDialogFooterDividerBrush", dialogFooterDivider);
         SetBrush(resources, "GitExtensionsReadOnlyTextInputBackgroundBrush", readOnlyTextInputBackground);
 
         // These source consumers use raw SystemColors/SystemBrushes, unlike the
@@ -279,6 +281,7 @@ internal static class AvaloniaThemeResources
         SetBrush(resources, "GitExtensionsNativeTreeSearchForegroundBrush", ResolveNativeSystemColor(isDark, KnownColor.InfoText));
         SetBrush(resources, "GitExtensionsNativeTreeDefaultBackgroundBrush", ResolveNativeSystemColor(isDark, KnownColor.Window));
         SetBrush(resources, "GitExtensionsNativeDisabledGutterBackgroundBrush", ResolveNativeSystemColor(isDark, KnownColor.InactiveBorder));
+        SetBrush(resources, "GitExtensionsNativeGrayTextBrush", ResolveNativeSystemColor(isDark, KnownColor.GrayText));
         SetBrush(resources, "GitExtensionsCleanupPreviewBackgroundBrush", isDark ? controlLight : control);
         SetBrush(resources, "GitExtensionsDataGridViewGridLineBrush", dataGridViewGridLine);
         SetBrush(resources, "GitExtensionsNativeGroupBoxBorderBrush", nativeGroupBoxBorder);
@@ -456,6 +459,12 @@ internal static class AvaloniaThemeResources
         SetBrush(resources, "GitExtensionsCommitSummaryBranchesForegroundBrush", commitSummaryBranches.GetTextColor());
         SetBrush(resources, "GitExtensionsDiffEditorBackgroundBrush", editor);
         SetBrush(resources, "GitExtensionsDiffTextBrush", windowText);
+
+        // AvaloniaEdit shares one native brush for spaces, tabs and line endings.
+        SetBrush(resources, "GitExtensionsEditorWhitespaceBrush", isDark
+            ? ResolveNativeSystemColor(isDark, KnownColor.ControlDarkDark)
+            : DrawingColor.FromArgb(0xB6, 0xB6, 0xC0));
+
         SetBrush(resources, "GitExtensionsDiffLineNumberBackgroundBrush", ResolveAppColor(settings, AppColor.LineNumberBackground));
         SetBrush(resources, "GitExtensionsDiffLineNumberBrush", grayText);
         SetBrush(resources, "GitExtensionsDiffLineNumberSelectedBrush", windowText);

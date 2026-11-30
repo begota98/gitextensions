@@ -1,4 +1,5 @@
 using Avalonia.Controls;
+using Avalonia.Input;
 using Avalonia.Interactivity;
 using GitExtensions.Extensibility.Git;
 using GitExtUtils;
@@ -51,8 +52,9 @@ public sealed partial class FormEditor : GitModuleForm
         get => _hasChanges;
         set
         {
-            _hasChanges = value;
-            toolStripSaveButton.IsEnabled = value;
+            // Avalonia can receive text input while its deferred file view shows the unnamed placeholder.
+            _hasChanges = value && fileViewer.HasFileName;
+            toolStripSaveButton.IsEnabled = _hasChanges;
         }
     }
 
@@ -66,7 +68,14 @@ public sealed partial class FormEditor : GitModuleForm
         fileViewer.TextLoaded += (_, _) => HasChanges = false;
 
         // Avalonia's tunnel runs the source form commands before FileViewer handles editor keys.
-        AddHandler(KeyDownEvent, (_, e) => e.Handled = ProcessCmdKey(KeysMapper.ToKeys(e)), RoutingStrategies.Tunnel);
+        AddHandler(KeyDownEvent, (_, e) =>
+        {
+            WinFormsShims.Keys keyData = KeysMapper.ToKeys(e);
+            if (keyData == WinFormsShims.Keys.Escape || keyData == (WinFormsShims.Keys.Control | WinFormsShims.Keys.S))
+            {
+                e.Handled = ProcessCmdKey(e.Key, e.KeyModifiers);
+            }
+        }, RoutingStrategies.Tunnel);
     }
 
     private void OpenFile(string fileName, int? line = null)
@@ -94,12 +103,16 @@ public sealed partial class FormEditor : GitModuleForm
 
     protected override void OnClosing(WindowClosingEventArgs e)
     {
+        FormEditor_FormClosing(this, e);
+        base.OnClosing(e);
+    }
+
+    private void FormEditor_FormClosing(object sender, WindowClosingEventArgs e)
+    {
         if (!ConfirmClose())
         {
             e.Cancel = true;
         }
-
-        base.OnClosing(e);
     }
 
     private bool ConfirmClose()
@@ -166,7 +179,7 @@ public sealed partial class FormEditor : GitModuleForm
 
     private void SaveChanges()
     {
-        if (!string.IsNullOrEmpty(_fileName))
+        if (HasChanges && !string.IsNullOrEmpty(_fileName))
         {
             if (fileViewer.FilePreamble is null || Module.FilesEncoding.GetPreamble().SequenceEqual(fileViewer.FilePreamble))
             {
@@ -193,8 +206,9 @@ public sealed partial class FormEditor : GitModuleForm
         return base.ProcessHotkey(keyData);
     }
 
-    private bool ProcessCmdKey(WinFormsShims.Keys keyData)
+    protected override bool ProcessCmdKey(Key key, KeyModifiers keyModifiers)
     {
+        WinFormsShims.Keys keyData = KeysMapper.ToKeys(key, keyModifiers);
         switch (keyData)
         {
             case WinFormsShims.Keys.Escape:
@@ -203,7 +217,7 @@ public sealed partial class FormEditor : GitModuleForm
             case WinFormsShims.Keys.Control | WinFormsShims.Keys.S:
                 return ProcessHotkey(keyData);
             default:
-                return false;
+                return base.ProcessCmdKey(key, keyModifiers);
         }
     }
 
@@ -222,20 +236,6 @@ public sealed partial class FormEditor : GitModuleForm
 
         public bool HasChanges => _formEditor.HasChanges;
 
-        public bool IsSaveEnabled => _formEditor.toolStripSaveButton.IsEnabled;
-
-        public bool IsWarningVisible => _formEditor.panelMessage.IsVisible;
-
-        public bool ConfirmClose() => _formEditor.ConfirmClose();
-
         public void SaveChanges() => _formEditor.SaveChanges();
-
-        public void LoadText(string fileName, string text, bool hasChanges)
-        {
-            _formEditor.Text = fileName;
-            _formEditor.fileViewer.ViewText(fileName, text);
-            _formEditor.fileViewer.IsReadOnly = false;
-            _formEditor.HasChanges = hasChanges;
-        }
     }
 }

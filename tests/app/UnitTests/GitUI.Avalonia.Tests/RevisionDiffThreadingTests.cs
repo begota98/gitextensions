@@ -111,11 +111,38 @@ public sealed class RevisionDiffThreadingTests
     }
 
     [AvaloniaTest]
+    public async Task SelectFileOrFolder_should_show_the_file_when_an_unborn_checkout_cannot_be_blamed()
+    {
+        using GitModuleTestHelper empty = new("revision-diff-unborn");
+        string file = empty.CreateRepoFile("folder", "first.txt", FirstContents);
+        empty.Module.GitExecutable.RunCommand(new GitArgumentBuilder("add") { "--", FirstFile }).Should().BeTrue();
+        File.WriteAllText(file, "changed after staging\n");
+        ObjectId currentCheckout = empty.Module.GetCurrentCheckout();
+        currentCheckout.IsZero.Should().BeTrue();
+        GitRevision index = new(ObjectId.IndexId) { ParentIds = [] };
+        RevisionDiffControl control = CreateControl(fileTreeMode: false, selectedRevisions: [index], module: empty.Module, currentCheckout: currentCheckout);
+        RevisionDiffControlTestSupport.Accessor accessor = control.GetAvaloniaTestAccessor();
+        accessor.DiffFiles.SetDiffs(
+            [new FileStatusWithDescription(null, index, "staged files", [new GitItemStatus(FirstFile) { IsNew = true, IsTracked = true }])],
+            isFileTreeMode: false);
+
+        control.SelectFileOrFolder(() => { }, RelativePath.From(FirstFile), requestBlame: true);
+        await JoinAsync(control);
+
+        _exceptions.Should().BeEmpty();
+        accessor.DiffFiles.tsmiBlame.IsChecked.Should().BeTrue();
+        accessor.DiffFiles.SelectedItem!.Item.Name.Should().Be(FirstFile);
+        accessor.BlameControl.IsVisible.Should().BeFalse();
+        accessor.DiffText.IsVisible.Should().BeTrue();
+        accessor.DiffText.GetText().Should().Contain("changed first").And.NotContain("changed after staging");
+    }
+
+    [AvaloniaTest]
     public async Task SelectFileOrFolder_should_render_selected_file_after_background_dispatch([Values] bool fileTreeMode)
     {
         RevisionDiffControl control = CreateControl(fileTreeMode);
         SeedFiles(control, fileTreeMode);
-        RevisionDiffControl.TestAccessor accessor = control.GetTestAccessor();
+        RevisionDiffControlTestSupport.Accessor accessor = control.GetAvaloniaTestAccessor();
         accessor.DiffFiles.tsmiBlame.IsChecked.Should().BeFalse();
 
         control.SelectFileOrFolder(() => { }, RelativePath.From(FirstFile));
@@ -125,7 +152,7 @@ public sealed class RevisionDiffThreadingTests
         accessor.DiffFiles.SelectedItem.Should().NotBeNull();
         accessor.DiffFiles.SelectedItem!.Item.Name.Should().Be(FirstFile);
         accessor.DiffText.GetText().Should().Contain("changed first");
-        accessor.DiffText.GetTestAccessor().ViewMode.Should().Be(fileTreeMode ? ViewMode.Text : ViewMode.Diff);
+        accessor.DiffText.GetAvaloniaTestAccessor().ViewMode.Should().Be(fileTreeMode ? ViewMode.Text : ViewMode.Diff);
         accessor.DiffText.IsVisible.Should().BeTrue();
         accessor.BlameControl.IsVisible.Should().BeFalse();
 
@@ -142,7 +169,7 @@ public sealed class RevisionDiffThreadingTests
     {
         RevisionDiffControl control = CreateControl(fileTreeMode: true);
         SeedFiles(control, fileTreeMode: true);
-        RevisionDiffControl.TestAccessor accessor = control.GetTestAccessor();
+        RevisionDiffControlTestSupport.Accessor accessor = control.GetAvaloniaTestAccessor();
 
         control.SelectFileOrFolder(() => { }, RelativePath.From("folder"));
         await JoinAsync(control);
@@ -159,7 +186,7 @@ public sealed class RevisionDiffThreadingTests
     {
         RevisionDiffControl control = CreateControl(fileTreeMode);
         SeedFiles(control, fileTreeMode);
-        RevisionDiffControl.TestAccessor accessor = control.GetTestAccessor();
+        RevisionDiffControlTestSupport.Accessor accessor = control.GetAvaloniaTestAccessor();
 
         control.SelectFileOrFolder(() => { }, RelativePath.From(FirstFile), requestBlame: true);
         await JoinAsync(control);
@@ -182,7 +209,7 @@ public sealed class RevisionDiffThreadingTests
     {
         RevisionDiffControl control = CreateControl(fileTreeMode);
         SeedFiles(control, fileTreeMode);
-        RevisionDiffControl.TestAccessor accessor = control.GetTestAccessor();
+        RevisionDiffControlTestSupport.Accessor accessor = control.GetAvaloniaTestAccessor();
         accessor.DiffFiles.SelectFileOrFolder(RelativePath.From(FirstFile), notify: false).Should().BeTrue();
         accessor.DiffFiles.tsmiBlame.IsChecked = blame;
         bool enteredOnWorker = false;
@@ -208,7 +235,7 @@ public sealed class RevisionDiffThreadingTests
     {
         RevisionDiffControl control = CreateControl(fileTreeMode: false);
         SeedFiles(control, fileTreeMode: false);
-        RevisionDiffControl.TestAccessor accessor = control.GetTestAccessor();
+        RevisionDiffControlTestSupport.Accessor accessor = control.GetAvaloniaTestAccessor();
         control.SelectFileOrFolder(() => { }, RelativePath.From(FirstFile));
         await JoinAsync(control);
         accessor.DiffText.GetText().Should().Contain("changed first");
@@ -306,7 +333,7 @@ public sealed class RevisionDiffThreadingTests
     public async Task DisplayDiffTab_should_select_and_render_real_calculated_changes_on_the_owner_thread()
     {
         RevisionDiffControl control = CreateControl(fileTreeMode: false);
-        RevisionDiffControl.TestAccessor accessor = control.GetTestAccessor();
+        RevisionDiffControlTestSupport.Accessor accessor = control.GetAvaloniaTestAccessor();
 
         TaskCompletionSource selectionChanged = new(TaskCreationOptions.RunContinuationsAsynchronously);
         EventHandler selectionChangedHandler = (_, _) =>
@@ -335,7 +362,7 @@ public sealed class RevisionDiffThreadingTests
         accessor.DiffFiles.AllItems.Should().HaveCount(2);
         accessor.DiffFiles.SelectedItems.Should().ContainSingle();
         accessor.DiffText.GetText().Should().Contain("+changed");
-        accessor.DiffText.GetTestAccessor().ViewMode.Should().Be(ViewMode.Diff);
+        accessor.DiffText.GetAvaloniaTestAccessor().ViewMode.Should().Be(ViewMode.Diff);
     }
 
     [AvaloniaTest]
@@ -343,7 +370,7 @@ public sealed class RevisionDiffThreadingTests
     {
         GitRevision workingTree = new(ObjectId.WorkTreeId) { ParentIds = [_head.ObjectId] };
         RevisionDiffControl control = CreateControl(fileTreeMode: false, selectedRevisions: [workingTree]);
-        RevisionDiffControl.TestAccessor accessor = control.GetTestAccessor();
+        RevisionDiffControlTestSupport.Accessor accessor = control.GetAvaloniaTestAccessor();
         _repository.CreateRepoFile("folder", "first.txt", "worktree first\n");
         control.DisplayDiffTab([workingTree]);
         await JoinAsync(control);
@@ -431,7 +458,7 @@ public sealed class RevisionDiffThreadingTests
     {
         RevisionDiffControl control = CreateControl(fileTreeMode: false);
         SeedFiles(control, fileTreeMode: false);
-        RevisionDiffControl.TestAccessor accessor = control.GetTestAccessor();
+        RevisionDiffControlTestSupport.Accessor accessor = control.GetAvaloniaTestAccessor();
         accessor.DiffFiles.SelectFileOrFolder(RelativePath.From(FirstFile), notify: false).Should().BeTrue();
         accessor.ShowSelectedFile();
 
@@ -448,7 +475,7 @@ public sealed class RevisionDiffThreadingTests
     public void ViewPatchAsync_should_finish_during_a_synchronous_owner_join()
     {
         RevisionDiffControl control = CreateControl(fileTreeMode: false);
-        RevisionDiffControl.TestAccessor accessor = control.GetTestAccessor();
+        RevisionDiffControlTestSupport.Accessor accessor = control.GetAvaloniaTestAccessor();
         FileStatusItem item = CreateFileItem(FirstFile);
         bool startedOnWorker = false;
         bool completed = false;
@@ -475,7 +502,11 @@ public sealed class RevisionDiffThreadingTests
     private void Application_ThreadException(object? sender, ThreadExceptionEventArgs e)
         => _exceptions.Enqueue(e.Exception);
 
-    private RevisionDiffControl CreateControl(bool fileTreeMode, IReadOnlyList<GitRevision>? selectedRevisions = null, IGitModule? module = null)
+    private RevisionDiffControl CreateControl(
+        bool fileTreeMode,
+        IReadOnlyList<GitRevision>? selectedRevisions = null,
+        IGitModule? module = null,
+        ObjectId? currentCheckout = null)
     {
         GitUICommands commands = new(_serviceContainer, module ?? _repository.Module);
         IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
@@ -490,7 +521,7 @@ public sealed class RevisionDiffThreadingTests
         }
 
         IRevisionGridInfo grid = Substitute.For<IRevisionGridInfo>();
-        grid.CurrentCheckout.Returns(_head.ObjectId);
+        grid.CurrentCheckout.Returns(currentCheckout ?? _head.ObjectId);
         grid.GetActualRevision(_head.ObjectId).Returns(_head);
         grid.GetActualRevision(Arg.Any<GitRevision>()).Returns(call => call.Arg<GitRevision>());
         grid.GetRevision(_head.ObjectId).Returns(_head);
@@ -501,7 +532,7 @@ public sealed class RevisionDiffThreadingTests
         control.GetTestAccessor().DiffFiles.SelectFirstItemOnSetItems = false;
         control.GetTestAccessor().DiffFiles.UICommandsSource = source;
         control.GetTestAccessor().DiffText.UICommandsSource = source;
-        control.GetTestAccessor().BlameControl.UICommandsSource = source;
+        control.GetAvaloniaTestAccessor().BlameControl.UICommandsSource = source;
         Window owner = new() { Width = 800, Height = 600, Content = control };
         _windows.Add(owner);
         owner.Show();
@@ -519,7 +550,7 @@ public sealed class RevisionDiffThreadingTests
     private async Task JoinAsync(RevisionDiffControl control)
     {
         using CancellationTokenSource cancellation = new(TimeSpan.FromSeconds(10));
-        await control.GetTestAccessor().TaskManager.JoinPendingOperationsAsync(cancellation.Token);
+        await control.GetAvaloniaTestAccessor().TaskManager.JoinPendingOperationsAsync(cancellation.Token);
         cancellation.IsCancellationRequested.Should().BeFalse("the real control's background operation must complete");
         Dispatcher.UIThread.VerifyAccess();
     }

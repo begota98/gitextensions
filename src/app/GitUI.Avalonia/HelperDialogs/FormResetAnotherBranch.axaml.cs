@@ -49,13 +49,7 @@ public partial class FormResetAnotherBranch : GitModuleForm
         Branches.DropDownClosed += Validate;
         Branches.GotFocus += Validate;
         Branches.KeyUp += Branches_KeyUp;
-        Branches.PropertyChanged += (sender, args) =>
-        {
-            if (args.Property == ComboBox.TextProperty)
-            {
-                Validate(sender, EventArgs.Empty);
-            }
-        };
+        Branches.TextChanged += Validate;
 
         InitializeComplete();
 
@@ -63,6 +57,14 @@ public partial class FormResetAnotherBranch : GitModuleForm
         cbxCheckoutBranch.IsCheckedChanged += (s, e) => AppSettings.CheckoutOtherBranchAfterReset.Value = cbxCheckoutBranch.IsChecked == true;
 
         Ok.IsEnabled = false;
+    }
+
+    private void Application_Idle(object? sender, EventArgs e)
+    {
+        if (IsVisible && Branches.Text?.Length is null or 0)
+        {
+            Branches.IsDropDownOpen = true;
+        }
     }
 
     private void InitLocalBranchesWithoutCurrent()
@@ -93,7 +95,11 @@ public partial class FormResetAnotherBranch : GitModuleForm
     protected override void OnRuntimeLoad(EventArgs e)
     {
         base.OnRuntimeLoad(e);
+        FormResetAnotherBranch_Load(this, e);
+    }
 
+    private void FormResetAnotherBranch_Load(object sender, EventArgs e)
+    {
         InitLocalBranchesWithoutCurrent();
 
         // WinForms bound the ComboBox items with DisplayMember=Name; the Avalonia editable combo
@@ -103,13 +109,7 @@ public partial class FormResetAnotherBranch : GitModuleForm
         commitSummaryUserControl.Revision = _revision;
 
         // WinForms opened the drop-down from the first Application.Idle when no default was set.
-        Dispatcher.UIThread.Post(() =>
-        {
-            if (Branches.Text?.Length is null or 0)
-            {
-                Branches.IsDropDownOpen = true;
-            }
-        });
+        Dispatcher.UIThread.Post(() => Application_Idle(this, EventArgs.Empty), DispatcherPriority.ApplicationIdle);
     }
 
     private void Ok_Click(object? sender, EventArgs e)
@@ -121,7 +121,26 @@ public partial class FormResetAnotherBranch : GitModuleForm
             return;
         }
 
-        ArgumentString command = Commands.UpdateRef(gitRefToReset.CompleteName, _revision.ObjectId);
+        // Git update-ref bypasses the checkout protection of git branch.
+        GitWorktree? checkout;
+        try
+        {
+            checkout = Module.GetWorktrees().FirstOrDefault(worktree => worktree.Branch == gitRefToReset.LocalName);
+        }
+        catch (Exception ex)
+        {
+            MessageBoxes.ShowError(this, ex.Message, TranslatedStrings.Error);
+            return;
+        }
+
+        if (checkout is not null)
+        {
+            MessageBoxes.ShowError(this, $"Branch '{gitRefToReset.LocalName}' is checked out in '{checkout.Path}'.", TranslatedStrings.Error);
+            return;
+        }
+
+        // Git checks the displayed old object when acquiring the reference lock.
+        ArgumentString command = $"{Commands.UpdateRef(gitRefToReset.CompleteName, _revision.ObjectId)} {gitRefToReset.ObjectId}";
         bool success = FormProcess.ShowDialog(this, UICommands, arguments: command, Module.WorkingDir, input: null, useDialogSettings: true);
         if (success)
         {
@@ -131,12 +150,16 @@ public partial class FormResetAnotherBranch : GitModuleForm
             }
 
             UICommands.RepoChangedNotifier.Notify();
+
+            // The revision grid checks the explicit modal result against OK.
+            DialogResult = WinFormsShims.DialogResult.OK;
             Close();
         }
     }
 
     private void Cancel_Click(object? sender, EventArgs e)
     {
+        DialogResult = WinFormsShims.DialogResult.Cancel;
         Close();
     }
 
@@ -211,19 +234,5 @@ public partial class FormResetAnotherBranch : GitModuleForm
         {
             control.ClearValue(TemplatedControl.BackgroundProperty);
         }
-    }
-
-    internal TestAccessor GetTestAccessor() => new(this);
-
-    internal readonly struct TestAccessor(FormResetAnotherBranch form)
-    {
-        public ComboBox Branches => form.Branches;
-        public Button Ok => form.Ok;
-        public Button Cancel => form.Cancel;
-        public CheckBox ForceReset => form.ForceReset;
-        public CheckBox CheckoutBranch => form.cbxCheckoutBranch;
-        public GitRevision? SummaryRevision => form.commitSummaryUserControl.Revision;
-
-        public void Load() => form.OnRuntimeLoad(EventArgs.Empty);
     }
 }

@@ -1,4 +1,4 @@
-﻿using System.Reflection;
+using System.Reflection;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless;
@@ -9,10 +9,13 @@ using Avalonia.Styling;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using AwesomeAssertions.Execution;
+using CommonTestUtils;
 using GitCommands;
 using GitCommands.Git;
 using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
+using GitExtensions.Extensibility.Translations;
+using GitExtUtils;
 using GitUI;
 using GitUI.CommandsDialogs;
 using GitUI.Editor;
@@ -20,6 +23,7 @@ using GitUI.Editor.Diff;
 using GitUIPluginInterfaces;
 using Microsoft.VisualStudio.Threading;
 using NSubstitute;
+using ResourceManager;
 using WinFormsShims = GitExtensions.Shims.WinForms;
 
 namespace GitExtensionsTests;
@@ -39,6 +43,63 @@ public sealed class DiffPatchDialogTests
         _messageBoxes = new StubMessageBoxHost();
         WinFormsShims.ShimHost.FolderPicker = _folderPicker;
         WinFormsShims.ShimHost.MessageBoxHost = _messageBoxes;
+    }
+
+    [AvaloniaTest]
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public async Task FormDiff_Dispose_should_release_the_editor_and_native_window(bool shown, bool closed)
+    {
+        (IGitUICommands commands, _) = CreateCommands();
+        ObjectId head = ObjectId.Parse(new string('a', 40));
+        FormDiff form = new(commands, head, head, "BASE", "Compare");
+        FileViewer viewer = form.FindControl<FileViewer>("DiffText")!;
+        try
+        {
+            if (shown)
+            {
+                form.Show();
+                Dispatcher.UIThread.RunJobs();
+            }
+
+            if (closed)
+            {
+                form.Close();
+            }
+
+            int closingCalls = 0;
+            form.Closing += (_, e) =>
+            {
+                closingCalls++;
+                e.Cancel = true;
+            };
+            IDisposable owned = form;
+            owned.Dispose();
+            owned.Dispose();
+
+            Func<Task> view = () => viewer.ViewTextAsync("file.txt", "post-disposal");
+            await view.Should().ThrowAsync<ObjectDisposedException>();
+            form.PlatformImpl.Should().BeNull();
+            closingCalls.Should().Be(0);
+        }
+        finally
+        {
+            form.PlatformImpl?.Dispose();
+        }
+    }
+
+    [AvaloniaTest]
+    public void FormDiff_should_emit_the_original_file_tree_menu_translation()
+    {
+        using TranslationTestScope translationScope = new("");
+        using FormDiff form = new();
+        ITranslation translation = Substitute.For<ITranslation>();
+
+        form.AddTranslationItems(translation);
+
+        translation.Received(1).AddTranslationItem(
+            nameof(FormDiff), "diffShowInFileTreeToolStripMenuItem", "Text", "Show in File tree");
     }
 
     [AvaloniaTest]
@@ -300,7 +361,7 @@ public sealed class DiffPatchDialogTests
     public void Diff_designer_instance_should_ignore_runtime_only_merge_base_changes()
     {
         FormDiff form = new();
-        FormDiff.TestAccessor accessor = form.GetTestAccessor();
+        WorkflowViewTestSupport.DiffAccessor accessor = form.GetDiffTestAccessor();
 
         Action toggle = () => accessor.CompareToMergeBase.IsChecked = true;
 
@@ -312,7 +373,7 @@ public sealed class DiffPatchDialogTests
     {
         (IGitUICommands commands, _) = CreateCommands();
         FormCompareToBranch form = new(commands, ObjectId.Parse("2222222222222222222222222222222222222222"));
-        FormCompareToBranch.TestAccessor accessor = form.GetTestAccessor();
+        WorkflowViewTestSupport.CompareAccessor accessor = form.GetTestAccessor();
         accessor.BranchSelector.GetTestAccessor().Branches.Text = "feature/parity";
 
         accessor.Compare.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -326,7 +387,7 @@ public sealed class DiffPatchDialogTests
     {
         (IGitUICommands commands, _) = CreateCommands();
         FormCompareToBranch form = new(commands, ObjectId.Parse("2222222222222222222222222222222222222222"));
-        FormCompareToBranch.TestAccessor accessor = form.GetTestAccessor();
+        WorkflowViewTestSupport.CompareAccessor accessor = form.GetTestAccessor();
         accessor.BranchSelector.GetTestAccessor().Branches.Text = "   ";
 
         accessor.Compare.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -350,7 +411,7 @@ public sealed class DiffPatchDialogTests
         module.GetCurrentCheckout().Returns(currentCheckout);
         module.GetCommitCountString(expectedCommit, "origin/main").Returns("1 ahead, 2 behind");
         FormCompareToBranch form = new(commands, useCurrentCheckout ? default : selectedCommit);
-        FormCompareToBranch.TestAccessor accessor = form.GetTestAccessor();
+        WorkflowViewTestSupport.CompareAccessor accessor = form.GetTestAccessor();
 
         accessor.BranchSelector.GetTestAccessor().Branches.SelectedItem = "origin/main";
         await WaitUntilAsync(() => accessor.BranchSelector.GetTestAccessor().Changes.Text == "1 ahead, 2 behind");
@@ -365,7 +426,7 @@ public sealed class DiffPatchDialogTests
     {
         using FormDiff form = new() { RequestedThemeVariant = dark ? ThemeVariant.Dark : ThemeVariant.Light };
         form.Resources["GitExtensionsWindowBackgroundBrush"] = new SolidColorBrush(Colors.Magenta);
-        FileViewer viewer = form.GetTestAccessor().DiffText;
+        FileViewer viewer = form.GetDiffTestAccessor().DiffText;
         FileViewerInternal editor = viewer.FindControl<FileViewerInternal>("internalFileViewer")!;
         try
         {
@@ -410,7 +471,7 @@ public sealed class DiffPatchDialogTests
         module.GetMergeBase(parent, head).Returns(parent);
 
         FormDiff form = new(commands, parent, head, "HEAD~1", "HEAD");
-        FormDiff.TestAccessor accessor = form.GetTestAccessor();
+        WorkflowViewTestSupport.DiffAccessor accessor = form.GetDiffTestAccessor();
 
         accessor.CompareToMergeBase.IsEnabled.Should().BeTrue();
         accessor.CompareToMergeBase.Content.Should().Be($"Compare to merge _base ({parent.ToShortString()})");
@@ -429,7 +490,7 @@ public sealed class DiffPatchDialogTests
         module.GetCurrentCheckout().Returns(head);
 
         FormDiff form = new(commands, head, head, "HEAD", "HEAD");
-        FormDiff.TestAccessor accessor = form.GetTestAccessor();
+        WorkflowViewTestSupport.DiffAccessor accessor = form.GetDiffTestAccessor();
 
         accessor.CompareToMergeBase.IsEnabled.Should().BeFalse();
         module.DidNotReceiveWithAnyArgs().GetMergeBase(default, default);
@@ -445,7 +506,7 @@ public sealed class DiffPatchDialogTests
         module.GetCurrentCheckout().Returns(second);
         module.GetMergeBase(first, second).Returns(mergeBase);
         FormDiff form = new(commands, first, second, "main~1", "main");
-        FormDiff.TestAccessor accessor = form.GetTestAccessor();
+        WorkflowViewTestSupport.DiffAccessor accessor = form.GetDiffTestAccessor();
 
         accessor.CompareToMergeBase.IsChecked = true;
         accessor.CompareDirectories.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -460,7 +521,7 @@ public sealed class DiffPatchDialogTests
         (IGitUICommands commands, IGitModule module) = CreateCommands();
         module.GetCurrentCheckout().Returns(head);
         FormDiff form = new(commands, ObjectId.WorkTreeId, head, "Working directory", "HEAD");
-        FormDiff.TestAccessor accessor = form.GetTestAccessor();
+        WorkflowViewTestSupport.DiffAccessor accessor = form.GetDiffTestAccessor();
 
         Invoke(form, "PopulateDiffFiles");
 
@@ -476,7 +537,7 @@ public sealed class DiffPatchDialogTests
         module.GetCurrentCheckout().Returns(head);
         module.GetMergeBase(parent, head).Returns(parent);
         FormDiff form = new(commands, parent, head, "HEAD~1", "HEAD");
-        FormDiff.TestAccessor accessor = form.GetTestAccessor();
+        WorkflowViewTestSupport.DiffAccessor accessor = form.GetDiffTestAccessor();
 
         accessor.Swap.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         accessor.CompareDirectories.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -573,7 +634,7 @@ public sealed class DiffPatchDialogTests
         module.FormatPatch(parent.ToString(), head.ToString(), outputPath).Returns("0001-parity.patch");
         GitRevision revision = new(head) { ParentIds = [parent], Subject = "Port format patch" };
         FormFormatPatch form = new(commands);
-        FormFormatPatch.TestAccessor accessor = form.GetTestAccessor();
+        DialogTestSupport.FormatPatchAccessor accessor = form.GetTestAccessor();
         accessor.OutputPath.Text = outputPath;
         accessor.RevisionGrid.GetNativeTestAccessor().SetRevisions([revision]);
         accessor.RevisionGrid._gridView.SelectedItem = revision;
@@ -606,7 +667,7 @@ public sealed class DiffPatchDialogTests
     {
         (IGitUICommands commands, _) = CreateCommands();
         FormFormatPatch form = new(commands);
-        FormFormatPatch.TestAccessor accessor = form.GetTestAccessor();
+        DialogTestSupport.FormatPatchAccessor accessor = form.GetTestAccessor();
         accessor.OutputPath.Text = "existing";
 
         _folderPicker.Result = null;
@@ -643,7 +704,7 @@ public sealed class DiffPatchDialogTests
         module.FormatPatch(string.Empty, head.ToString(), outputPath).Returns(string.Empty);
         GitRevision revision = new(head) { ParentIds = [] };
         FormFormatPatch form = new(commands);
-        FormFormatPatch.TestAccessor accessor = form.GetTestAccessor();
+        DialogTestSupport.FormatPatchAccessor accessor = form.GetTestAccessor();
         accessor.OutputPath.Text = outputPath;
         accessor.RevisionGrid.GetNativeTestAccessor().SetRevisions([revision]);
         accessor.RevisionGrid._gridView.SelectedItem = revision;
@@ -654,6 +715,120 @@ public sealed class DiffPatchDialogTests
         _messageBoxes.Messages.Should().ContainSingle().Which.Should().Be("Unable to create patch file(s)");
         _messageBoxes.Requests.Should().ContainSingle().Which.Should().Match<MessageRequest>(
             request => request.Caption == "Patch error" && request.Icon == WinFormsShims.MessageBoxIcon.Error);
+    }
+
+    [AvaloniaTest]
+    public void Format_patch_should_keep_the_dialog_open_when_git_cannot_write_to_the_selected_path()
+    {
+        using GitModuleTestHelper repository = new(nameof(DiffPatchDialogTests));
+        GitModule module = repository.Module;
+        repository.CreateRepoFile("work.txt", "first\n");
+        module.GitExecutable.RunCommand("add -- work.txt").Should().BeTrue();
+        module.GitExecutable.RunCommand("commit -m first").Should().BeTrue();
+        ObjectId parent = module.GetCurrentCheckout();
+        repository.CreateRepoFile("work.txt", "second\n");
+        module.GitExecutable.RunCommand("commit -am second").Should().BeTrue();
+        ObjectId head = module.GetCurrentCheckout();
+        string blockedPath = repository.CreateRepoFile("blocked", "previous contents");
+        (IGitUICommands commands, _) = CreateCommands();
+        commands.Module.Returns(module);
+        using FormFormatPatch form = new(commands);
+        DialogTestSupport.FormatPatchAccessor accessor = form.GetTestAccessor();
+        GitRevision revision = new(head) { ParentIds = [parent] };
+        try
+        {
+            form.Show();
+            accessor.OutputPath.Text = blockedPath;
+            accessor.RevisionGrid.GetNativeTestAccessor().SetRevisions([revision]);
+            accessor.RevisionGrid._gridView.SelectedItem = revision;
+            accessor.FormatPatch.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            _messageBoxes.Requests.Should().ContainSingle().Which.Should().Match<MessageRequest>(
+                request => ReferenceEquals(request.Owner, form)
+                           && request.Caption == "Patch error"
+                           && request.Icon == WinFormsShims.MessageBoxIcon.Error);
+            _messageBoxes.Messages.Single().Should().Contain("Unable to create patch file(s)").And.Contain("blocked");
+            form.IsVisible.Should().BeTrue();
+            accessor.OutputPath.Text.Should().Be(blockedPath);
+            File.ReadAllText(blockedPath).Should().Be("previous contents");
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Format_patch_should_report_each_real_output_file_on_its_own_line(bool blockSecond)
+    {
+        using GitModuleTestHelper repository = new(nameof(DiffPatchDialogTests));
+        GitModule module = repository.Module;
+        repository.CreateRepoFile("work.txt", "base\n");
+        module.GitExecutable.RunCommand("add -- work.txt").Should().BeTrue();
+        module.GitExecutable.RunCommand("commit -m base").Should().BeTrue();
+        ObjectId parent = module.GetCurrentCheckout();
+        List<GitRevision> revisions = [];
+        foreach (string subject in new[] { "first", "second", "third" })
+        {
+            repository.CreateRepoFile("work.txt", subject + "\n");
+            module.GitExecutable.RunCommand(new GitArgumentBuilder("commit") { "-am", subject }).Should().BeTrue();
+            ObjectId head = module.GetCurrentCheckout();
+            revisions.Insert(0, new GitRevision(head) { ParentIds = [parent], Subject = subject });
+            parent = head;
+        }
+
+        string outputPath = Path.Combine(repository.Module.WorkingDir, "patches");
+        string secondPatch = Path.Combine(outputPath, "0002-second.patch");
+        if (blockSecond)
+        {
+            Directory.CreateDirectory(secondPatch);
+        }
+
+        (IGitUICommands commands, _) = CreateCommands();
+        commands.Module.Returns(module);
+        using FormFormatPatch form = new(commands);
+        DialogTestSupport.FormatPatchAccessor accessor = form.GetTestAccessor();
+        try
+        {
+            form.Show();
+            accessor.OutputPath.Text = outputPath;
+            accessor.RevisionGrid.GetNativeTestAccessor().SetRevisions(revisions);
+            foreach (GitRevision revision in revisions)
+            {
+                accessor.RevisionGrid._gridView.SelectedItems!.Add(revision);
+            }
+
+            if (blockSecond)
+            {
+                accessor.FormatPatch.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+                _messageBoxes.Requests.Should().ContainSingle().Which.Icon.Should().Be(WinFormsShims.MessageBoxIcon.Error);
+                _messageBoxes.Messages.Single().Should().Contain("0001-first.patch").And.Contain("0002-second.patch");
+                form.IsVisible.Should().BeTrue();
+                File.Exists(Path.Combine(outputPath, "0001-first.patch")).Should().BeTrue();
+                File.Exists(Path.Combine(outputPath, "0003-third.patch")).Should().BeFalse();
+
+                Directory.Delete(secondPatch);
+                _messageBoxes.Messages.Clear();
+                _messageBoxes.Requests.Clear();
+            }
+
+            accessor.FormatPatch.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            string[] reportedPaths = _messageBoxes.Messages.Single().Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+            reportedPaths.Should().HaveCount(3);
+            reportedPaths.Select(Path.GetFullPath).Should().Equal(
+                Path.Combine(outputPath, "0001-first.patch"),
+                Path.Combine(outputPath, "0002-second.patch"),
+                Path.Combine(outputPath, "0003-third.patch"));
+            Directory.EnumerateFiles(outputPath, "*.patch").Should().HaveCount(3);
+        }
+        finally
+        {
+            form.Close();
+        }
     }
 
     [AvaloniaTest]
@@ -669,7 +844,7 @@ public sealed class DiffPatchDialogTests
         GitRevision oldestRevision = new(oldest) { ParentIds = [oldestParent] };
         GitRevision newestRevision = new(newest) { ParentIds = [newestParent] };
         FormFormatPatch form = new(commands);
-        FormFormatPatch.TestAccessor accessor = form.GetTestAccessor();
+        DialogTestSupport.FormatPatchAccessor accessor = form.GetTestAccessor();
         accessor.OutputPath.Text = outputPath;
         accessor.RevisionGrid.GetNativeTestAccessor().SetRevisions([oldestRevision, newestRevision]);
         accessor.RevisionGrid._gridView.SelectedItems!.Add(oldestRevision);
@@ -694,7 +869,7 @@ public sealed class DiffPatchDialogTests
         ];
         module.FormatPatch(Arg.Any<string>(), Arg.Any<string>(), outputPath, Arg.Any<int>()).Returns("patch");
         FormFormatPatch form = new(commands);
-        FormFormatPatch.TestAccessor accessor = form.GetTestAccessor();
+        DialogTestSupport.FormatPatchAccessor accessor = form.GetTestAccessor();
         accessor.OutputPath.Text = outputPath;
         accessor.RevisionGrid.GetNativeTestAccessor().SetRevisions(revisions);
         foreach (GitRevision revision in revisions)
@@ -749,6 +924,7 @@ public sealed class DiffPatchDialogTests
 
         IGitUICommands commands = Substitute.For<IGitUICommands>();
         commands.Module.Returns(module);
+        commands.GetService(typeof(IHotkeySettingsLoader)).Returns(Substitute.For<IHotkeySettingsLoader>());
         return (commands, module);
     }
 

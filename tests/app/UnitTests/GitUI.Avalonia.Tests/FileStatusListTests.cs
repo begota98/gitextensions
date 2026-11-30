@@ -1,22 +1,31 @@
+using System.ComponentModel.Design;
 using System.Diagnostics;
 using System.Globalization;
+using System.Reflection;
 using System.Text.RegularExpressions;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Platform;
 using Avalonia.Controls.Presenters;
 using Avalonia.Controls.Primitives;
 using Avalonia.Controls.Selection;
 using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
 using Avalonia.Input;
+using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
 using Avalonia.Media;
+using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using CommonTestUtils;
 using GitCommands;
+using GitCommands.Settings;
 using GitExtensions.Extensibility.Git;
 using GitExtensions.Extensibility.Translations;
 using GitUI;
+using GitUI.CommandsDialogs;
+using GitUI.Compat;
 using GitUI.LeftPanel;
 using GitUI.Properties;
 using GitUI.UserControls;
@@ -114,7 +123,7 @@ public sealed class FileStatusListTests
             TreeView tree = control.FindControl<TreeView>("tvDiffFiles")!;
             Control row = tree.IsEffectivelyVisible
                 ? tree.GetVisualDescendants().OfType<TreeViewItem>()
-                    .Single(row => row.DataContext is FileStatusList.DiffTreeNode node && node.Item?.Item == item)
+                    .Single(row => row.DataContext is DiffTreeNode node && node.Item?.Item == item)
                 : control.FindControl<ListBox>("lstFiles")!.GetVisualDescendants().OfType<ListBoxItem>()
                     .Single(row => row.DataContext is FileStatusItem status && status.Item == item);
             Point point = row.TranslatePoint(new Point(row.Bounds.Width / 2, row.Bounds.Height / 2), window)!.Value;
@@ -258,7 +267,7 @@ public sealed class FileStatusListTests
                 TreeView tree = control.FindControl<TreeView>("tvDiffFiles")!;
                 Control row = tree.IsEffectivelyVisible
                     ? tree.GetVisualDescendants().OfType<TreeViewItem>()
-                        .Single(row => row.DataContext is FileStatusList.DiffTreeNode node && node.Item?.Item.Name == item.Name)
+                        .Single(row => row.DataContext is DiffTreeNode node && node.Item?.Item.Name == item.Name)
                     : control.FindControl<ListBox>("lstFiles")!.GetVisualDescendants().OfType<ListBoxItem>()
                         .Single(row => row.DataContext is FileStatusItem status && status.Item.Name == item.Name);
                 Point point = row.TranslatePoint(new Point(row.Bounds.Width / 2, row.Bounds.Height / 2), window)!.Value;
@@ -306,6 +315,57 @@ public sealed class FileStatusListTests
 
         filter.Text.Should().Be("tracked");
         control.GitItemFilteredStatuses.Should().Equal(item);
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task FileStatusList_typed_path_should_only_remove_the_current_working_directory_prefix(bool useOtherCase)
+    {
+        using GitModuleTestHelper repository = new("case-sensitive-filter");
+        const string fileName = "tracked.txt";
+        string directory = Path.TrimEndingDirectorySeparator(repository.Module.WorkingDir);
+        string otherDirectory = Path.Combine(repository.TemporaryPath, Path.GetFileName(directory).ToUpperInvariant());
+        if (useOtherCase && !OperatingSystem.IsWindows())
+        {
+            Directory.CreateDirectory(otherDirectory);
+            File.WriteAllText(Path.Combine(otherDirectory, fileName), "another directory");
+        }
+
+        File.WriteAllText(Path.Combine(directory, fileName), "the working directory");
+        string expression = Path.Combine(useOtherCase ? otherDirectory : directory, fileName);
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(repository.Module);
+        commands.GetService(typeof(ResourceManager.IHotkeySettingsLoader)).Returns(Substitute.For<ResourceManager.IHotkeySettingsLoader>());
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(commands);
+        using FileStatusList control = new() { UICommandsSource = source };
+        GitItemStatus item = new(fileName) { IsChanged = true, IsTracked = true };
+        control.SetDiffs(new GitRevision(ObjectId.IndexId), new GitRevision(ObjectId.WorkTreeId), [item]);
+        Window window = new() { Width = 720, Height = 360, Content = control };
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        TaskCompletionSource applied = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            ComboBox filter = control.FindControl<ComboBox>("cboFilterComboBox")!;
+            TextBox editor = filter.GetVisualDescendants().OfType<TextBox>()
+                .Single(textBox => textBox.Name == "PART_EditableTextBox");
+            editor.Focus().Should().BeTrue();
+            control.FilterChanged += (_, _) => applied.TrySetResult();
+
+            window.KeyTextInput(expression);
+            await applied.Task.WaitAsync(deadline.Token);
+
+            bool belongsToRepository = !useOtherCase || OperatingSystem.IsWindows();
+            filter.Text.Should().Be(belongsToRepository ? fileName : expression);
+            control.GitItemFilteredStatuses.Should().Equal(belongsToRepository ? [item] : []);
+        }
+        finally
+        {
+            window.Close();
+        }
     }
 
     [AvaloniaTest]
@@ -753,7 +813,7 @@ public sealed class FileStatusListTests
         ],
         isFileTreeMode: false);
         TreeView tree = control.FindControl<TreeView>("tvDiffFiles")!;
-        FileStatusList.DiffTreeNode group = tree.Items[1].Should().BeOfType<FileStatusList.DiffTreeNode>().Which;
+        DiffTreeNode group = tree.Items[1].Should().BeOfType<DiffTreeNode>().Which;
         group.IsGroupHeader.Should().BeTrue();
         group.Item.Should().BeNull();
         tree.SelectedItem = group;
@@ -785,8 +845,8 @@ public sealed class FileStatusListTests
             control.SetDiffs(null, new GitRevision(ObjectId.Random()), [file]);
             window.UpdateLayout();
             TreeViewItem group = tree.ContainerFromIndex(0).Should().BeOfType<TreeViewItem>().Which;
-            FileStatusList.DiffTreeNode node = group.DataContext.Should().BeOfType<FileStatusList.DiffTreeNode>().Which;
-            FileStatusList.DiffTreeNode[] children = Flatten(node).ToArray();
+            DiffTreeNode node = group.DataContext.Should().BeOfType<DiffTreeNode>().Which;
+            DiffTreeNode[] children = Flatten(node).ToArray();
             children.Length.Should().BeGreaterThan(2);
             children.Where(child => child.Children.Count > 0).Should().OnlyContain(child => child.IsExpanded);
 
@@ -819,6 +879,249 @@ public sealed class FileStatusListTests
         finally
         {
             menu.Close();
+            window.Close();
+            DiffListSortService.Instance.DiffListSorting = previousSort;
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void FileStatusList_should_focus_the_last_expanded_group_after_a_tree_menu_action(bool selectFiles)
+    {
+        using AppSettingsTestScope settings = new();
+        using FileStatusList control = new() { SelectionMode = SelectionMode.Multiple };
+        Window window = new() { Width = 660, Height = 380, Content = control };
+        TreeView tree = control.FindControl<TreeView>("tvDiffFiles")!;
+        ContextMenu menu = tree.ContextMenu!;
+        GitRevision revision = new(ObjectId.Random());
+        GitItemStatus firstFile = new("first/one.cs") { IsTracked = true, IsChanged = true };
+        GitItemStatus secondFile = new("second/two.cs") { IsTracked = true, IsChanged = true };
+
+        try
+        {
+            window.Show();
+            control.SetDiffs(
+                [
+                    new FileStatusWithDescription(null, revision, "First", [firstFile]),
+                    new FileStatusWithDescription(null, revision, "Second", [secondFile]),
+                ],
+                isFileTreeMode: false);
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+
+            TreeViewItem first = tree.ContainerFromIndex(0).Should().BeOfType<TreeViewItem>().Which;
+            TreeViewItem second = tree.ContainerFromIndex(1).Should().BeOfType<TreeViewItem>().Which;
+            tree.SelectedItems!.Clear();
+            tree.SelectedItems.Add(first.DataContext!);
+            tree.SelectedItems.Add(second.DataContext!);
+            first.Focus().Should().BeTrue();
+
+            Control header = first.GetVisualDescendants().OfType<Control>()
+                .Single(item => item.Name == "PART_HeaderPresenter" && item.FindAncestorOfType<TreeViewItem>() == first);
+            Point point = header.TranslatePoint(new Point(header.Bounds.Width / 2, header.Bounds.Height / 2), window)!.Value;
+            window.MouseMove(point, RawInputModifiers.None);
+            window.MouseDown(point, MouseButton.Right, RawInputModifiers.None);
+            window.MouseUp(point, MouseButton.Right, RawInputModifiers.None);
+            Dispatcher.UIThread.RunJobs();
+
+            menu.IsOpen.Should().BeTrue();
+            tree.SelectedItems!.Cast<object>().Should().Equal(first.DataContext!, second.DataContext!);
+            string caption = selectFiles ? "S_elect all" : "E_xpand all";
+            MenuItem action = menu.Items.OfType<MenuItem>().Single(item => item.Header as string == caption);
+            action.IsVisible.Should().BeTrue();
+            action.Focus().Should().BeTrue();
+            TopLevel menuWindow = TopLevel.GetTopLevel(action).Should().BeAssignableTo<TopLevel>().Which;
+            menuWindow.KeyPress(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, keySymbol: null);
+            Dispatcher.UIThread.RunJobs();
+            menu.IsOpen.Should().BeFalse();
+
+            first.IsExpanded.Should().BeTrue();
+            second.IsExpanded.Should().BeTrue();
+            if (selectFiles)
+            {
+                control.SelectedGitItems.Should().BeEquivalentTo([firstFile, secondFile]);
+            }
+            else
+            {
+                tree.SelectedItems!.Cast<object>().Should().Equal(first.DataContext!, second.DataContext!);
+            }
+
+            second.IsFocused.Should().BeTrue("the original tree moves its caret to the last expanded group");
+        }
+        finally
+        {
+            menu.Close();
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void FileStatusList_should_collapse_root_folders_from_the_keyboard_caret()
+    {
+        using AppSettingsTestScope settings = new();
+        using FileStatusList control = new() { SelectionMode = SelectionMode.Multiple };
+        Window window = new() { Width = 660, Height = 380, Content = control };
+        TreeView tree = control.FindControl<TreeView>("tvFiles")!;
+        ContextMenu menu = tree.ContextMenu!;
+        GitRevision revision = new(ObjectId.Random());
+        GitItemStatus firstFile = new("first/one.cs") { IsTracked = true, IsChanged = true };
+        GitItemStatus secondFile = new("second/two.cs") { IsTracked = true, IsChanged = true };
+        AppSettings.FileStatusMergeSingleItemWithFolder.Value = false;
+
+        try
+        {
+            window.Show();
+            control.SetDiffs(
+                [new FileStatusWithDescription(null, revision, "Files", [firstFile, secondFile])],
+                isFileTreeMode: true);
+            FileTreeNode first = tree.Items.Cast<FileTreeNode>().Single(node => node.Name == "first");
+            FileTreeNode second = tree.Items.Cast<FileTreeNode>().Single(node => node.Name == "second");
+            first.IsExpanded = second.IsExpanded = true;
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+
+            FileTreeNode firstLeaf = first.Children.Should().ContainSingle().Which;
+            FileTreeNode secondLeaf = second.Children.Should().ContainSingle().Which;
+            tree.SelectedItem = firstLeaf;
+            TreeViewItem caret = tree.TreeContainerFromItem(secondLeaf).Should().BeOfType<TreeViewItem>().Which;
+            caret.Focus().Should().BeTrue();
+            tree.SelectedItem.Should().BeSameAs(firstLeaf);
+
+            window.KeyPress(Key.Apps, RawInputModifiers.None, PhysicalKey.ContextMenu, keySymbol: null);
+            window.KeyRelease(Key.Apps, RawInputModifiers.None, PhysicalKey.ContextMenu, keySymbol: null);
+            Dispatcher.UIThread.RunJobs();
+            menu.IsOpen.Should().BeTrue();
+            MenuItem action = menu.Items.OfType<MenuItem>().Single(item => item.Header as string == "Collap_se root folders");
+            action.IsVisible.Should().BeTrue();
+            action.Focus().Should().BeTrue();
+            TopLevel menuWindow = TopLevel.GetTopLevel(action).Should().BeAssignableTo<TopLevel>().Which;
+            menuWindow.KeyPress(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, keySymbol: null);
+            Dispatcher.UIThread.RunJobs();
+            menu.IsOpen.Should().BeFalse();
+
+            first.IsExpanded.Should().BeFalse();
+            second.IsExpanded.Should().BeFalse();
+            tree.SelectedItem.Should().BeSameAs(second);
+            tree.TreeContainerFromItem(second).Should().BeOfType<TreeViewItem>().Which.IsFocused.Should().BeTrue();
+        }
+        finally
+        {
+            menu.Close();
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void FileStatusList_should_leave_the_single_file_unchanged_when_there_is_no_caret()
+    {
+        using FileStatusList control = new() { SelectionMode = SelectionMode.Multiple };
+        GitItemStatus file = new("only.cs") { IsTracked = true, IsChanged = true };
+        control.SetDiffs(null, new GitRevision(ObjectId.Random()), [file]);
+        control.ClearSelected();
+
+        control.AllItems.Should().ContainSingle();
+        control.SelectedItem.Should().BeNull();
+        control.SelectNextItem(backwards: true, loop: true).Should().BeNull();
+        control.SelectedGitItems.Should().BeEmpty();
+    }
+
+    [AvaloniaTest]
+    [TestCase(false, false, false, "second/two.cs")]
+    [TestCase(true, true, false, null)]
+    [TestCase(true, true, true, "second/two.cs")]
+    [TestCase(true, false, false, "first/one.cs")]
+    public void FileStatusList_should_navigate_from_the_selected_revision_group(bool backwards, bool firstGroup, bool wrap, string? expected)
+    {
+        using FileStatusList control = new() { SelectionMode = SelectionMode.Multiple };
+        GitRevision revision = new(ObjectId.Random());
+        control.SetDiffs(
+            [
+                new FileStatusWithDescription(null, revision, "First", [new GitItemStatus("first/one.cs") { IsTracked = true }]),
+                new FileStatusWithDescription(null, revision, "Second", [new GitItemStatus("second/two.cs") { IsTracked = true }]),
+            ],
+            isFileTreeMode: false);
+        TreeView tree = control.FindControl<TreeView>("tvDiffFiles")!;
+        object? group = tree.Items[firstGroup ? 0 : 1];
+        tree.SelectedItem = group;
+
+        FileStatusItem? selected = control.SelectNextItem(backwards, wrap);
+
+        (selected?.Item.Name).Should().Be(expected);
+        if (expected is null)
+        {
+            tree.SelectedItem.Should().BeSameAs(group);
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false, false)]
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public void FileStatusList_should_move_from_the_real_caret_even_when_the_selected_file_is_elsewhere(bool flat, bool leaveFilePane)
+    {
+        using FileStatusList control = new() { SelectionMode = SelectionMode.Multiple };
+        TextBox editor = new();
+        DockPanel.SetDock(editor, Dock.Bottom);
+        DockPanel panel = new() { Children = { editor, control } };
+        Window window = new() { Width = 660, Height = 380, Content = panel };
+        TreeView tree = control.FindControl<TreeView>("tvDiffFiles")!;
+        ListBox list = control.FindControl<ListBox>("lstFiles")!;
+        ItemsControl view = flat ? list : tree;
+        GitRevision revision = new(ObjectId.Random());
+        GitItemStatus firstFile = new("first.cs") { IsTracked = true };
+        GitItemStatus secondFile = new("second.cs") { IsTracked = true };
+        GitItemStatus thirdFile = new("third.cs") { IsTracked = true };
+        DiffListSortType previousSort = DiffListSortService.Instance.DiffListSorting;
+
+        try
+        {
+            DiffListSortService.Instance.DiffListSorting = flat ? DiffListSortType.FilePathFlat : DiffListSortType.FilePath;
+            window.Show();
+            if (flat)
+            {
+                control.SetDiffs(null, revision, [firstFile, secondFile, thirdFile]);
+            }
+            else
+            {
+                control.SetDiffs(
+                    [
+                        new FileStatusWithDescription(null, revision, "First", [firstFile]),
+                        new FileStatusWithDescription(null, revision, "Second", [secondFile]),
+                        new FileStatusWithDescription(null, revision, "Third", [thirdFile]),
+                    ],
+                    isFileTreeMode: false);
+            }
+
+            control.SelectFileOrFolder(RelativePath.From(firstFile.Name)).Should().BeTrue();
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+            Control third = view.ContainerFromIndex(2).Should().BeAssignableTo<Control>().Which;
+            third.Focus().Should().BeTrue();
+            (control.SelectedItem?.Item.Name).Should().Be(firstFile.Name);
+            if (leaveFilePane)
+            {
+                editor.Focus().Should().BeTrue();
+                view.IsKeyboardFocusWithin.Should().BeFalse();
+            }
+
+            (control.SelectNextItem(backwards: true, loop: false)?.Item.Name).Should().Be(secondFile.Name);
+            Dispatcher.UIThread.RunJobs();
+            if (leaveFilePane)
+            {
+                editor.IsFocused.Should().BeTrue();
+            }
+            else
+            {
+                Control? current = flat ? list.ContainerFromItem(list.SelectedItem!) : tree.TreeContainerFromItem(tree.SelectedItem!);
+                current.Should().BeAssignableTo<Control>().Which.IsFocused.Should().BeTrue();
+            }
+
+            (control.SelectNextItem(backwards: false, loop: false)?.Item.Name).Should().Be(thirdFile.Name);
+        }
+        finally
+        {
             window.Close();
             DiffListSortService.Instance.DiffListSorting = previousSort;
         }
@@ -871,6 +1174,1122 @@ public sealed class FileStatusListTests
     }
 
     [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void FileStatusList_should_reset_the_paths_displayed_in_the_confirmation(bool changesSelection)
+    {
+        using JoinableTaskContextTestScope context = new();
+        using GitModuleTestHelper repository = new("file-status-reset-selection");
+        GitModule module = repository.Module;
+        const string selectedName = "file[1].txt";
+        const string otherName = "file1.txt";
+        string selectedPath = repository.CreateRepoFile("", selectedName, "selected baseline");
+        string otherPath = repository.CreateRepoFile("", otherName, "other baseline");
+        module.GitExecutable.RunCommand("--literal-pathspecs add -- file[1].txt file1.txt").Should().BeTrue();
+        module.GitExecutable.RunCommand("commit --quiet -m initial").Should().BeTrue();
+        File.WriteAllText(selectedPath, "selected change");
+        File.WriteAllText(otherPath, "other change");
+
+        using ServiceContainer services = new();
+        GitExtensions.ServiceContainerRegistry.RegisterServices(services);
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(new GitUICommands(services, module));
+        using FileStatusList control = new() { UICommandsSource = source };
+        GitItemStatus[] changes = [.. module.GetAllChangedFiles()];
+        control.SetDiffs(new GitRevision(ObjectId.IndexId), new GitRevision(ObjectId.WorkTreeId), changes);
+        Window window = new() { Width = 360, Height = 240, Content = control };
+        int confirmations = 0;
+        using IDisposable opened = Window.WindowOpenedEvent.AddClassHandler<Window>((candidate, _) =>
+        {
+            if (candidate is FormResetChanges reset)
+            {
+                Dispatcher.UIThread.Post(() =>
+                {
+                    confirmations++;
+                    if (changesSelection)
+                    {
+                        control.SelectedGitItem = changes.Single(change => change.Name == otherName);
+                    }
+
+                    reset.FindControl<Button>("btnReset")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                }, DispatcherPriority.Background);
+            }
+        });
+
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            control.SelectedGitItem = changes.Single(change => change.Name == selectedName);
+            control.UpdateStatusOfMenuItems();
+            MenuItem action = control.FindControl<MenuItem>("tsmiResetFileToParent")!;
+            action.IsEnabled.Should().BeTrue();
+            action.IsVisible.Should().BeTrue();
+
+            action.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+
+            confirmations.Should().Be(1);
+            File.ReadAllText(selectedPath).Should().Be("selected baseline");
+            File.ReadAllText(otherPath).Should().Be("other change");
+            module.GitExecutable.GetOutput("diff --cached --name-only -z").Should().BeEmpty();
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    public void FileStatusList_should_reset_each_selected_group_to_its_own_parent()
+    {
+        using JoinableTaskContextTestScope context = new();
+        using GitModuleTestHelper repository = new("file-status-reset-group");
+        GitModule module = repository.Module;
+        string first = repository.CreateRepoFile("first.txt", "first version one");
+        string second = repository.CreateRepoFile("second.txt", "second version one");
+        module.GitExecutable.RunCommand("add -- first.txt second.txt").Should().BeTrue();
+        module.GitExecutable.RunCommand("commit --quiet -m version-one").Should().BeTrue();
+        GitRevision versionOne = new(module.GetCurrentCheckout());
+        File.WriteAllText(first, "first version two");
+        File.WriteAllText(second, "second version two");
+        module.GitExecutable.RunCommand("commit --quiet -am version-two").Should().BeTrue();
+        GitRevision versionTwo = new(module.GetCurrentCheckout());
+        File.WriteAllText(first, "first draft");
+        File.WriteAllText(second, "second draft");
+
+        using ServiceContainer services = new();
+        GitExtensions.ServiceContainerRegistry.RegisterServices(services);
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(new GitUICommands(services, module));
+        using FileStatusList control = new() { UICommandsSource = source, GroupByRevision = true };
+        GitItemStatus[] changes = [.. module.GetAllChangedFiles()];
+        GitRevision modified = new(ObjectId.WorkTreeId);
+        control.SetDiffs(
+            [
+                new FileStatusWithDescription(versionOne, modified, "First version", [changes.Single(change => change.Name == "first.txt")]),
+                new FileStatusWithDescription(versionTwo, modified, "Second version", [changes.Single(change => change.Name == "second.txt")]),
+            ],
+            isFileTreeMode: false);
+        Window window = new() { Width = 360, Height = 240, Content = control };
+        using IDisposable opened = Window.WindowOpenedEvent.AddClassHandler<Window>((candidate, _) =>
+        {
+            if (candidate is FormResetChanges reset)
+            {
+                Dispatcher.UIThread.Post(() => reset.FindControl<Button>("btnReset")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)));
+            }
+        });
+
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            control.SelectAll();
+            control.SelectedGitItems.Select(item => item.Name).Should().BeEquivalentTo("first.txt", "second.txt");
+            control.UpdateStatusOfMenuItems();
+            MenuItem action = control.FindControl<MenuItem>("tsmiResetFileToParent")!;
+            action.IsEnabled.Should().BeTrue();
+            action.IsVisible.Should().BeTrue();
+
+            action.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+
+            File.ReadAllText(first).Should().Be("first version one");
+            File.ReadAllText(second).Should().Be("second version two");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void FileStatusList_should_ignore_only_the_selected_literal_path(bool localExclude)
+    {
+        using JoinableTaskContextTestScope context = new();
+        using GitModuleTestHelper repository = new("file-status-ignore-literal-path");
+        GitModule module = repository.Module;
+        const string selectedName = "file[1].txt";
+        const string otherName = "file1.txt";
+        module.GitExecutable.RunCommand("commit --quiet --allow-empty -m initial").Should().BeTrue();
+        repository.CreateRepoFile("", selectedName, "selected file");
+        repository.CreateRepoFile("", otherName, "other file");
+
+        using ServiceContainer services = new();
+        GitExtensions.ServiceContainerRegistry.RegisterServices(services);
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(new GitUICommands(services, module));
+        using FileStatusList control = new() { UICommandsSource = source };
+        GitItemStatus[] changes = [.. module.GetAllChangedFiles()];
+        control.SetDiffs(new GitRevision(module.GetCurrentCheckout()), new GitRevision(ObjectId.WorkTreeId), changes);
+        Window window = new() { Width = 360, Height = 240, Content = control };
+        string? openedPattern = null;
+        using IDisposable opened = Window.WindowOpenedEvent.AddClassHandler<Window>((candidate, _) =>
+        {
+            if (candidate is FormAddToGitIgnore ignoreDialog)
+            {
+                Dispatcher.UIThread.Post(() =>
+                {
+                    openedPattern = ignoreDialog.FindControl<TextBox>("FilePattern")!.Text;
+                    ignoreDialog.FindControl<Button>("AddToIgnore")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                }, DispatcherPriority.Background);
+            }
+        });
+
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            control.SelectedGitItem = changes.Single(change => change.Name == selectedName);
+            control.UpdateStatusOfMenuItems();
+            MenuItem menu = control.FindControl<MenuItem>(localExclude ? "tsmiAddFileToGitInfoExclude" : "tsmiAddFileToGitIgnore")!;
+            menu.IsEnabled.Should().BeTrue();
+            menu.IsVisible.Should().BeTrue();
+
+            menu.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+
+            openedPattern.Should().NotBeNull();
+            module.GitExecutable.GetOutput("check-ignore -- file[1].txt file1.txt").Trim().Should().Be(selectedName);
+            openedPattern.Should().Be(@"/file\[1\].txt");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    public void FileStatusList_should_stop_tracking_only_the_selected_literal_path()
+    {
+        using JoinableTaskContextTestScope context = new();
+        using GitModuleTestHelper repository = new("file-status-stop-tracking-literal");
+        GitModule module = repository.Module;
+        const string selectedName = "file[1].txt";
+        const string otherName = "file1.txt";
+        repository.CreateRepoFile("", selectedName, "selected");
+        repository.CreateRepoFile("", otherName, "other");
+        module.GitExecutable.RunCommand("--literal-pathspecs add -- file[1].txt file1.txt").Should().BeTrue();
+        module.GitExecutable.RunCommand("commit --quiet -m initial").Should().BeTrue();
+        File.AppendAllText(Path.Combine(module.WorkingDir, selectedName), " change");
+        File.AppendAllText(Path.Combine(module.WorkingDir, otherName), " change");
+
+        using ServiceContainer services = new();
+        GitExtensions.ServiceContainerRegistry.RegisterServices(services);
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(new GitUICommands(services, module));
+        using FileStatusList control = new() { UICommandsSource = source };
+        GitItemStatus[] changes = [.. module.GetAllChangedFiles()];
+        control.SetDiffs(new GitRevision(module.GetCurrentCheckout()), new GitRevision(ObjectId.WorkTreeId), changes);
+        Window window = new() { Width = 360, Height = 240, Content = control };
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            control.SelectedGitItem = changes.Single(change => change.Name == selectedName);
+            control.UpdateStatusOfMenuItems();
+            MenuItem action = control.FindControl<MenuItem>("tsmiStopTracking")!;
+            action.IsEnabled.Should().BeTrue();
+            action.IsVisible.Should().BeTrue();
+
+            action.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+
+            module.GitExecutable.GetOutput("ls-files -z")
+                .Split('\0', StringSplitOptions.RemoveEmptyEntries).Should().Equal(otherName);
+            File.ReadAllText(Path.Combine(module.WorkingDir, selectedName)).Should().Be("selected change");
+            File.ReadAllText(Path.Combine(module.WorkingDir, otherName)).Should().Be("other change");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [Platform("Linux")]
+    public void FileStatusList_should_reject_an_ignore_path_containing_a_line_break()
+    {
+        using JoinableTaskContextTestScope context = new();
+        using GitModuleTestHelper repository = new("file-status-ignore-line-break");
+        GitModule module = repository.Module;
+        const string selectedName = "file\nother.txt";
+        module.GitExecutable.RunCommand("commit --quiet --allow-empty -m initial").Should().BeTrue();
+        repository.CreateRepoFile("", selectedName, "selected file");
+        repository.CreateRepoFile("", "other.txt", "other file");
+
+        using ServiceContainer services = new();
+        GitExtensions.ServiceContainerRegistry.RegisterServices(services);
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(new GitUICommands(services, module));
+        using FileStatusList control = new() { UICommandsSource = source };
+        GitItemStatus[] changes = [.. module.GetAllChangedFiles()];
+        control.SetDiffs(new GitRevision(module.GetCurrentCheckout()), new GitRevision(ObjectId.WorkTreeId), changes);
+        Window window = new() { Width = 360, Height = 240, Content = control };
+        bool ignoreEditorOpened = false;
+        using IDisposable opened = Window.WindowOpenedEvent.AddClassHandler<Window>((candidate, _) =>
+        {
+            if (candidate is FormAddToGitIgnore ignoreDialog)
+            {
+                ignoreEditorOpened = true;
+                Dispatcher.UIThread.Post(ignoreDialog.Close, DispatcherPriority.Background);
+            }
+        });
+        FieldInfo hostField = typeof(WinFormsShims.ShimHost).GetField("_messageBoxHost", BindingFlags.Static | BindingFlags.NonPublic)!;
+        object? previousHost = hostField.GetValue(null);
+        WinFormsShims.IMessageBoxHost messages = Substitute.For<WinFormsShims.IMessageBoxHost>();
+        try
+        {
+            WinFormsShims.ShimHost.MessageBoxHost = messages;
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            control.SelectedGitItem = changes.Single(change => change.Name == selectedName);
+            control.UpdateStatusOfMenuItems();
+            MenuItem menu = control.FindControl<MenuItem>("tsmiAddFileToGitIgnore")!;
+            menu.IsEnabled.Should().BeTrue();
+            menu.IsVisible.Should().BeTrue();
+
+            menu.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+
+            ignoreEditorOpened.Should().BeFalse();
+            File.Exists(Path.Combine(module.WorkingDir, ".gitignore")).Should().BeFalse();
+            messages.Received(1).Show(Arg.Any<WinFormsShims.IWin32Window?>(),
+                Arg.Is<string>(text => text.Contains("line breaks", StringComparison.Ordinal)),
+                Arg.Any<string?>(), WinFormsShims.MessageBoxButtons.OK, WinFormsShims.MessageBoxIcon.Error,
+                Arg.Any<WinFormsShims.MessageBoxDefaultButton>());
+        }
+        finally
+        {
+            hostField.SetValue(null, previousHost);
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [Platform("Linux")]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    [TestCase(false, false)]
+    public void FileStatusList_should_change_only_the_literal_path_selected_in_the_index_menu(bool stage, bool deleted)
+    {
+        using JoinableTaskContextTestScope context = new();
+        using GitModuleTestHelper repository = new("file-status-stage-literal-path");
+        GitModule module = repository.Module;
+        const string selected = @"path\file.txt";
+        const string other = "path/file.txt";
+        string selectedPath = repository.CreateRepoFile(selected, "selected baseline");
+        string otherPath = repository.CreateRepoFile("path", "file.txt", "other baseline");
+        module.GitExecutable.RunCommand("add -- .").Should().BeTrue();
+        module.GitExecutable.RunCommand("commit --quiet -m tracked-paths").Should().BeTrue();
+        File.WriteAllText(otherPath, "other change");
+        if (deleted)
+        {
+            File.Delete(selectedPath);
+        }
+        else
+        {
+            File.WriteAllText(selectedPath, "selected change");
+        }
+
+        if (!stage)
+        {
+            module.GitExecutable.RunCommand("add -- .").Should().BeTrue();
+        }
+
+        using ServiceContainer services = new();
+        GitExtensions.ServiceContainerRegistry.RegisterServices(services);
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(new GitUICommands(services, module));
+        using FileStatusList control = new() { UICommandsSource = source };
+        GitItemStatus[] changes = [.. module.GetAllChangedFiles()];
+        GitRevision first = new(stage ? ObjectId.IndexId : module.GetCurrentCheckout());
+        GitRevision second = new(stage ? ObjectId.WorkTreeId : ObjectId.IndexId);
+        control.SetDiffs(first, second, changes);
+        Window window = new() { Width = 360, Height = 240, Content = control };
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            GitItemStatus selectedStatus = changes.Single(change => change.Name == selected);
+            selectedStatus.IsDeleted.Should().Be(deleted);
+            control.SelectedGitItem = selectedStatus;
+            control.UpdateStatusOfMenuItems();
+            MenuItem action = control.FindControl<MenuItem>(stage ? "tsmiStageFile" : "tsmiUnstageFile")!;
+            action.IsEnabled.Should().BeTrue();
+            action.IsVisible.Should().BeTrue();
+
+            action.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+
+            module.GitExecutable.GetOutput("diff --cached --name-only -z")
+                .Split('\0', StringSplitOptions.RemoveEmptyEntries).Should().Equal(stage ? selected : other);
+            module.GitExecutable.GetOutput("diff --name-only -z")
+                .Split('\0', StringSplitOptions.RemoveEmptyEntries).Should().Equal(stage ? other : selected);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task FileStatusList_should_clear_skip_worktree_after_the_preview_finishes(bool cancelPreview)
+    {
+        using JoinableTaskContextTestScope context = new();
+        using GitModuleTestHelper repository = new("file-status-skip-preview-action");
+        GitModule module = repository.Module;
+        const string fileName = "tracked.txt";
+        string file = repository.CreateRepoFile(fileName, "baseline");
+        module.GitExecutable.RunCommand("add -- tracked.txt").Should().BeTrue();
+        module.GitExecutable.RunCommand("commit --quiet -m tracked-file").Should().BeTrue();
+        module.GitExecutable.RunCommand("update-index --skip-worktree -- tracked.txt").Should().BeTrue();
+        File.WriteAllText(file, "draft");
+        GitItemStatus flagged = GitIndexPaths.ReadIndexFlags(
+            module, excludeAssumeUnchangedFiles: true, excludeSkipWorktreeFiles: false, CancellationToken.None).Single();
+
+        using ServiceContainer services = new();
+        GitExtensions.ServiceContainerRegistry.RegisterServices(services);
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(new GitUICommands(services, module));
+        using FileStatusList control = new() { UICommandsSource = source };
+        control.SetDiffs(new GitRevision(ObjectId.IndexId), new GitRevision(ObjectId.WorkTreeId), [flagged]);
+        Window window = new() { Width = 360, Height = 240, Content = control };
+        using CancellationTokenSource previewCancellation = new();
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
+        TaskCompletionSource previewStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<string?>? previewResult = null;
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            control.SelectedGitItem = flagged;
+            control.UpdateStatusOfMenuItems();
+            MenuItem clear = control.FindControl<MenuItem>("tsmiSkipWorktree")!;
+            clear.IsChecked.Should().BeTrue();
+
+            Task<string?> preview = GitIndexPaths.ReadSkippedWorktreeFileAsync(module, flagged, () =>
+            {
+                TaskCompletionSource<string?> result = new(TaskCreationOptions.RunContinuationsAsynchronously);
+                previewResult = result;
+                previewStarted.SetResult();
+                return result.Task;
+            }, previewCancellation.Token);
+            await previewStarted.Task.WaitAsync(deadline.Token);
+            TaskCompletionSource<string?> resultReady = previewResult
+                ?? throw new AssertionException("The preview did not open its result channel.");
+            module.GitExecutable.GetOutput("ls-files -v").Trim().Should().Be("H tracked.txt");
+
+            clear.IsChecked = false;
+            clear.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            if (cancelPreview)
+            {
+                await previewCancellation.CancelAsync();
+                resultReady.SetCanceled(previewCancellation.Token);
+                try
+                {
+                    await preview;
+                }
+                catch (OperationCanceledException)
+                {
+                }
+
+                preview.IsCanceled.Should().BeTrue();
+            }
+            else
+            {
+                resultReady.SetResult("patch text");
+                (await preview).Should().Be("patch text");
+            }
+
+            await ThreadHelper.JoinPendingOperationsAsync(deadline.Token);
+            module.GitExecutable.GetOutput("ls-files -v").Trim().Should().Be("H tracked.txt");
+            File.ReadAllText(file).Should().Be("draft");
+        }
+        finally
+        {
+            previewResult?.TrySetResult(null);
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    public async Task FileStatusList_should_show_the_literal_name_of_a_skip_worktree_entry()
+    {
+        using JoinableTaskContextTestScope context = new();
+        using GitModuleTestHelper repository = new("file-status-skip-worktree-name");
+        GitModule module = repository.Module;
+        const string fileName = "entrée.txt";
+        repository.CreateRepoFile(fileName, "tracked file");
+        module.SetSetting("core.quotepath", "true");
+        module.GitExecutable.RunCommand("add -- .").Should().BeTrue();
+        module.GitExecutable.RunCommand("commit --quiet -m tracked-path").Should().BeTrue();
+        module.GitExecutable.RunCommand($"update-index --skip-worktree -- {fileName.Quote()}").Should().BeTrue();
+
+        using ServiceContainer services = new();
+        GitExtensions.ServiceContainerRegistry.RegisterServices(services);
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(new GitUICommands(services, module));
+        using FileStatusList control = new() { UICommandsSource = source };
+        Window window = new() { Width = 360, Height = 240, Content = control };
+        try
+        {
+            window.Show();
+            control.FindControl<MenuItem>("tsmiShowSkipWorktreeFiles")!.IsChecked = true;
+            GitRevision worktree = new(ObjectId.WorkTreeId) { ParentIds = [ObjectId.IndexId] };
+
+            await control.SetDiffsAsync([worktree], module.GetCurrentCheckout(), CancellationToken.None);
+
+            control.GitItemStatuses.Should().ContainSingle(item => item.IsSkipWorktree).Which.Name.Should().Be(fileName);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [Platform("Linux")]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task FileStatusList_should_update_index_flags_only_for_the_selected_literal_path(bool skipWorktree)
+    {
+        using JoinableTaskContextTestScope context = new();
+        using GitModuleTestHelper repository = new("file-status-index-flags-literal-path");
+        GitModule module = repository.Module;
+        const string selected = @"path\file.txt";
+        const string other = "path/file.txt";
+        string selectedPath = repository.CreateRepoFile(selected, "selected baseline");
+        string otherPath = repository.CreateRepoFile("path", "file.txt", "other baseline");
+        module.GitExecutable.RunCommand("add -- .").Should().BeTrue();
+        module.GitExecutable.RunCommand("commit --quiet -m tracked-paths").Should().BeTrue();
+        File.WriteAllText(selectedPath, "selected draft");
+        File.WriteAllText(otherPath, "other draft");
+
+        using ServiceContainer services = new();
+        GitExtensions.ServiceContainerRegistry.RegisterServices(services);
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(new GitUICommands(services, module));
+        using FileStatusList control = new() { UICommandsSource = source };
+        GitItemStatus[] changes = [.. module.GetAllChangedFiles()];
+        control.SetDiffs(new GitRevision(ObjectId.IndexId), new GitRevision(ObjectId.WorkTreeId), changes);
+        Window window = new() { Width = 360, Height = 240, Content = control };
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            control.SelectedGitItem = changes.Single(change => change.Name == selected);
+            control.UpdateStatusOfMenuItems();
+            MenuItem action = control.FindControl<MenuItem>(skipWorktree ? "tsmiSkipWorktree" : "tsmiAssumeUnchanged")!;
+            action.IsVisible.Should().BeTrue();
+            action.IsEnabled.Should().BeTrue();
+
+            action.IsChecked = true;
+            action.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
+            await ThreadHelper.JoinPendingOperationsAsync(deadline.Token);
+
+            string flag = skipWorktree ? "S" : "h";
+            module.GitExecutable.GetOutput("ls-files -v -z")
+                .Split('\0', StringSplitOptions.RemoveEmptyEntries).Should().BeEquivalentTo($"{flag} {selected}", $"H {other}");
+
+            GitItemStatus flagged = GitIndexPaths.ReadIndexFlags(
+                module, excludeAssumeUnchangedFiles: skipWorktree, excludeSkipWorktreeFiles: !skipWorktree, CancellationToken.None).Single();
+            flagged.Name.Should().Be(selected);
+            control.SetDiffs(new GitRevision(ObjectId.IndexId), new GitRevision(ObjectId.WorkTreeId), [flagged]);
+            control.SelectedGitItem = flagged;
+            control.UpdateStatusOfMenuItems();
+            action.IsChecked.Should().BeTrue();
+            action.IsChecked = false;
+            action.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            await ThreadHelper.JoinPendingOperationsAsync(deadline.Token);
+
+            module.GitExecutable.GetOutput("ls-files -v -z")
+                .Split('\0', StringSplitOptions.RemoveEmptyEntries).Should().BeEquivalentTo($"H {selected}", $"H {other}");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void FileStatusList_should_keep_the_neighbor_staged_when_unstaging_or_deleting_a_literal_path(bool delete)
+    {
+        using JoinableTaskContextTestScope context = new();
+        using GitModuleTestHelper repository = new(nameof(FileStatusListTests));
+        const string selectedName = "file[1].txt";
+        const string otherName = "file1.txt";
+        repository.Module.GitExecutable.RunCommand("commit --quiet --allow-empty -m initial").Should().BeTrue();
+        repository.CreateRepoFile("", selectedName, "selected file");
+        repository.CreateRepoFile("", otherName, "other file");
+        repository.Module.GitExecutable.RunCommand("--literal-pathspecs add -- file[1].txt file1.txt").Should().BeTrue();
+
+        using ServiceContainer services = new();
+        GitExtensions.ServiceContainerRegistry.RegisterServices(services);
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(new GitUICommands(services, repository.Module));
+        using FileStatusList control = new() { UICommandsSource = source };
+        GitItemStatus selected = new(selectedName) { IsNew = true, Staged = StagedStatus.Index };
+        GitItemStatus other = new(otherName) { IsNew = true, Staged = StagedStatus.Index };
+        control.SetDiffs(new GitRevision(repository.Module.GetCurrentCheckout()), new GitRevision(ObjectId.IndexId), [selected, other]);
+        Window window = new() { Width = 360, Height = 240, Content = control };
+        FieldInfo messageHostField = typeof(WinFormsShims.ShimHost).GetField("_messageBoxHost", BindingFlags.Static | BindingFlags.NonPublic)!;
+        object? previousHost = messageHostField.GetValue(null);
+        WinFormsShims.IMessageBoxHost messages = Substitute.For<WinFormsShims.IMessageBoxHost>();
+        messages.Show(Arg.Any<WinFormsShims.IWin32Window?>(), Arg.Any<string?>(), Arg.Any<string?>(),
+                WinFormsShims.MessageBoxButtons.YesNo, Arg.Any<WinFormsShims.MessageBoxIcon>(), Arg.Any<WinFormsShims.MessageBoxDefaultButton>())
+            .Returns(WinFormsShims.DialogResult.Yes);
+
+        try
+        {
+            WinFormsShims.ShimHost.MessageBoxHost = messages;
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            control.SelectedGitItem = selected;
+            control.SelectedGitItems.Should().Equal(selected);
+            control.UpdateStatusOfMenuItems();
+            MenuItem action = control.FindControl<MenuItem>(delete ? "tsmiDeleteFile" : "tsmiUnstageFile")!;
+            action.IsVisible.Should().BeTrue();
+            action.IsEnabled.Should().BeTrue();
+
+            action.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+
+            repository.Module.GitExecutable.GetOutput("diff --cached --name-only -z")
+                .Split('\0', StringSplitOptions.RemoveEmptyEntries).Should().Equal(otherName);
+            File.Exists(Path.Combine(repository.Module.WorkingDir, selectedName)).Should().Be(!delete);
+            File.ReadAllText(Path.Combine(repository.Module.WorkingDir, otherName)).Should().Be("other file");
+        }
+        finally
+        {
+            messageHostField.SetValue(null, previousHost);
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void FileStatusList_should_keep_a_directory_that_replaces_a_confirmed_file(bool staged)
+    {
+        using JoinableTaskContextTestScope context = new();
+        using GitModuleTestHelper repository = new(nameof(FileStatusListTests));
+        const string name = "reviewed.txt";
+        IGitModule module = repository.Module;
+        module.GitExecutable.RunCommand("commit --quiet --allow-empty -m initial").Should().BeTrue();
+        repository.CreateRepoFile("", name, "reviewed file");
+        if (staged)
+        {
+            module.GitExecutable.RunCommand("add -- reviewed.txt").Should().BeTrue();
+        }
+
+        string repositoryDir = Path.TrimEndingDirectorySeparator(Path.GetFullPath(module.WorkingDir));
+        string selectedPath = Path.GetFullPath(Path.Combine(repositoryDir, name));
+        Path.GetDirectoryName(selectedPath).Should().Be(repositoryDir);
+        string unreviewed = Path.Combine(selectedPath, "new-content.txt");
+        using ServiceContainer services = new();
+        GitExtensions.ServiceContainerRegistry.RegisterServices(services);
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(new GitUICommands(services, module));
+        using FileStatusList control = new() { UICommandsSource = source };
+        GitItemStatus item = new(name) { IsNew = true, Staged = staged ? StagedStatus.Index : StagedStatus.WorkTree };
+        GitRevision head = new(module.GetCurrentCheckout());
+        GitRevision index = new(ObjectId.IndexId);
+        control.SetDiffs(staged ? head : index, staged ? index : new GitRevision(ObjectId.WorkTreeId), [item]);
+        Window window = new() { Width = 360, Height = 240, Content = control };
+        FieldInfo messageHostField = typeof(WinFormsShims.ShimHost).GetField("_messageBoxHost", BindingFlags.Static | BindingFlags.NonPublic)!;
+        object? previousHost = messageHostField.GetValue(null);
+        WinFormsShims.IMessageBoxHost messages = Substitute.For<WinFormsShims.IMessageBoxHost>();
+        messages.Show(Arg.Any<WinFormsShims.IWin32Window?>(), Arg.Any<string?>(), Arg.Any<string?>(),
+                WinFormsShims.MessageBoxButtons.YesNo, WinFormsShims.MessageBoxIcon.Warning, Arg.Any<WinFormsShims.MessageBoxDefaultButton>())
+            .Returns(_ =>
+            {
+                File.Delete(selectedPath);
+                Directory.CreateDirectory(selectedPath);
+                File.WriteAllText(unreviewed, "unreviewed contents");
+                return WinFormsShims.DialogResult.Yes;
+            });
+        try
+        {
+            WinFormsShims.ShimHost.MessageBoxHost = messages;
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            control.SelectedGitItem = item;
+            control.SelectedGitItems.Should().Equal(item);
+            control.UpdateStatusOfMenuItems();
+            MenuItem action = control.FindControl<MenuItem>("tsmiDeleteFile")!;
+            action.IsVisible.Should().BeTrue();
+            action.IsEnabled.Should().BeTrue();
+            action.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+
+            File.Exists(unreviewed).Should().BeTrue();
+            File.ReadAllText(unreviewed).Should().Be("unreviewed contents");
+            module.GitExecutable.GetOutput("diff --cached --name-only -z")
+                .Split('\0', StringSplitOptions.RemoveEmptyEntries).Should().Equal(staged ? [name] : Array.Empty<string>());
+            messages.Received(1).Show(Arg.Any<WinFormsShims.IWin32Window?>(),
+                Arg.Is<string?>(text => text != null && text.Contains(selectedPath, StringComparison.Ordinal)),
+                Arg.Any<string?>(), WinFormsShims.MessageBoxButtons.OK, WinFormsShims.MessageBoxIcon.Error,
+                Arg.Any<WinFormsShims.MessageBoxDefaultButton>());
+        }
+        finally
+        {
+            messageHostField.SetValue(null, previousHost);
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase("dash")]
+    [TestCase("selection")]
+    [TestCase("retry")]
+    public void FileStatusList_should_move_the_reviewed_file_through_the_native_prompt(string scenario)
+    {
+        using JoinableTaskContextTestScope context = new();
+        using GitModuleTestHelper repository = new(nameof(FileStatusListTests));
+        IGitModule module = repository.Module;
+        string oldName = scenario == "dash" ? "-old.txt" : "old.txt";
+        string newName = scenario == "dash" ? "-new.txt" : "renamed.txt";
+        const string existing = "already-there.txt";
+        module.SetSetting("core.hooksPath", Path.Combine(module.WorkingDir, "unused-hooks"));
+        repository.CreateRepoFile("", oldName, "approved file");
+        repository.CreateRepoFile("", existing, "existing destination");
+        module.GitExecutable.RunCommand("add -- .").Should().BeTrue();
+        module.GitExecutable.RunCommand("commit --quiet -m initial").Should().BeTrue();
+        string sourcePath = Path.Combine(module.WorkingDir, oldName);
+        File.AppendAllText(sourcePath, " updated");
+
+        using ServiceContainer services = new();
+        GitExtensions.ServiceContainerRegistry.RegisterServices(services);
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(new GitUICommands(services, module));
+        using FileStatusList control = new() { UICommandsSource = source };
+        GitItemStatus item = new(oldName) { IsChanged = true, IsTracked = true, Staged = StagedStatus.WorkTree };
+        control.SetDiffs(new GitRevision(ObjectId.IndexId), new GitRevision(ObjectId.WorkTreeId), [item]);
+        using InitializedTestForm window = new() { Width = 360, Height = 240, Content = control };
+        FieldInfo host = typeof(WinFormsShims.ShimHost).GetField("_messageBoxHost", BindingFlags.Static | BindingFlags.NonPublic)!;
+        object? previousHost = host.GetValue(null);
+        WinFormsShims.IMessageBoxHost messages = Substitute.For<WinFormsShims.IMessageBoxHost>();
+        List<string?> prompts = [];
+        using IDisposable observer = Window.WindowOpenedEvent.AddClassHandler<GitUI.ScriptsEngine.SimplePrompt>((prompt, _) =>
+            Dispatcher.UIThread.Post(() =>
+            {
+                TextBox text = prompt.FindControl<TextBox>("txtUserInput")!;
+                prompts.Add(text.Text);
+                if (scenario == "selection")
+                {
+                    control.SelectedGitItem = null;
+                }
+
+                if (prompts.Count > (scenario == "retry" ? 2 : 1))
+                {
+                    prompt.Close();
+                    return;
+                }
+
+                text.Text = scenario == "retry" && prompts.Count == 1 ? existing : newName;
+                prompt.FindControl<Button>("btnOk")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            }));
+        try
+        {
+            WinFormsShims.ShimHost.MessageBoxHost = messages;
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            control.SelectedGitItem = item;
+            control.SelectedGitItems.Should().Equal(item);
+            control.UpdateStatusOfMenuItems();
+            MenuItem action = control.FindControl<MenuItem>("tsmiMove")!;
+            action.IsVisible.Should().BeTrue();
+            action.IsEnabled.Should().BeTrue();
+            action.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+
+            string[] expectedPrompts = scenario == "retry" ? [oldName, existing] : [oldName];
+            prompts.Should().Equal(expectedPrompts);
+            messages.Received(scenario == "retry" ? 1 : 0).Show(Arg.Any<WinFormsShims.IWin32Window?>(),
+                Arg.Any<string?>(), Arg.Any<string?>(), WinFormsShims.MessageBoxButtons.OK, WinFormsShims.MessageBoxIcon.Error,
+                Arg.Any<WinFormsShims.MessageBoxDefaultButton>());
+            File.Exists(sourcePath).Should().BeFalse();
+            File.ReadAllText(Path.Combine(module.WorkingDir, newName)).Should().Be("approved file updated");
+            File.ReadAllText(Path.Combine(module.WorkingDir, existing)).Should().Be("existing destination");
+            module.GitExecutable.GetOutput("ls-files -z")
+                .Split('\0', StringSplitOptions.RemoveEmptyEntries).Should().BeEquivalentTo(existing, newName);
+        }
+        finally
+        {
+            host.SetValue(null, previousHost);
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase(false, false, null)]
+    [TestCase(false, true, null)]
+    [TestCase(true, true, null)]
+    [TestCase(false, true, "detached")]
+    [TestCase(true, true, "detached")]
+    [TestCase(false, true, "repository")]
+    [TestCase(true, true, "repository")]
+    public async Task FileStatusList_should_preserve_exports_when_a_selected_revision_has_no_blob(bool multiple, bool existing, string? pickerChange)
+    {
+        using AppSettingsTestScope settings = new();
+        using JoinableTaskContextTestScope context = new();
+        using GitModuleTestHelper repository = new(nameof(FileStatusListTests));
+        using GitModuleTestHelper? replacement = pickerChange == "repository" ? new(nameof(FileStatusListTests)) : null;
+        const string deletedName = "deleted.txt";
+        const string keptName = "nested space/empty [1].txt";
+        repository.CreateRepoFile("", deletedName, "before deletion");
+        repository.CreateRepoFile("nested space", "empty [1].txt", "");
+        repository.Module.GitExecutable.RunCommand("add -- .").Should().BeTrue();
+        repository.Module.GitExecutable.RunCommand("commit --quiet -m original").Should().BeTrue();
+        GitRevision first = new(repository.Module.GetCurrentCheckout());
+        repository.Module.GitExecutable.RunCommand("rm -- deleted.txt").Should().BeTrue();
+        repository.Module.GitExecutable.RunCommand("commit --quiet -m delete-file").Should().BeTrue();
+        GitRevision second = new(repository.Module.GetCurrentCheckout());
+
+        string destination = Path.Combine(repository.Module.WorkingDir, "export");
+        Directory.CreateDirectory(destination);
+        string deletedOutput = Path.Combine(destination, deletedName);
+        if (existing)
+        {
+            File.WriteAllText(deletedOutput, "prior export");
+        }
+
+        string keptOutput = Path.Combine(destination, keptName);
+        if (multiple && pickerChange is not null)
+        {
+            Directory.CreateDirectory(Path.GetDirectoryName(keptOutput)!);
+            File.WriteAllText(keptOutput, "prior retained export");
+        }
+
+        Window? pickerOwner = null;
+        IGitUICommands? replacementCommands = null;
+        IGitUICommands? currentCommands = null;
+        IStorageProvider storage = Substitute.For<IStorageProvider>();
+        IStorageFolder outputFolder = Substitute.For<IStorageFolder>();
+        outputFolder.Path.Returns(new Uri(destination));
+        storage.TryGetFolderFromPathAsync(Arg.Is<Uri>(uri =>
+            Path.TrimEndingDirectorySeparator(uri.LocalPath) == destination)).Returns(outputFolder);
+        storage.OpenFolderPickerAsync(Arg.Any<FolderPickerOpenOptions>()).Returns(_ =>
+        {
+            ApplyPickerChange();
+            return Task.FromResult<IReadOnlyList<IStorageFolder>>([outputFolder]);
+        });
+        IStorageFile outputFile = Substitute.For<IStorageFile>();
+        outputFile.Path.Returns(new Uri(deletedOutput));
+        storage.SaveFilePickerAsync(Arg.Any<FilePickerSaveOptions>()).Returns(_ =>
+        {
+            ApplyPickerChange();
+            return outputFile;
+        });
+        IStorageProviderFactory factory = Substitute.For<IStorageProviderFactory>();
+        factory.CreateProvider(Arg.Any<TopLevel>()).Returns(storage);
+        using IDisposable locator = FileRevealTests.InstallStorageFactory(factory);
+
+        using ServiceContainer services = new();
+        GitExtensions.ServiceContainerRegistry.RegisterServices(services);
+        IXdgDesktopPortal portal = Substitute.For<IXdgDesktopPortal>();
+        portal.IsInterfaceAvailableAsync(XdgDesktopPortal.FileChooserInterface).Returns(true);
+        portal.ShowFileChooserAsync(Arg.Is<XdgFileChooserRequest>(request => request.Directory == multiple && request.Save != multiple)).Returns(_ =>
+        {
+            ApplyPickerChange();
+            return new XdgFileChooserResult(0, [new Uri(multiple ? destination : deletedOutput)]);
+        });
+        services.RemoveService(typeof(IXdgDesktopPortal));
+        services.AddService(typeof(IXdgDesktopPortal), portal);
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        currentCommands = new GitUICommands(services, repository.Module);
+        replacementCommands = replacement is null ? null : new GitUICommands(services, replacement.Module);
+        source.UICommands.Returns(_ => currentCommands!);
+        using FileStatusList control = new() { UICommandsSource = source, SelectionMode = SelectionMode.Multiple };
+        GitItemStatus deleted = new(deletedName) { IsTracked = true, IsDeleted = true };
+        GitItemStatus kept = new(keptName) { IsTracked = true, IsChanged = true };
+        control.SetDiffs(first, second, multiple ? [deleted, kept] : [pickerChange is null ? deleted : kept]);
+        Window window = new() { Width = 640, Height = 360, Content = control };
+        pickerOwner = window;
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            if (multiple)
+            {
+                control.SetSelectionFilter(@"\.txt$").Should().Be(2);
+            }
+            else
+            {
+                control.SelectedGitItem = pickerChange is null ? deleted : kept;
+            }
+
+            ContextMenu menu = control.FindControl<ContextMenu>("ItemContextMenu")!;
+            control.FindControl<TreeView>("tvDiffFiles")!.RaiseEvent(new ContextRequestedEventArgs());
+            menu.IsOpen.Should().BeTrue();
+            MenuItem save = control.FindControl<MenuItem>("tsmiSaveAs")!;
+            save.IsVisible.Should().BeTrue();
+            save.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+            await ThreadHelper.JoinPendingOperationsAsync(deadline.Token);
+
+            if (OperatingSystem.IsLinux())
+            {
+                await portal.Received(1).ShowFileChooserAsync(Arg.Is<XdgFileChooserRequest>(
+                    request => request.Directory == multiple && request.Save != multiple));
+
+                if (multiple)
+                {
+                    await storage.Received(1).TryGetFolderFromPathAsync(Arg.Is<Uri>(uri =>
+                        Path.TrimEndingDirectorySeparator(uri.LocalPath) == destination));
+                }
+            }
+            else if (multiple)
+            {
+                await storage.Received(1).OpenFolderPickerAsync(Arg.Any<FolderPickerOpenOptions>());
+            }
+            else
+            {
+                await storage.Received(1).SaveFilePickerAsync(Arg.Any<FilePickerSaveOptions>());
+            }
+
+            if (existing)
+            {
+                File.ReadAllText(deletedOutput).Should().Be("prior export");
+            }
+            else
+            {
+                File.Exists(deletedOutput).Should().BeFalse();
+            }
+
+            if (multiple && pickerChange is null)
+            {
+                File.ReadAllBytes(keptOutput).Should().BeEmpty();
+            }
+            else if (multiple)
+            {
+                File.ReadAllText(keptOutput).Should().Be("prior retained export");
+            }
+        }
+        finally
+        {
+            control.FindControl<ContextMenu>("ItemContextMenu")!.Close();
+            window.Close();
+        }
+
+        void ApplyPickerChange()
+        {
+            if (pickerChange == "detached")
+            {
+                pickerOwner!.Content = null;
+            }
+            else if (pickerChange == "repository")
+            {
+                currentCommands = replacementCommands;
+            }
+        }
+    }
+
+    [AvaloniaTest]
+    [Platform(Include = "Win")]
+    [TestCase(false, true)]
+    [TestCase(true, true)]
+    [TestCase(true, false)]
+    public async Task FileStatusList_should_export_relative_to_the_selected_source_directory(bool multiple, bool sharedDirectory)
+    {
+        using AppSettingsTestScope settings = new();
+        using JoinableTaskContextTestScope context = new();
+        using GitModuleTestHelper repository = new(nameof(FileStatusListTests));
+        const string firstName = "shared/first.txt";
+        string secondDirectory = sharedDirectory ? "shared/nested space" : "other/nested space";
+        string secondName = $"{secondDirectory}/second.txt";
+        repository.CreateRepoFile("shared", "first.txt", "first");
+        repository.CreateRepoFile(secondDirectory, "second.txt", "second");
+        repository.Module.GitExecutable.RunCommand("add -- .").Should().BeTrue();
+        repository.Module.GitExecutable.RunCommand("commit --quiet -m source-files").Should().BeTrue();
+        GitRevision revision = new(repository.Module.GetCurrentCheckout());
+        string sourceDirectory = sharedDirectory
+            ? Path.Combine(repository.Module.WorkingDir, "shared")
+            : repository.Module.WorkingDir;
+        string destination = Path.Combine(repository.Module.WorkingDir, "export");
+        Directory.CreateDirectory(destination);
+
+        IStorageProvider storage = Substitute.For<IStorageProvider>();
+        IStorageFolder sourceFolder = Substitute.For<IStorageFolder>();
+        sourceFolder.Path.Returns(new Uri(sourceDirectory));
+        storage.TryGetFolderFromPathAsync(Arg.Is<Uri>(uri =>
+            Path.TrimEndingDirectorySeparator(Path.GetFullPath(uri.LocalPath))
+                == Path.TrimEndingDirectorySeparator(Path.GetFullPath(sourceDirectory)))).Returns(sourceFolder);
+        IStorageFolder outputFolder = Substitute.For<IStorageFolder>();
+        outputFolder.Path.Returns(new Uri(destination));
+        FolderPickerOpenOptions? folderRequest = null;
+        storage.OpenFolderPickerAsync(Arg.Do<FolderPickerOpenOptions>(options => folderRequest = options))
+            .Returns(Task.FromResult<IReadOnlyList<IStorageFolder>>([outputFolder]));
+        IStorageFile outputFile = Substitute.For<IStorageFile>();
+        string firstOutput = Path.Combine(destination, multiple && !sharedDirectory ? firstName : "first.txt");
+        outputFile.Path.Returns(new Uri(firstOutput));
+        FilePickerSaveOptions? fileRequest = null;
+        storage.SaveFilePickerAsync(Arg.Do<FilePickerSaveOptions>(options => fileRequest = options)).Returns(outputFile);
+        IStorageProviderFactory factory = Substitute.For<IStorageProviderFactory>();
+        factory.CreateProvider(Arg.Any<TopLevel>()).Returns(storage);
+        using IDisposable locator = FileRevealTests.InstallStorageFactory(factory);
+
+        using ServiceContainer services = new();
+        GitExtensions.ServiceContainerRegistry.RegisterServices(services);
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(new GitUICommands(services, repository.Module));
+        using FileStatusList control = new() { UICommandsSource = source, SelectionMode = SelectionMode.Multiple };
+        GitItemStatus first = new(firstName) { IsTracked = true, IsChanged = true };
+        GitItemStatus second = new(secondName) { IsTracked = true, IsChanged = true };
+        control.SetDiffs(null, revision, [first, second]);
+        Window window = new() { Width = 640, Height = 360, Content = control };
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            if (multiple)
+            {
+                control.SetSelectionFilter(@"\.txt$").Should().Be(2);
+            }
+            else
+            {
+                control.SelectedGitItem = first;
+            }
+
+            MenuItem save = control.FindControl<MenuItem>("tsmiSaveAs")!;
+            save.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+            await ThreadHelper.JoinPendingOperationsAsync(deadline.Token);
+
+            if (multiple)
+            {
+                string secondOutput = Path.Combine(destination, sharedDirectory ? "nested space/second.txt" : secondName);
+                File.Exists(secondOutput).Should().BeTrue("export should omit the shared source prefix and preserve subdirectory names");
+                File.ReadAllText(secondOutput).Should().Be("second");
+                if (sharedDirectory)
+                {
+                    Directory.Exists(Path.Combine(destination, "shared")).Should().BeFalse();
+                }
+
+                folderRequest.Should().NotBeNull();
+                folderRequest!.SuggestedStartLocation.Should().BeSameAs(sourceFolder);
+            }
+            else
+            {
+                fileRequest.Should().NotBeNull();
+                fileRequest!.SuggestedStartLocation.Should().BeSameAs(sourceFolder);
+                fileRequest.SuggestedFileName.Should().Be("first.txt");
+                fileRequest.DefaultExtension.Should().Be("txt");
+            }
+
+            File.ReadAllText(firstOutput).Should().Be("first");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task FileStatusList_should_copy_an_ai_prompt_for_the_selected_file(bool fileExists)
+    {
+        AvaloniaSynchronizationContext.InstallIfNeeded();
+        ThreadHelper.JoinableTaskContext = new JoinableTaskContext();
+        using AppSettingsTestScope settings = new();
+        using GitModuleTestHelper repository = new(nameof(FileStatusListTests));
+        const string selectedName = "selected.txt";
+        const string otherName = "unselected.txt";
+        const string prefix = "Review this";
+        const string suffix = "Summarize findings";
+        const string previousText = "Existing clipboard contents";
+        const string selectedText = "a selected change";
+        const string otherText = "an unselected change";
+        DetailedSettings.AiDiffPromptPrefix[repository.Module.LocalSettings] = prefix;
+        DetailedSettings.AiDiffPromptSuffix[repository.Module.LocalSettings] = suffix;
+        repository.CreateRepoFile("", otherName, otherText);
+        if (fileExists)
+        {
+            repository.CreateRepoFile("", selectedName, selectedText);
+        }
+
+        using ServiceContainer services = new();
+        GitExtensions.ServiceContainerRegistry.RegisterServices(services);
+        GitUICommands commands = new(services, repository.Module);
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(commands);
+        using FileStatusList control = new() { UICommandsSource = source };
+        GitItemStatus selected = new(selectedName) { Staged = StagedStatus.WorkTree, IsNew = true };
+        GitItemStatus other = new(otherName) { Staged = StagedStatus.WorkTree, IsNew = true };
+        control.SetDiffs(new GitRevision(ObjectId.IndexId), new GitRevision(ObjectId.WorkTreeId), [selected, other]);
+        Window window = new() { Width = 640, Height = 360, Content = control };
+        FieldInfo messageBoxHostField = typeof(WinFormsShims.ShimHost).GetField("_messageBoxHost", BindingFlags.Static | BindingFlags.NonPublic)!;
+        WinFormsShims.IMessageBoxHost? previousHost = (WinFormsShims.IMessageBoxHost?)messageBoxHostField.GetValue(null);
+        WinFormsShims.IMessageBoxHost messageHost = Substitute.For<WinFormsShims.IMessageBoxHost>();
+        TaskCompletionSource<(string? Caption, string? Text)> notice = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        messageHost.Show(Arg.Any<WinFormsShims.IWin32Window?>(), Arg.Any<string?>(), Arg.Any<string?>(),
+                WinFormsShims.MessageBoxButtons.OK, Arg.Any<WinFormsShims.MessageBoxIcon>(), Arg.Any<WinFormsShims.MessageBoxDefaultButton>())
+            .Returns(call =>
+            {
+                notice.TrySetResult((call.ArgAt<string?>(2), call.ArgAt<string?>(1)));
+                return WinFormsShims.DialogResult.OK;
+            });
+
+        try
+        {
+            WinFormsShims.ShimHost.MessageBoxHost = messageHost;
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+            await window.Clipboard!.SetTextAsync(previousText);
+
+            TreeView diffTree = control.FindControl<TreeView>("tvDiffFiles")!;
+            control.SelectFileOrFolder(RelativePath.From(selectedName)).Should().BeTrue();
+            TreeViewItem row = diffTree.ContainerFromItem(diffTree.SelectedItem!).Should().BeOfType<TreeViewItem>().Which;
+            Control header = row.GetVisualDescendants().OfType<Control>().Single(item => item.Name == "PART_HeaderPresenter");
+            Point point = header.TranslatePoint(new Point(header.Bounds.Width / 2, header.Bounds.Height / 2), window)!.Value;
+            window.MouseDown(point, MouseButton.Right);
+            window.MouseUp(point, MouseButton.Right);
+            Dispatcher.UIThread.RunJobs();
+            diffTree.ContextMenu!.IsOpen.Should().BeTrue();
+            control.SelectedGitItems.Should().Equal(selected);
+
+            MenuItem copyPrompt = control.FindControl<MenuItem>("tsmiCopyAiPromptToClipboard").Should().BeOfType<MenuItem>().Subject;
+            copyPrompt.IsEnabled.Should().BeTrue();
+            copyPrompt.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            (string? caption, string? text) = await notice.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            caption.Should().Be("AI prompt");
+            string? copied = await window.Clipboard!.TryGetTextAsync();
+            if (fileExists)
+            {
+                string expected = string.Join(Environment.NewLine, prefix, "--- /dev/null", $"+++ b/{selectedName}", "@@ -0,0 +1,1 @@", $"+{selectedText}", suffix);
+                copied.Should().Be(expected);
+                text.Should().Be($"AI prompt with {expected.Length} chars copied to clipboard.");
+            }
+            else
+            {
+                copied.Should().Be(previousText);
+                text.Should().Be("No changes found for the selected files.");
+            }
+        }
+        finally
+        {
+            control.FindControl<ContextMenu>("ItemContextMenu")!.Close();
+            window.Close();
+            WinFormsShims.ShimHost.MessageBoxHost = previousHost!;
+        }
+    }
+
+    [AvaloniaTest]
     public void FileStatusList_should_render_revision_summary_as_a_separate_non_file_parent()
     {
         FileStatusList control = new() { GroupByRevision = true };
@@ -883,7 +2302,7 @@ public sealed class FileStatusListTests
             isFileTreeMode: false);
 
         TreeView diffTree = control.FindControl<TreeView>("tvDiffFiles")!;
-        FileStatusList.DiffTreeNode header = diffTree.Items.Cast<FileStatusList.DiffTreeNode>().Single();
+        DiffTreeNode header = diffTree.Items.Cast<DiffTreeNode>().Single();
         header.Text.Should().Be("(2) Diff with parent");
         header.IsGroupHeader.Should().BeTrue();
         header.Item.Should().BeNull();
@@ -916,7 +2335,7 @@ public sealed class FileStatusListTests
             TreeView diffTree = control.FindControl<TreeView>("tvDiffFiles")!;
             diffTree.IsVisible.Should().BeTrue();
             control.FindControl<ListBox>("lstFiles")!.IsVisible.Should().BeFalse();
-            FileStatusList.DiffTreeNode root = diffTree.Items.Cast<FileStatusList.DiffTreeNode>().Single();
+            DiffTreeNode root = diffTree.Items.Cast<DiffTreeNode>().Single();
             root.Text.Should().Be("src");
             root.IsGroupHeader.Should().BeFalse();
             root.Children.Should().ContainSingle().Which.Text.Should().Be("only.cs");
@@ -949,9 +2368,9 @@ public sealed class FileStatusListTests
                 [new FileStatusWithDescription(null, revision, "Diff with parent", [first, second, separate])],
                 isFileTreeMode: false);
 
-            FileStatusList.DiffTreeNode[] roots =
+            DiffTreeNode[] roots =
             [
-                .. control.FindControl<TreeView>("tvDiffFiles")!.Items.Cast<FileStatusList.DiffTreeNode>(),
+                .. control.FindControl<TreeView>("tvDiffFiles")!.Items.Cast<DiffTreeNode>(),
             ];
             roots.Select(node => node.Text).Should().Equal("eng/avalonia", "src/app/GitUI.Avalonia/LeftPanel");
             roots[0].Children.Should().ContainSingle().Which.Text.Should().Be("framework-adaptations.json");
@@ -983,8 +2402,8 @@ public sealed class FileStatusListTests
                 [new FileStatusWithDescription(null, revision, "Diff with parent", [item])],
                 isFileTreeMode: false);
 
-            FileStatusList.DiffTreeNode root = control.FindControl<TreeView>("tvDiffFiles")!.Items
-                .Cast<FileStatusList.DiffTreeNode>()
+            DiffTreeNode root = control.FindControl<TreeView>("tvDiffFiles")!.Items
+                .Cast<DiffTreeNode>()
                 .Single();
             root.Text.Should().Be("src/only.cs");
             root.Item?.Item.Should().BeSameAs(item);
@@ -1044,7 +2463,7 @@ public sealed class FileStatusListTests
             TreeView diffTree = control.FindControl<TreeView>("tvDiffFiles")!;
             diffTree.IsVisible.Should().BeTrue();
             control.FindControl<ListBox>("lstFiles")!.IsVisible.Should().BeFalse();
-            FileStatusList.DiffTreeNode root = diffTree.Items.Cast<FileStatusList.DiffTreeNode>().Single();
+            DiffTreeNode root = diffTree.Items.Cast<DiffTreeNode>().Single();
             root.Text.Should().Be("src");
             root.Children.Should().ContainSingle().Which.Text.Should().Be("App.cs");
             root.Children.Single().Item?.FirstRevision.Should().BeSameAs(first);
@@ -1184,7 +2603,7 @@ public sealed class FileStatusListTests
 
         control.SetDiffs(groups, isFileTreeMode: false);
         TreeView diffTree = control.FindControl<TreeView>("tvDiffFiles")!;
-        FileStatusList.DiffTreeNode[] roots = [.. diffTree.Items.Cast<FileStatusList.DiffTreeNode>()];
+        DiffTreeNode[] roots = [.. diffTree.Items.Cast<DiffTreeNode>()];
         roots.Should().HaveCount(3);
         roots[0].Text.Should().Be("(2) Changes");
         roots[1].Text.Should().Be("(0) No changes");
@@ -1199,7 +2618,7 @@ public sealed class FileStatusListTests
         control.SetFilter("source");
         control.GitItemFilteredStatuses.Count.Should().Be(3, "the empty-group status and range-diff marker remain present through file filters");
 
-        roots = [.. diffTree.Items.Cast<FileStatusList.DiffTreeNode>()];
+        roots = [.. diffTree.Items.Cast<DiffTreeNode>()];
         roots[0].Text.Should().Be("(1/2) Changes");
         roots[1].Text.Should().Be("(0) No changes");
         roots[2].Item?.Item.Should().Be(range);
@@ -1238,7 +2657,7 @@ public sealed class FileStatusListTests
             onlyA.IsChecked.Should().BeFalse();
             control.GitItemFilteredStatuses.Should().Equal(keep, range);
             TreeView diffTree = control.FindControl<TreeView>("tvDiffFiles")!;
-            FileStatusList.DiffTreeNode rangeRoot = diffTree.Items.Cast<FileStatusList.DiffTreeNode>().Last();
+            DiffTreeNode rangeRoot = diffTree.Items.Cast<DiffTreeNode>().Last();
             rangeRoot.Item?.Item.Should().BeSameAs(range);
             rangeRoot.IsGroupHeader.Should().BeFalse();
         }
@@ -1279,7 +2698,7 @@ public sealed class FileStatusListTests
             ],
             isFileTreeMode: false);
 
-            FileStatusList.DiffTreeNode[] roots = [.. control.FindControl<TreeView>("tvDiffFiles")!.Items.Cast<FileStatusList.DiffTreeNode>()];
+            DiffTreeNode[] roots = [.. control.FindControl<TreeView>("tvDiffFiles")!.Items.Cast<DiffTreeNode>()];
             roots.Should().HaveCount(3);
             roots[0].IsExpanded.Should().BeFalse();
             roots[1].IsExpanded.Should().BeTrue();
@@ -1287,7 +2706,7 @@ public sealed class FileStatusListTests
             roots[1].Children.SelectMany(Flatten).Count(node => node.Item is not null).Should().Be(count);
             if (!flat)
             {
-                FileStatusList.DiffTreeNode[] folders = [.. roots[1].Children.SelectMany(Flatten).Where(node => node.Item is null)];
+                DiffTreeNode[] folders = [.. roots[1].Children.SelectMany(Flatten).Where(node => node.Item is null)];
                 folders.Should().NotBeEmpty();
                 folders.Select(node => node.IsExpanded).Should().AllBeEquivalentTo(count < 100);
             }
@@ -1314,9 +2733,9 @@ public sealed class FileStatusListTests
         ],
         isFileTreeMode: false);
 
-        FileStatusList.DiffTreeNode[] roots =
+        DiffTreeNode[] roots =
         [
-            .. control.FindControl<TreeView>("tvDiffFiles")!.Items.Cast<FileStatusList.DiffTreeNode>(),
+            .. control.FindControl<TreeView>("tvDiffFiles")!.Items.Cast<DiffTreeNode>(),
         ];
         roots[0].IsExpanded.Should().BeFalse();
         roots[1].IsExpanded.Should().BeTrue();
@@ -1338,8 +2757,8 @@ public sealed class FileStatusListTests
         isFileTreeMode: false);
 
         TreeView diffTree = control.FindControl<TreeView>("tvDiffFiles")!;
-        FileStatusList.DiffTreeNode secondNode = diffTree.Items
-            .Cast<FileStatusList.DiffTreeNode>()
+        DiffTreeNode secondNode = diffTree.Items
+            .Cast<DiffTreeNode>()
             .ElementAt(1)
             .Children.SelectMany(Flatten)
             .Single(node => node.Item is not null);
@@ -1732,10 +3151,10 @@ public sealed class FileStatusListTests
         }
     }
 
-    private static IEnumerable<FileStatusList.DiffTreeNode> Flatten(FileStatusList.DiffTreeNode node)
+    private static IEnumerable<DiffTreeNode> Flatten(DiffTreeNode node)
     {
         yield return node;
-        foreach (FileStatusList.DiffTreeNode child in node.Children.SelectMany(Flatten))
+        foreach (DiffTreeNode child in node.Children.SelectMany(Flatten))
         {
             yield return child;
         }

@@ -1,7 +1,11 @@
 using System.ComponentModel.Design;
+using System.Reflection;
+using Avalonia.Controls;
+using Avalonia.Controls.Platform;
 using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
 using Avalonia.Interactivity;
+using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using GitCommands;
 using GitCommands.Git;
@@ -12,9 +16,11 @@ using GitExtensions.Extensibility.Translations;
 using GitExtUtils;
 using GitUI;
 using GitUI.CommandsDialogs;
+using GitUI.HelperDialogs;
 using GitUIPluginInterfaces;
 using Microsoft.VisualStudio.Threading;
 using NSubstitute;
+using WinFormsShims = GitExtensions.Shims.WinForms;
 
 namespace GitExtensionsTests;
 
@@ -63,6 +69,97 @@ public sealed class ApplyPatchTests
         AppSettings.CloseProcessDialog = _closeProcessDialog;
         _serviceContainer.Dispose();
         TestDirectory.Delete(_workingDirectory);
+    }
+
+    [AvaloniaTest]
+    [Platform(Include = "Win")]
+    [TestCase(true)]
+    [TestCase(false)]
+    public void FormApplyPatch_should_browse_from_the_current_directory_and_keep_the_existing_path_on_cancel(bool select)
+    {
+        GitModule module = CreateRepository();
+        string previousPath = Path.Combine(_workingDirectory, "previous.patch");
+        string selectedPath = Path.Combine(_workingDirectory, "selected.patch");
+        string currentPath = Environment.CurrentDirectory;
+        IStorageFolder currentDirectory = Substitute.For<IStorageFolder>();
+        currentDirectory.Path.Returns(new Uri(currentPath));
+        IStorageProvider storage = Substitute.For<IStorageProvider>();
+        storage.TryGetFolderFromPathAsync(Arg.Is<Uri>(path =>
+            string.Equals(Path.TrimEndingDirectorySeparator(path.LocalPath), currentPath, StringComparison.OrdinalIgnoreCase)))
+            .Returns(currentDirectory);
+        IStorageFile selectedFile = Substitute.For<IStorageFile>();
+        selectedFile.Path.Returns(new Uri(selectedPath));
+        FilePickerOpenOptions? request = null;
+        storage.OpenFilePickerAsync(Arg.Do<FilePickerOpenOptions>(options => request = options))
+            .Returns(Task.FromResult<IReadOnlyList<IStorageFile>>(select ? [selectedFile] : []));
+        IStorageProviderFactory factory = Substitute.For<IStorageProviderFactory>();
+        factory.CreateProvider(Arg.Any<TopLevel>()).Returns(storage);
+        using IDisposable locator = FileRevealTests.InstallStorageFactory(factory);
+        using FormApplyPatch form = new(new GitUICommands(_serviceContainer, module));
+        form.SetPatchFile(previousPath);
+        try
+        {
+            form.Show();
+            form.FindControl<Button>("BrowsePatch")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Dispatcher.UIThread.RunJobs();
+
+            request.Should().NotBeNull();
+            request!.SuggestedStartLocation.Should().BeSameAs(currentDirectory);
+            request.FileTypeFilter!.Single().Patterns.Should().Equal("*.patch");
+            form.FindControl<TextBox>("PatchFile")!.Text.Should().Be(select ? selectedPath : previousPath);
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(true)]
+    [TestCase(false)]
+    public void Apply_should_require_a_path_for_the_selected_mode_when_the_other_field_has_a_value(bool fileMode)
+    {
+        using TranslationTestScope translation = new("");
+        IGitModule module = Substitute.For<IGitModule>();
+        module.WorkingDir.Returns(_workingDirectory);
+        module.GetRebaseDir().Returns(Path.Combine(_workingDirectory, "rebase-apply") + Path.DirectorySeparatorChar);
+        module.GetPathForGitExecution(Arg.Any<string?>()).Returns(_ => throw new AssertionException("An empty patch path reached Git."));
+        module.ApplyPatch(Arg.Any<string>(), Arg.Any<ArgumentString>()).Returns(_ => throw new AssertionException("An empty patch directory reached Git."));
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        WinFormsShims.IMessageBoxHost messages = Substitute.For<WinFormsShims.IMessageBoxHost>();
+        FieldInfo hostField = typeof(WinFormsShims.ShimHost).GetField("_messageBoxHost", BindingFlags.Static | BindingFlags.NonPublic)!;
+        object? previousHost = hostField.GetValue(null);
+        using FormApplyPatch form = new(commands);
+        if (fileMode)
+        {
+            form.SetPatchDir(_workingDirectory);
+            form.SetPatchFile(string.Empty);
+        }
+        else
+        {
+            form.SetPatchFile(Path.Combine(_workingDirectory, "previous.patch"));
+            form.SetPatchDir(string.Empty);
+        }
+
+        try
+        {
+            WinFormsShims.ShimHost.MessageBoxHost = messages;
+            form.Show();
+            form.PatchFileMode.IsChecked.Should().Be(fileMode);
+            form.PatchDirMode.IsChecked.Should().Be(!fileMode);
+            form.Apply.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            messages.Received(1).Show(form, "Please select a patch to apply", GitUI.TranslatedStrings.Error,
+                WinFormsShims.MessageBoxButtons.OK, WinFormsShims.MessageBoxIcon.Error, WinFormsShims.MessageBoxDefaultButton.Button1);
+            module.DidNotReceiveWithAnyArgs().GetPathForGitExecution(default);
+            module.DidNotReceiveWithAnyArgs().ApplyPatch(default!, default);
+        }
+        finally
+        {
+            hostField.SetValue(null, previousHost);
+            form.Close();
+        }
     }
 
     [AvaloniaTest]
@@ -154,6 +251,120 @@ public sealed class ApplyPatchTests
     }
 
     [AvaloniaTest]
+    public void FormApplyPatch_should_keep_a_rejected_mailbox_directory_open_for_retry()
+    {
+        GitModule module = CreateRepository();
+        string trackedFile = Path.Combine(_workingDirectory, "tracked.txt");
+        string patchDirectory = Directory.CreateDirectory(Path.Combine(_workingDirectory, "mailbox patches")).FullName;
+        File.WriteAllText(trackedFile, "mailbox change\n");
+        module.GitExecutable.RunCommand("commit --quiet -am mailbox-change").Should().BeTrue();
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("format-patch") { "-1", "-o", patchDirectory.Quote() }).Should().BeTrue();
+        string patchFile = Directory.GetFiles(patchDirectory).Should().ContainSingle().Subject;
+        byte[] originalPatch = File.ReadAllBytes(patchFile);
+        module.GitExecutable.RunCommand("switch --quiet -c apply-mailbox-base HEAD^").Should().BeTrue();
+        File.WriteAllText(patchFile, "This file does not contain a Git mailbox patch.");
+
+        WinFormsShims.IMessageBoxHost messages = Substitute.For<WinFormsShims.IMessageBoxHost>();
+        FieldInfo hostField = typeof(WinFormsShims.ShimHost).GetField("_messageBoxHost", BindingFlags.Static | BindingFlags.NonPublic)!;
+        object? previousHost = hostField.GetValue(null);
+        using FormApplyPatch form = new(new GitUICommands(_serviceContainer, module));
+        form.SetPatchDir(patchDirectory);
+        try
+        {
+            WinFormsShims.ShimHost.MessageBoxHost = messages;
+            form.Show();
+
+            Action apply = () => form.Apply.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            apply.Should().NotThrow();
+
+            form.IsVisible.Should().BeTrue();
+            form.Apply.IsEnabled.Should().BeFalse();
+            form.Abort.IsEnabled.Should().BeTrue();
+            form.FindControl<TextBox>("PatchDir")!.Text.Should().Be(patchDirectory);
+            module.InTheMiddleOfPatch().Should().BeTrue();
+            File.ReadAllText(trackedFile).Should().Be("initial line\n");
+            messages.Received(1).Show(form, Arg.Is<string>(text => text.Contains("git am --abort", StringComparison.Ordinal)),
+                GitUI.TranslatedStrings.Error, WinFormsShims.MessageBoxButtons.OK, WinFormsShims.MessageBoxIcon.Error, WinFormsShims.MessageBoxDefaultButton.Button1);
+
+            form.Abort.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            module.InTheMiddleOfPatch().Should().BeFalse();
+            form.Apply.IsEnabled.Should().BeTrue();
+
+            File.WriteAllBytes(patchFile, originalPatch);
+            apply();
+
+            File.ReadAllText(trackedFile).Should().Be("mailbox change\n");
+            form.IsVisible.Should().BeFalse();
+        }
+        finally
+        {
+            hostField.SetValue(null, previousHost);
+            if (form.IsVisible)
+            {
+                form.Close();
+            }
+        }
+    }
+
+    [AvaloniaTest]
+    public void FormApplyPatch_should_keep_a_rejected_file_open_for_retry()
+    {
+        GitModule module = CreateRepository();
+        string trackedFile = Path.Combine(_workingDirectory, "tracked.txt");
+        File.WriteAllText(trackedFile, "patched line\n");
+        string patch = module.GitExecutable.GetOutput(new GitArgumentBuilder("diff"));
+        string patchFile = Path.Combine(_workingDirectory, "change.patch");
+        File.WriteAllText(patchFile, patch);
+        File.WriteAllText(trackedFile, "incompatible line\n");
+
+        GitUICommands commands = new(_serviceContainer, module);
+        using FormApplyPatch form = new(commands);
+        form.SetPatchFile(patchFile);
+        form.Show();
+
+        string? failure = null;
+        DateTime timeout = DateTime.UtcNow.AddSeconds(30);
+        using (DispatcherTimer.Run(() =>
+        {
+            if (form.OwnedWindows.OfType<FormProcess>().SingleOrDefault() is not { } process)
+            {
+                return true;
+            }
+
+            if (process.FindControl<Button>("Ok") is { IsEnabled: true } ok)
+            {
+                failure = process.ErrorOccurred() ? process.GetOutputString() : null;
+                ok.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                return false;
+            }
+
+            if (DateTime.UtcNow >= timeout)
+            {
+                process.FindControl<Button>("Abort")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                return false;
+            }
+
+            return true;
+        }, TimeSpan.FromMilliseconds(20)))
+        {
+            form.Apply.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        }
+
+        failure.Should().Contain("tracked.txt");
+        form.IsVisible.Should().BeTrue();
+        form.Apply.IsEnabled.Should().BeTrue();
+        form.FindControl<TextBox>("PatchFile")!.Text.Should().Be(patchFile);
+        File.ReadAllText(trackedFile).Should().Be("incompatible line\n");
+        module.InTheMiddleOfPatch().Should().BeFalse();
+
+        File.WriteAllText(trackedFile, "initial line\n");
+        form.Apply.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+        File.ReadAllText(trackedFile).Should().Be("patched line\n");
+        form.IsVisible.Should().BeFalse();
+    }
+
+    [AvaloniaTest]
     public void FormApplyPatch_should_control_and_abort_a_real_conflicted_mailbox_patch()
     {
         GitModule module = CreateConflictedMailboxPatch();
@@ -180,8 +391,32 @@ public sealed class ApplyPatchTests
         module.InTheMiddleOfPatch().Should().BeFalse();
         module.InTheMiddleOfConflictedMerge().Should().BeFalse();
         File.ReadAllText(Path.Combine(_workingDirectory, "tracked.txt")).Should().Be("target line\n");
+        form.PatchGrid.PatchFiles.Should().BeEmpty();
         form.Apply.IsEnabled.Should().BeTrue();
         form.Close();
+    }
+
+    [AvaloniaTest]
+    public void Patch_grid_should_load_the_source_patch_list_when_shown()
+    {
+        GitModule module = CreateConflictedMailboxPatch();
+        GitUICommands commands = new(_serviceContainer, module);
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(commands);
+        PatchGrid grid = new() { UICommandsSource = source };
+        Window window = new() { Content = grid, Width = 800, Height = 300 };
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+
+            PatchFile applying = grid.PatchFiles.Should().ContainSingle(patch => patch.IsNext).Subject;
+            grid.FindControl<ListBox>("Patches")!.SelectedItem.Should().BeSameAs(applying);
+        }
+        finally
+        {
+            window.Close();
+        }
     }
 
     private GitModule CreateRepository()

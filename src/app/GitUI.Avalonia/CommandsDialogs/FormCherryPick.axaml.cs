@@ -27,6 +27,8 @@ public partial class FormCherryPick : GitExtensionsDialog
 
     private const int _parentsListItemHeight = 18;
 
+    private double _minimumHeightWithoutParents;
+
     public GitRevision? Revision { get; set; }
 
     public FormCherryPick()
@@ -93,6 +95,7 @@ public partial class FormCherryPick : GitExtensionsDialog
     {
         _lblParentsControlHeight = Math.Max(_lblParentsControlHeight, (int)Math.Round(lblParents.Bounds.Height));
         _lvParentsListControlHeight = Math.Max(_lvParentsListControlHeight, (int)Math.Round(lvParentsList.Bounds.Height));
+        _minimumHeightWithoutParents = MinHeight;
         LoadSettings();
         OnRevisionChanged();
     }
@@ -133,21 +136,28 @@ public partial class FormCherryPick : GitExtensionsDialog
         _isMerge = Revision is not null && Module.IsMerge(Revision.ObjectId);
 
         // We need to hide these optional components first to get a correct base value of PreferredMinimumHeight
-        parentsPanel.IsVisible = _isMerge;
+        parentsPanel.IsVisible = false;
         lvParentsList.ItemsSource = null;
+        double preferredMinimumHeight = Math.Max(_minimumHeightWithoutParents, PreferredMinimumHeight);
 
-        if (!_isMerge || Revision is null)
+        if (_isMerge && Revision is not null)
         {
-            return;
+            IReadOnlyList<GitRevision> parents = Module.GetParentRevisions(Revision.ObjectId);
+            CherryPickParentRow[] rows = parents
+                .Select((parent, index) => new CherryPickParentRow(index + 1, parent))
+                .ToArray();
+            lvParentsList.Height = _lvParentsListControlHeight + (_parentsListItemHeight * rows.Length);
+            lvParentsList.ItemsSource = rows;
+            lvParentsList.SelectedIndex = rows.Length == 0 ? -1 : 0;
+            parentsPanel.IsVisible = true;
+
+            // Avalonia measures the updated content including the native list header and rows.
+            tlPnlMain.InvalidateMeasure();
+            MainPanel.InvalidateMeasure();
+            preferredMinimumHeight = Math.Max(preferredMinimumHeight, PreferredMinimumHeight);
         }
 
-        IReadOnlyList<GitRevision> parents = Module.GetParentRevisions(Revision.ObjectId);
-        CherryPickParentRow[] rows = parents
-            .Select((parent, index) => new CherryPickParentRow(index + 1, parent))
-            .ToArray();
-        lvParentsList.Height = _lvParentsListControlHeight + (_parentsListItemHeight * rows.Length);
-        lvParentsList.ItemsSource = rows;
-        lvParentsList.SelectedIndex = rows.Length == 0 ? -1 : 0;
+        MinHeight = preferredMinimumHeight;
     }
 
     private Control CreateParentRow(CherryPickParentRow? parentRow, INameScope? nameScope)
@@ -202,12 +212,26 @@ public partial class FormCherryPick : GitExtensionsDialog
             return;
         }
 
-        // Don't verify whether the command is successful.
+        const string operationHead = "CHERRY_PICK_HEAD";
+        bool wasPending = IsOperationPending();
+
+        // Don't require the command to succeed.
         // If it fails, likely there is a conflict that needs to be resolved.
-        FormProcess.ShowDialog(this, UICommands, arguments: command.Value, Module.WorkingDir, input: null, useDialogSettings: true);
+        bool succeeded = FormProcess.ShowDialog(this, UICommands, arguments: command.Value, Module.WorkingDir, input: null, useDialogSettings: true);
+        if (!succeeded && (wasPending || !IsOperationPending()))
+        {
+            return;
+        }
+
         MergeConflictHandler.HandleMergeConflicts(UICommands, this, cbxAutoCommit.IsChecked == true);
         DialogResult = WinFormsShims.DialogResult.OK;
         Close();
+
+        bool IsOperationPending()
+            => Module.InTheMiddleOfConflictedMerge(throwOnErrorExit: false)
+                || Module.GitExecutable.Execute(
+                    $"-c core.warnAmbiguousRefs=false rev-parse --symbolic-full-name --verify {operationHead}",
+                    throwOnErrorExit: false).StandardOutput.Trim() == operationHead;
     }
 
     private ArgumentString? BuildCherryPickCommand()
@@ -259,27 +283,6 @@ public partial class FormCherryPick : GitExtensionsDialog
     {
         double fixedWidth = columnHeader1.SourceWidth + columnHeader3.SourceWidth + columnHeader4.SourceWidth;
         columnHeader2.SourceWidth = Math.Max(0, lvParentsList.Bounds.Width - fixedWidth);
-    }
-
-    internal TestAccessor GetTestAccessor() => new(this);
-
-    internal readonly struct TestAccessor(FormCherryPick form)
-    {
-        public Button Abort => form.btnAbort;
-        public CheckBox AddReference => form.cbxAddReference;
-        public CheckBox AutoCommit => form.cbxAutoCommit;
-        public Button Pick => form.btnPick;
-        public ListBox Parents => form.lvParentsList;
-        public bool ParentsVisible => form.parentsPanel.IsVisible;
-
-        public ArgumentString? BuildCherryPickCommand() => form.BuildCherryPickCommand();
-        public void Load()
-        {
-            form.LoadSettings();
-            form.OnRevisionChanged();
-        }
-
-        public void Save() => form.SaveSettings();
     }
 }
 

@@ -53,8 +53,8 @@ public partial class FormGitAttributes : GitModuleForm
     protected override void OnRuntimeLoad(EventArgs e)
     {
         base.OnRuntimeLoad(e);
-        LoadFile();
         _NO_TRANSLATE_GitAttributesText.TextLoaded += GitAttributesFileLoaded;
+        LoadFile();
         FormGitAttributesLoad(this, e);
     }
 
@@ -65,6 +65,9 @@ public partial class FormGitAttributes : GitModuleForm
             string? path = _fullPathResolver.Resolve(".gitattributes");
             if (File.Exists(path))
             {
+                // The native viewer can publish an unnamed preview before loading this file.
+                Save.IsEnabled = false;
+                _NO_TRANSLATE_GitAttributesText.IsReadOnly = true;
                 _ = _NO_TRANSLATE_GitAttributesText.ViewFileAsync(path);
             }
         }
@@ -76,12 +79,21 @@ public partial class FormGitAttributes : GitModuleForm
 
     private void SaveClick(object sender, EventArgs e)
     {
-        SaveFile();
-        Close();
+        // Keep the native editor open after a failed write so its draft can be retried.
+        if (SaveFile())
+        {
+            Close();
+        }
     }
 
     private bool SaveFile()
     {
+        if (!Save.IsEnabled)
+        {
+            return false;
+        }
+
+        string editorText = _NO_TRANSLATE_GitAttributesText.GetText();
         try
         {
             FileInfoExtensions
@@ -89,15 +101,16 @@ public partial class FormGitAttributes : GitModuleForm
                     _fullPathResolver.Resolve(".gitattributes")!, // catch NRE below
                     x =>
                     {
-                        GitAttributesFile = _NO_TRANSLATE_GitAttributesText.GetText();
-                        if (!GitAttributesFile.EndsWith(Environment.NewLine))
+                        string fileContent = editorText;
+                        if (!fileContent.EndsWith(Environment.NewLine))
                         {
-                            GitAttributesFile += Environment.NewLine;
+                            fileContent += Environment.NewLine;
                         }
 
-                        File.WriteAllBytes(x, GitModule.SystemEncoding.GetBytes(GitAttributesFile));
+                        File.WriteAllBytes(x, GitModule.SystemEncoding.GetBytes(fileContent));
                     });
 
+            GitAttributesFile = editorText;
             return true;
         }
         catch (Exception ex)
@@ -165,14 +178,10 @@ public partial class FormGitAttributes : GitModuleForm
     private void GitAttributesFileLoaded(object? sender, EventArgs e)
     {
         GitAttributesFile = _NO_TRANSLATE_GitAttributesText.GetText();
-    }
-
-    internal TestAccessor GetTestAccessor() => new(this);
-
-    internal readonly struct TestAccessor(FormGitAttributes form)
-    {
-        public Editor.FileViewer Editor => form._NO_TRANSLATE_GitAttributesText;
-        public Button Save => form.Save;
-        public TextBlock Help => form.label1;
+        if (_NO_TRANSLATE_GitAttributesText.HasFileName && File.Exists(_fullPathResolver.Resolve(".gitattributes")))
+        {
+            Save.IsEnabled = true;
+            _NO_TRANSLATE_GitAttributesText.IsReadOnly = false;
+        }
     }
 }

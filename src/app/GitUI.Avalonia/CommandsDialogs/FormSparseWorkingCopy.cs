@@ -14,6 +14,7 @@ using GitExtensions.Extensibility.Translations;
 using GitUI.Compat;
 using GitUI.Editor;
 using ResourceManager;
+using ToolTip = GitUI.Compat.Components.ToolTip;
 using WinFormsShims = GitExtensions.Shims.WinForms;
 
 namespace GitUI.CommandsDialogs;
@@ -77,6 +78,9 @@ public sealed class FormSparseWorkingCopy : GitModuleForm
             }
             catch (Exception ex)
             {
+                // Avalonia's modal result requests closure immediately; preserve the draft for retry.
+                args.Cancel = true;
+                SetDialogResultOnClose(WinFormsShims.DialogResult.None);
                 MessageBoxes.Show(this, Globalized.Strings.CouldNotSave.Text + "\n\n" + ex.Message, Globalized.Strings.SparseWorkingCopy.Text + " – " + Globalized.Strings.SaveFile.Text, WinFormsShims.MessageBoxButtons.OK, WinFormsShims.MessageBoxIcon.Error);
             }
         };
@@ -105,13 +109,17 @@ public sealed class FormSparseWorkingCopy : GitModuleForm
         MinWidth = 784;
         MinHeight = 561;
 
+        // Tooltips support for the form
+        // The native controls own their attached tips and visible lifetimes.
+        ToolTip tooltip = new(automaticDelay: 100);
+
         Control panelHeader = CreateViewHeader();
 
-        Control panelFooter = CreateViewFooter(sparse, out Button btnSave, out Button btnCancel);
+        Panel panelFooter = CreateViewFooter(sparse, tooltip, out Button btnSave, out Button btnCancel);
 
-        Control panelOnOff = CreateViewOnOff(sparse);
+        Control panelOnOff = CreateViewOnOff(sparse, tooltip);
 
-        Control panelRules = CreateViewRules(sparse, this);
+        Panel panelRules = CreateViewRules(sparse, tooltip, this);
 
         sparse.FirePropertyChanged(); // Initial binding
 
@@ -150,13 +158,19 @@ public sealed class FormSparseWorkingCopy : GitModuleForm
         {
             if (args.Key == Key.Enter && args.KeyModifiers == KeyModifiers.Control)
             {
+                args.Handled = true;
                 DialogResult = WinFormsShims.DialogResult.OK;
-                Close();
+
+                // The modal result already requests closure, including the cancellable save handler.
+                if (!Modal)
+                {
+                    Close();
+                }
             }
         }, RoutingStrategies.Tunnel);
     }
 
-    private static Control CreateViewFooter(FormSparseWorkingCopyViewModel sparse, out Button btnSave, out Button btnCancel)
+    private static Panel CreateViewFooter(FormSparseWorkingCopyViewModel sparse, ToolTip tooltip, out Button btnSave, out Button btnCancel)
     {
         Grid tableFooterButtons = new()
         {
@@ -164,14 +178,13 @@ public sealed class FormSparseWorkingCopy : GitModuleForm
             ColumnSpacing = 3,
             Margin = new Thickness(10, 15, 10, 15),
         };
-        SetDynamicBackground(tableFooterButtons, "GitExtensionsKnownColorControlLightLightBrush");
+        tableFooterButtons[!Panel.BackgroundProperty] = new DynamicResourceExtension("GitExtensionsKnownColorControlLightLightBrush");
 
         CheckBox check = new() { Content = Globalized.Strings.RefreshWorkingCopyUsingTheCurrentSettingsAndRules.Text, IsChecked = sparse.IsRefreshWorkingCopyOnSave, Width = 598, Height = 23, MinHeight = 0, HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center };
         KeyboardNavigation.SetTabIndex(check, 0);
         check.IsCheckedChanged += delegate { sparse.IsRefreshWorkingCopyOnSave = check.IsChecked == true; };
 
-        // Tooltips support for the form
-        ToolTip.SetTip(check, string.Format(Globalized.Strings.RefreshWorkingCopyCheckboxHint.Text, FormSparseWorkingCopyViewModel.RefreshWorkingCopyCommandName));
+        tooltip.SetToolTip(check, string.Format(Globalized.Strings.RefreshWorkingCopyCheckboxHint.Text, FormSparseWorkingCopyViewModel.RefreshWorkingCopyCommandName));
         Grid.SetColumn(check, 0);
         tableFooterButtons.Children.Add(check);
 
@@ -196,7 +209,7 @@ public sealed class FormSparseWorkingCopy : GitModuleForm
     private static Control CreateViewHeader()
     {
         Grid panelHeaderMain = new() { Height = 71, RowDefinitions = new RowDefinitions("25,46") };
-        SetDynamicBackground(panelHeaderMain, "GitExtensionsKnownColorControlLightLightBrush");
+        panelHeaderMain[!Panel.BackgroundProperty] = new DynamicResourceExtension("GitExtensionsKnownColorControlLightLightBrush");
 
         TextBlock labelTitle = new() { Text = Globalized.Strings.SparseWorkingCopy.Text, Margin = new Thickness(10, 10, 10, 0), Height = 15, FontWeight = FontWeight.Bold };
         KeyboardNavigation.SetTabIndex(labelTitle, 0);
@@ -210,11 +223,11 @@ public sealed class FormSparseWorkingCopy : GitModuleForm
         return panelHeaderMain;
     }
 
-    private static Control CreateViewOnOff(FormSparseWorkingCopyViewModel sparse)
+    private static Control CreateViewOnOff(FormSparseWorkingCopyViewModel sparse, ToolTip tooltip)
     {
         // When disabled: hint-like panel to enable
         Grid panelWhenDisabled = new() { ColumnDefinitions = new ColumnDefinitions("*,Auto"), Margin = new Thickness(10, 5, 10, 5) };
-        SetDynamicBackground(panelWhenDisabled, "GitExtensionsKnownColorInfoBrush");
+        panelWhenDisabled[!Panel.BackgroundProperty] = new DynamicResourceExtension("GitExtensionsKnownColorInfoBrush");
         TextBlock disabledText = new() { Text = Globalized.Strings.SparseWorkingCopySupportHasNotBeenEnabledForThisRepository.Text, VerticalAlignment = VerticalAlignment.Center, TextWrapping = TextWrapping.Wrap };
         KeyboardNavigation.SetTabIndex(disabledText, 0);
         SetDynamicForeground(disabledText, "GitExtensionsKnownColorInfoTextBrush");
@@ -223,7 +236,7 @@ public sealed class FormSparseWorkingCopy : GitModuleForm
         Button btnEnable = new() { Width = 75, Height = 23, Content = AvaloniaTranslationUtils.ToAvaloniaMnemonics(Globalized.Strings.Enable.Text), HorizontalAlignment = HorizontalAlignment.Right };
         KeyboardNavigation.SetTabIndex(btnEnable, 1);
         btnEnable.Click += delegate { sparse.IsSparseCheckoutEnabled = true; };
-        ToolTip.SetTip(btnEnable, string.Format(Globalized.Strings.SetsTheGitPropertyToTrueForTheLocalRepository.Text, FormSparseWorkingCopyViewModel.SettingCoreSparseCheckout));
+        tooltip.SetToolTip(btnEnable, string.Format(Globalized.Strings.SetsTheGitPropertyToTrueForTheLocalRepository.Text, FormSparseWorkingCopyViewModel.SettingCoreSparseCheckout));
         Grid.SetColumn(btnEnable, 1);
         panelWhenDisabled.Children.Add(btnEnable);
         sparse.PropertyChanged += delegate { panelWhenDisabled.IsVisible = !sparse.IsSparseCheckoutEnabled; };
@@ -239,7 +252,7 @@ public sealed class FormSparseWorkingCopy : GitModuleForm
         labelWhenEnabled.Children.Add(new TextBlock { Text = Globalized.Strings.SparseWorkingCopySupportIsEnabled.Text + ' ', Margin = new Thickness(10, 10, 0, 5), Height = 21, VerticalAlignment = VerticalAlignment.Top });
         HyperlinkButton linkDisable = new() { Content = Globalized.Strings.DisableForThisRepository.Text, Margin = new Thickness(0, 10, 10, 5), Height = 21, MinHeight = 0, Padding = new Thickness(0) };
         linkDisable.Click += delegate { sparse.IsSparseCheckoutEnabled = false; };
-        ToolTip.SetTip(labelWhenEnabled, string.Format(Globalized.Strings.SetsTheGitPropertyToFalseForTheLocalRepository.Text, FormSparseWorkingCopyViewModel.SettingCoreSparseCheckout));
+        tooltip.SetToolTip(labelWhenEnabled, string.Format(Globalized.Strings.SetsTheGitPropertyToFalseForTheLocalRepository.Text, FormSparseWorkingCopyViewModel.SettingCoreSparseCheckout));
         labelWhenEnabled.Children.Add(linkDisable);
         sparse.PropertyChanged += delegate { labelWhenEnabled.IsVisible = sparse.IsSparseCheckoutEnabled; };
 
@@ -250,7 +263,7 @@ public sealed class FormSparseWorkingCopy : GitModuleForm
         return panel;
     }
 
-    private static Control CreateViewRules(FormSparseWorkingCopyViewModel sparse, IGitUICommandsSource commandsSource)
+    private static Panel CreateViewRules(FormSparseWorkingCopyViewModel sparse, ToolTip tooltip, IGitUICommandsSource commandsSource)
     {
         Grid panel = new() { RowDefinitions = new RowDefinitions("20,36,2,*") };
 
@@ -284,7 +297,7 @@ public sealed class FormSparseWorkingCopy : GitModuleForm
         }
 
         editor.TextChanged += (sender, args) => sparse.RulesText = editor.GetText() ?? "";
-        ToolTip.SetTip(editor, Globalized.Strings.EditsTheContentsOfTheGitInfoSparseCheckoutFile.Text);
+        tooltip.SetToolTip(editor, Globalized.Strings.EditsTheContentsOfTheGitInfoSparseCheckoutFile.Text);
         sparse.PropertyChanged += delegate { editor.IsVisible = separator.IsVisible = sparse.IsSparseCheckoutEnabled; };
         Grid.SetRow(editor, 3);
         panel.Children.Add(editor);
@@ -301,7 +314,7 @@ public sealed class FormSparseWorkingCopy : GitModuleForm
     private static Control CreateViewSeparator()
     {
         Border separator = new() { Height = 2, Focusable = true };
-        SetDynamicBackground(separator, "GitExtensionsKnownColorControlDarkBrush");
+        separator[!Border.BackgroundProperty] = new DynamicResourceExtension("GitExtensionsKnownColorControlDarkBrush");
         return separator;
     }
 
@@ -311,12 +324,6 @@ public sealed class FormSparseWorkingCopy : GitModuleForm
         KeyboardNavigation.SetTabIndex(control, row);
         grid.Children.Add(control);
     }
-
-    private static void SetDynamicBackground(Border control, string resourceKey)
-        => control[!Border.BackgroundProperty] = new DynamicResourceExtension(resourceKey);
-
-    private static void SetDynamicBackground(Panel control, string resourceKey)
-        => control[!Panel.BackgroundProperty] = new DynamicResourceExtension(resourceKey);
 
     private static void SetDynamicForeground(TextBlock control, string resourceKey)
         => control[!TextBlock.ForegroundProperty] = new DynamicResourceExtension(resourceKey);
@@ -377,16 +384,5 @@ public sealed class FormSparseWorkingCopy : GitModuleForm
         public readonly TranslationString WithTheSparsePassFilterEmptyOrMissing = new("with the sparse pass-filter empty or missing");
 
         public readonly TranslationString YouHaveMadeChangesToSettingsOrRulesWouldYouLikeToSaveThem = new("You have made changes to settings or rules.\nWould you like to save them?");
-    }
-
-    internal TestAccessor GetTestAccessor() => new(this);
-
-    internal readonly struct TestAccessor(FormSparseWorkingCopy form)
-    {
-        public Grid Root => (Grid)form.Content!;
-
-        public Control SeparatorAfterHeader => Root.Children[1];
-
-        public FileViewer Editor => Root.GetLogicalDescendants().OfType<FileViewer>().Single();
     }
 }

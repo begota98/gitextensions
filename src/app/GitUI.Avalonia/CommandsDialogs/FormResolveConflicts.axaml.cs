@@ -10,6 +10,7 @@ using GitCommands.Git;
 using GitCommands.Settings;
 using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
+using GitExtensions.Extensibility.Translations;
 using GitExtUtils;
 using GitUI.Compat;
 using GitUI.HelperDialogs;
@@ -23,6 +24,14 @@ namespace GitUI.CommandsDialogs;
 // column has no data source.
 public partial class FormResolveConflicts : GitModuleForm
 {
+    private sealed class SortableConflictDataList : SortableBindingList<ConflictData>
+    {
+        static SortableConflictDataList()
+        {
+            AddSortableProperty(conflictData => conflictData.Filename, (x, y) => string.Compare(x.Filename, y.Filename, StringComparison.Ordinal));
+        }
+    }
+
     #region Translation
     private readonly TranslationString _uskUseCustomMergeScript = new("There is a custom merge script ({0}) for this file type." + Environment.NewLine + Environment.NewLine + "Do you want to use this custom merge script?");
     private readonly TranslationString _uskUseCustomMergeScriptCaption = new("Custom merge script");
@@ -61,10 +70,13 @@ public partial class FormResolveConflicts : GitModuleForm
     private readonly TranslationString _deleteFileButtonText = new("Delete file");
     private readonly TranslationString _keepModifiedButtonText = new("Keep modified");
     private readonly TranslationString _keepBaseButtonText = new("Keep base file");
+    private readonly TranslationString _diffBaseWithModifiedButtonText = new("Diff base with modified");
+    private readonly TranslationString _diffBaseWithModifiedButtonDescription = new("Opens the difftool. This dialog stays open, so solve conflict afterwards.");
 
     private readonly TranslationString _solveMergeConflictApplyToAllCheckBoxText = new("Apply to '{0}' and {1} other file(s)");
     private readonly TranslationString _solveMergeConflictDialogCaption = new("Solve merge conflict");
 
+    private readonly TranslationString _conflictedFilesContextMenuText = new("Solve");
     private readonly TranslationString _openMergeToolItemText = new("Open in");
     private readonly TranslationString _button1Text = new("Open in");
 
@@ -134,6 +146,8 @@ public partial class FormResolveConflicts : GitModuleForm
     private int _conflictItemsCount;
     private readonly CancellationTokenSequence _customDiffToolsSequence = new();
     private bool _inTheMiddleOfRebase;
+    private bool _sortAscending = true;
+    private Action<TaskDialogPage>? _solveMergeConflictDialogPageCreatedForTests;
 
     public FormResolveConflicts()
     {
@@ -151,6 +165,10 @@ public partial class FormResolveConflicts : GitModuleForm
         ConflictedFiles.ItemTemplate = new FuncDataTemplate<object>(
             (item, _) => new TextBlock { Text = item is ConflictData conflict ? conflict.Filename : string.Empty },
             supportsRecycling: false);
+
+        // TODO the Author property does not exist on the target type
+        ConflictedFiles.AddColumns(FileName, authorDataGridViewTextBoxColumn1);
+        FileName.PointerReleased += FileName_ColumnHeaderMouseClick;
 
         ConflictedFiles.AddHandler(PointerPressedEvent, ConflictedFiles_CellMouseDown, RoutingStrategies.Tunnel);
         ConflictedFiles.SelectionChanged += ConflictedFiles_SelectionChanged;
@@ -186,6 +204,50 @@ public partial class FormResolveConflicts : GitModuleForm
         _fullPathResolver = new FullPathResolver(() => Module.WorkingDir);
 
         HotkeysEnabled = true;
+
+        return;
+
+        // Avalonia needs an explicit header action to sort and republish the items.
+        void FileName_ColumnHeaderMouseClick(object? sender, PointerReleasedEventArgs e)
+        {
+            if (e.InitialPressMouseButton != MouseButton.Left)
+            {
+                return;
+            }
+
+            ConflictData[] selection = ConflictedFiles.SelectedItems?.Cast<ConflictData>().ToArray() ?? [];
+            SortableConflictDataList sorted = new();
+            sorted.AddRange(ConflictedFiles.Items.Cast<ConflictData>());
+            System.ComponentModel.PropertyDescriptor column =
+                System.ComponentModel.TypeDescriptor.GetProperties(typeof(ConflictData))[nameof(ConflictData.Filename)]!;
+            ((System.ComponentModel.IBindingList)sorted).ApplySort(
+                column,
+                _sortAscending ? System.ComponentModel.ListSortDirection.Ascending : System.ComponentModel.ListSortDirection.Descending);
+            _sortAscending = !_sortAscending;
+            ConflictedFiles.ItemsSource = sorted;
+            foreach (ConflictData selected in selection)
+            {
+                ConflictedFiles.SelectedItems!.Add(selected);
+            }
+
+            e.Handled = true;
+        }
+    }
+
+    public override void AddTranslationItems(ITranslation translation)
+    {
+        base.AddTranslationItems(translation);
+        translation.AddTranslationItem(nameof(FormResolveConflicts), nameof(FileName), "HeaderText", "Filename");
+    }
+
+    public override void TranslateItems(ITranslation translation)
+    {
+        base.TranslateItems(translation);
+        string? text = translation.TranslateItem(nameof(FormResolveConflicts), nameof(FileName), "HeaderText", () => "Filename");
+        if (!string.IsNullOrEmpty(text) && FileName.Content is TextBlock label)
+        {
+            label.Text = text;
+        }
     }
 
     protected override void OnRuntimeLoad(EventArgs e)
@@ -243,7 +305,9 @@ public partial class FormResolveConflicts : GitModuleForm
                 isLastRow = ConflictedFiles.ItemCount - 1 == oldSelectedRow;
             }
 
-            List<ConflictData> conflictDataList = [.. ThreadHelper.JoinableTaskFactory.Run(() => Module.GetConflictsAsync())];
+            SortableConflictDataList conflictDataList = new();
+            conflictDataList.AddRange(ThreadHelper.JoinableTaskFactory.Run(() => Module.GetConflictsAsync()));
+            _sortAscending = true;
             ConflictedFiles.ItemsSource = conflictDataList;
 
             // if the last row was previously selected, select the last row again
@@ -265,6 +329,7 @@ public partial class FormResolveConflicts : GitModuleForm
             // Update UI after tool configuration is known
             UpdateConflictedFilesMenu();
 
+            Avalonia.Automation.AutomationProperties.SetName(ConflictedFilesContextMenu, _conflictedFilesContextMenuText.Text);
             OpenMergetool.Header = _openMergeToolItemText.Text + " " + _mergetool;
             openMergeToolBtn.Content = _button1Text.Text + " " + _mergetool;
 
@@ -1014,7 +1079,7 @@ public partial class FormResolveConflicts : GitModuleForm
     }
 
     private TaskDialogPage CreateSolveMergeConflictTaskDialogPage(string text, string instructionText, string caption, string applyToAllCheckBoxText,
-        string keepLocalButtonText, string keepRemoteButtonText, string keepBaseButtonText)
+        string keepLocalButtonText, string keepRemoteButtonText, string keepBaseButtonText, (string Text, Action Show)? diff)
     {
         TaskDialogPage page = new()
         {
@@ -1056,17 +1121,31 @@ public partial class FormResolveConflicts : GitModuleForm
         page.Buttons.Add(btnKeepRemote);
         page.Buttons.Add(btnKeepBase);
 
+        // Diff: only a look at the changes, not a resolution. The dialog stays open so that the file is
+        // resolved with one of the choices above; hence the diff can never be applied to all files.
+        if (diff is { } diffButton)
+        {
+            TaskDialogCommandLinkButton btnDiff = new(diffButton.Text, _diffBaseWithModifiedButtonDescription.Text)
+            {
+                AllowCloseDialog = false
+            };
+            btnDiff.Click += (_, _) => diffButton.Show();
+            page.Buttons.Add(btnDiff);
+        }
+
+        _solveMergeConflictDialogPageCreatedForTests?.Invoke(page);
+
         return page;
     }
 
     private void OpenSolveMergeConflictDialogAndExecuteSelectedMergeAction(Action<ConflictResolutionPreference> selectedMergeAction,
         string dialogText, string dialogInstructionText, string dialogCaption, string dialogFooterCheckboxText,
-        string keepLocalButtonText, string keepRemoteButtonText, string keepBaseButtonText)
+        string keepLocalButtonText, string keepRemoteButtonText, string keepBaseButtonText, (string Text, Action Show)? diff = null)
     {
         if (!_solveMergeConflictApplyToAll)
         {
             TaskDialogPage page = CreateSolveMergeConflictTaskDialogPage(dialogText, dialogInstructionText, dialogCaption, dialogFooterCheckboxText,
-                keepLocalButtonText, keepRemoteButtonText, keepBaseButtonText);
+                keepLocalButtonText, keepRemoteButtonText, keepBaseButtonText, diff);
 
             TaskDialogButton answer = TaskDialog.ShowDialog(this, page);
 
@@ -1227,7 +1306,8 @@ public partial class FormResolveConflicts : GitModuleForm
             (_filesDeletedLocallyAndModifiedRemotelySolved > 1) ? string.Format(_solveMergeConflictApplyToAllCheckBoxText.Text, item.Filename, _filesDeletedLocallyAndModifiedRemotelySolved - 1) : string.Empty,
             string.Format(_deleteFileButtonText.Text + " ({0})", GetLocalSideString()),
             string.Format(_keepModifiedButtonText.Text + " ({0})", GetRemoteSideString()),
-            string.Format(_keepBaseButtonText.Text + " ({0})", GetLocalSideString()));
+            string.Format(_keepBaseButtonText.Text + " ({0})", GetLocalSideString()),
+            GetDiffBaseWithModified(item, item.Remote, stage: 3, GetRemoteSideString()));
 
         return false;
     }
@@ -1295,9 +1375,28 @@ public partial class FormResolveConflicts : GitModuleForm
             (_filesModifiedLocallyAndDeletedRemotelySolved > 1) ? string.Format(_solveMergeConflictApplyToAllCheckBoxText.Text, item.Filename, _filesModifiedLocallyAndDeletedRemotelySolved - 1) : string.Empty,
             string.Format(_keepModifiedButtonText.Text + " ({0})", GetLocalSideString()),
             string.Format(_deleteFileButtonText.Text + " ({0})", GetRemoteSideString()),
-            _keepBaseButtonText.Text);
+            _keepBaseButtonText.Text,
+            GetDiffBaseWithModified(item, item.Local, stage: 2, GetLocalSideString()));
 
         return false;
+    }
+
+    /// <summary>
+    ///  Gets the choice to diff the base with the side which still has the file, which is what the
+    ///  user needs to see to decide between keeping the modified file and deleting it.
+    /// </summary>
+    /// <returns><see langword="null"/> if there is no base to diff with.</returns>
+    private (string Text, Action Show)? GetDiffBaseWithModified(ConflictData item, ConflictedFileData modified, int stage, string modifiedSide)
+    {
+        if (item.Base.Filename is not string itemBaseFileName || modified.Filename is not string modifiedFileName)
+        {
+            return null;
+        }
+
+        // Diff the index stages (1 = base, 2 = local, 3 = remote) rather than their blobs,
+        // so that the difftool gets file names with the extension of the conflicted file.
+        return (string.Format(_diffBaseWithModifiedButtonText.Text + " ({0})", modifiedSide),
+            () => Module.OpenFilesWithDifftool($":1:{itemBaseFileName}", $":{stage}:{modifiedFileName}", customTool: null));
     }
 
     private void OpenMergeTool()
@@ -1389,16 +1488,41 @@ public partial class FormResolveConflicts : GitModuleForm
             string fileName = conflictData.Filename;
             fileName = PathUtil.GetFileName(fileName);
 
-            fileName = Path.GetTempPath() + fileName;
-
-            if (!Module.HandleConflictsSaveSide(conflictData.Filename, fileName, side))
+            string? exportPath = null;
+            string? exportError = null;
+            string failureMessage = $"{_failureWhileOpenFile.Text}{Environment.NewLine}{Environment.NewLine}{conflictData.Filename}";
+            try
             {
-                MessageBoxes.Show(this, _failureWhileOpenFile.Text, TranslatedStrings.Error, WinFormsShims.MessageBoxButtons.OK, WinFormsShims.MessageBoxIcon.Error);
+                // Each opened side needs its own copy because the external editor can reopen it later.
+                using TemporaryFileExport export = new(fileName);
+                if (Module.HandleConflictsSaveSide(conflictData.Filename, export.FileName, side))
+                {
+                    exportPath = export.Retain();
+                }
+                else
+                {
+                    exportError = failureMessage;
+                }
+            }
+            catch (Exception ex) when (ex is ExternalOperationException or IOException or UnauthorizedAccessException)
+            {
+                // The index stage may have disappeared since the dialog loaded the conflict.
+                exportError = $"{failureMessage}{Environment.NewLine}{ex.Message}";
             }
 
-            // Framework constraint: finish closing the popup before opening the modal application chooser.
+            // Framework constraint: finish closing the popup before showing the error or opening the modal chooser.
             ConflictedFilesContextMenu.Close();
-            Dispatcher.Post(() => OsShellUtil.OpenAs(fileName));
+            Dispatcher.Post(() =>
+            {
+                if (exportError is not null)
+                {
+                    MessageBoxes.Show(this, exportError, TranslatedStrings.Error, WinFormsShims.MessageBoxButtons.OK, WinFormsShims.MessageBoxIcon.Error);
+                    return;
+                }
+
+                Validates.NotNull(exportPath);
+                OsShellUtil.OpenAs(exportPath);
+            });
         }
     }
 
@@ -1432,7 +1556,8 @@ public partial class FormResolveConflicts : GitModuleForm
 
     private void SaveAs(string side)
     {
-        if (!PortalPickerGuard.IsAvailable())
+        IXdgDesktopPortal portal = UICommands.GetService(typeof(IXdgDesktopPortal)) as IXdgDesktopPortal ?? new XdgDesktopPortal();
+        if (!PortalPickerGuard.IsAvailable(portal) || !IsVisible)
         {
             return;
         }
@@ -1448,7 +1573,7 @@ public partial class FormResolveConflicts : GitModuleForm
             string ext = Path.GetExtension(fileName);
             string? savePath = DispatcherPump.Wait(async () =>
             {
-                IStorageFile? file = await PortalPickerGuard.SaveFilePickerAsync(StorageProvider, new FilePickerSaveOptions
+                return await PortalPickerGuard.SaveFilePathAsync(StorageProvider, new FilePickerSaveOptions
                 {
                     SuggestedFileName = fileName,
                     SuggestedStartLocation = initialDirectory is null ? null : await StorageProvider.TryGetFolderFromPathAsync(initialDirectory),
@@ -1458,17 +1583,32 @@ public partial class FormResolveConflicts : GitModuleForm
                         new FilePickerFileType(string.Format(_currentFormatFilter.Text, ext.TrimStart('.'))) { Patterns = [$"*{ext}"] },
                         new FilePickerFileType(_allFilesFilter.Text) { Patterns = ["*.*"] },
                     ],
-                });
-                return file?.TryGetLocalPath();
+                }, portal, OperatingSystem.IsLinux);
             });
 
-            if (savePath is not null)
+            // The native chooser can report a path after the conflict window closes.
+            if (!IsVisible || savePath is null)
             {
-                if (!Module.HandleConflictsSaveSide(conflictData.Filename, savePath, side))
+                return;
+            }
+
+            // Publish the completed Git export with a same-directory rename, including through the Linux document portal.
+            using StagedFile stagedFile = new(savePath);
+            string exportError = $"{_failureWhileSaveFile.Text}{Environment.NewLine}{Environment.NewLine}{conflictData.Filename}{Environment.NewLine}{savePath}";
+            try
+            {
+                if (Module.HandleConflictsSaveSide(conflictData.Filename, stagedFile.FileName, side))
                 {
-                    MessageBoxes.Show(this, _failureWhileSaveFile.Text, TranslatedStrings.Error, WinFormsShims.MessageBoxButtons.OK, WinFormsShims.MessageBoxIcon.Error);
+                    stagedFile.Publish();
+                    return;
                 }
             }
+            catch (Exception ex) when (ex is ExternalOperationException or IOException or UnauthorizedAccessException)
+            {
+                exportError += $"{Environment.NewLine}{ex.Message}";
+            }
+
+            MessageBoxes.Show(this, exportError, TranslatedStrings.Error, WinFormsShims.MessageBoxButtons.OK, WinFormsShims.MessageBoxIcon.Error);
         }
     }
 
@@ -1658,9 +1798,9 @@ public partial class FormResolveConflicts : GitModuleForm
         ChooseBase = 4
     }
 
-    protected override bool ExecuteCommand(int command)
+    protected override bool ExecuteCommand(int cmd)
     {
-        Commands selectedCommand = (Commands)command;
+        Commands selectedCommand = (Commands)cmd;
 
         switch (selectedCommand)
         {
@@ -1669,11 +1809,29 @@ public partial class FormResolveConflicts : GitModuleForm
             case Commands.ChooseBase: ContextChooseBase_Click(this, EventArgs.Empty); break;
             case Commands.ChooseLocal: ContextChooseLocal_Click(this, EventArgs.Empty); break;
             case Commands.ChooseRemote: ContextChooseRemote_Click(this, EventArgs.Empty); break;
-            default: return base.ExecuteCommand(command);
+            default: return base.ExecuteCommand(cmd);
         }
 
         return true;
     }
 
     #endregion
+
+    internal TestAccessor GetTestAccessor() => new(this);
+
+    internal readonly struct TestAccessor(FormResolveConflicts form)
+    {
+        /// <summary>
+        ///  Called with each "Solve merge conflict" dialog page before it is shown.
+        /// </summary>
+        public Action<TaskDialogPage>? SolveMergeConflictDialogPageCreated
+        {
+            get => form._solveMergeConflictDialogPageCreatedForTests;
+            set => form._solveMergeConflictDialogPageCreatedForTests = value;
+        }
+
+        public bool CheckForLocalRevision(ConflictData item) => form.CheckForLocalRevision(item);
+
+        public bool CheckForRemoteRevision(ConflictData item) => form.CheckForRemoteRevision(item);
+    }
 }

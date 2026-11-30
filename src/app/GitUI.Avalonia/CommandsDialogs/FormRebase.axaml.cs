@@ -1,4 +1,4 @@
-﻿using Avalonia.Controls;
+using Avalonia.Controls;
 using Avalonia.Controls.Templates;
 using Avalonia.Media;
 using GitCommands;
@@ -6,22 +6,21 @@ using GitCommands.Git;
 using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
 using GitExtensions.Extensibility.Translations;
+using GitExtUtils;
 using GitUI.Compat;
 using GitUI.HelperDialogs;
 using GitUIPluginInterfaces;
 using ResourceManager;
+using ToolTip = GitUI.Compat.Components.ToolTip;
 using WinFormsShims = GitExtensions.Shims.WinForms;
 
 namespace GitUI.CommandsDialogs;
 
 public partial class FormRebase : GitExtensionsDialog
 {
-    private const string IgnoreDateToolTip =
-        "Sets the author date to the current date (same as\r\n" +
-        "commit date), ignoring the original author date.";
-    private const string CommitterDateToolTip =
-        "Sets the commit date to the original author date\r\n" +
-        "(instead of the current date).";
+#pragma warning disable SX1309 // Preserve the source Designer component name.
+    private readonly ToolTip toolTip1 = new();
+#pragma warning restore SX1309
 
     // Available: GHJLVWXYZ
     // A Add files
@@ -61,7 +60,6 @@ public partial class FormRebase : GitExtensionsDialog
     {
         InitializeComponent();
         InitializeStaticContent();
-        WireInitialFocus();
         InitializeComplete();
     }
 
@@ -117,9 +115,12 @@ public partial class FormRebase : GitExtensionsDialog
         PatchGrid.UICommandsSource = this;
         PatchGrid.IsManagingRebase = true;
         PatchGrid.SetSkipped(Skipped);
+        if (AppSettings.AlwaysShowAdvOpt)
+        {
+            ShowOptions_LinkClicked(this, EventArgs.Empty);
+        }
 
         AcceptButton = btnRebase;
-        WireInitialFocus();
         InitializeComplete();
     }
 
@@ -186,30 +187,27 @@ public partial class FormRebase : GitExtensionsDialog
         PatchGrid.SelectCurrentlyApplyingPatch();
     }
 
-    private void WireInitialFocus()
-    {
-        EventHandler? focusInitialControl = null;
-        focusInitialControl = (_, _) =>
-        {
-            Activated -= focusInitialControl;
-            if (!_startRebaseImmediately)
-            {
-                cboBranches.Focus();
-            }
-        };
-        Activated += focusInitialControl;
-    }
-
     private void InitializeStaticContent()
     {
         // The Designer supplies both neutral tooltips before translation, including their CRLF key values.
-        ToolTip.SetTip(chkIgnoreDate, IgnoreDateToolTip);
-        ToolTip.SetTip(chkCommitterDateIsAuthorDate, CommitterDateToolTip);
+        toolTip1.SetToolTip(chkIgnoreDate, "Sets the author date to the current date (same as\r\ncommit date), ignoring the original author date.");
+        toolTip1.SetToolTip(chkCommitterDateIsAuthorDate, "Sets the commit date to the original author date\r\n(instead of the current date).");
         cboBranches.ItemTemplate = CreateRefTemplate();
         cboTo.ItemTemplate = CreateRefTemplate();
         PanelLeftImage.Image1 = Properties.Images.HelpCommandRebase.AdaptLightness();
         PanelLeftImage.IsOnHoverShowImage2 = false;
         btnSolveMergeconflicts.Content = $"There are unresolved merge conflicts{Environment.NewLine}";
+        Activated += FocusInitialControl;
+        return;
+
+        void FocusInitialControl(object? sender, EventArgs e)
+        {
+            Activated -= FocusInitialControl;
+            if (!_startRebaseImmediately)
+            {
+                cboBranches.Focus();
+            }
+        }
     }
 
     private static FuncDataTemplate<IGitRef> CreateRefTemplate()
@@ -357,13 +355,9 @@ public partial class FormRebase : GitExtensionsDialog
         using (WaitCursorScope.Enter())
         {
             PatchFile? applyingPatch = PatchGrid.PatchFiles?.FirstOrDefault(patchFile => patchFile.IsNext);
-            if (applyingPatch is not null)
-            {
-                applyingPatch.IsSkipped = true;
-                Skipped.Add(applyingPatch);
-            }
+            ObjectId stoppedAt = Module.RevParse("REBASE_HEAD");
 
-            FormProcess.ShowDialog(
+            bool success = FormProcess.ShowDialog(
                 this,
                 UICommands,
                 arguments: Commands.SkipRebase(),
@@ -379,6 +373,14 @@ public partial class FormRebase : GitExtensionsDialog
             EnableButtons();
             if (Module.InTheMiddleOfRebase())
             {
+                // A skip may fail before advancing or stop at another conflict after advancing.
+                if (applyingPatch is not null
+                    && (success || (!stoppedAt.IsZero && Module.RevParse("REBASE_HEAD") != stoppedAt)))
+                {
+                    applyingPatch.IsSkipped = true;
+                    Skipped.Add(applyingPatch);
+                }
+
                 PatchGrid.RefreshGrid();
             }
         }
@@ -481,6 +483,13 @@ public partial class FormRebase : GitExtensionsDialog
                 && !string.IsNullOrWhiteSpace(to))
             {
                 // Rebase onto
+                if (cboTo.SelectedItem is IGitRef branch && to == branch.CompleteName
+                    && Module.GitExecutable.Execute(new GitArgumentBuilder("show-ref") { "--quiet", "--verify", to }, throwOnErrorExit: false).ExitCode == 0)
+                {
+                    // Git checks out a short local branch name, while a complete ref detaches HEAD.
+                    to = branch.Name;
+                }
+
                 rebaseOptions.OnTo = onto;
                 rebaseOptions.From = from;
                 rebaseOptions.BranchName = to;
@@ -491,13 +500,16 @@ public partial class FormRebase : GitExtensionsDialog
             }
 
             string command = Commands.Rebase(rebaseOptions);
-            string commandOutput = FormProcess.ReadDialog(
+
+            // The native process dialog exposes the Git result while retaining the original output.
+            bool success = FormProcess.ShowDialog(
                 this,
                 UICommands,
                 arguments: command,
                 Module.WorkingDir,
                 input: null,
-                useDialogSettings: true);
+                useDialogSettings: true,
+                out string commandOutput);
             if (commandOutput.Trim() == "Current branch a is up to date.")
             {
                 MessageBoxes.Show(
@@ -508,7 +520,7 @@ public partial class FormRebase : GitExtensionsDialog
                     WinFormsShims.MessageBoxIcon.Information);
             }
 
-            if (!Module.InTheMiddleOfAction() && !Module.InTheMiddleOfPatch())
+            if (success && !Module.InTheMiddleOfAction() && !Module.InTheMiddleOfPatch())
             {
                 UICommands.RepoChangedNotifier.Notify();
                 Close();
@@ -612,5 +624,24 @@ public partial class FormRebase : GitExtensionsDialog
     {
         UICommands.StartCommitDialog(this);
         EnableButtons();
+    }
+
+    internal TestAccessor GetTestAccessor() => new(this);
+
+    internal readonly struct TestAccessor
+    {
+        private readonly FormRebase _form;
+
+        public TestAccessor(FormRebase form)
+        {
+            _form = form;
+        }
+
+        public CheckBox chkInteractive => _form.chkInteractive;
+        public CheckBox chkPreserveMerges => _form.chkPreserveMerges;
+        public CheckBox chkAutosquash => _form.chkAutosquash;
+        public CheckBox chkStash => _form.chkStash;
+        public CheckBox chkIgnoreDate => _form.chkIgnoreDate;
+        public CheckBox chkCommitterDateIsAuthorDate => _form.chkCommitterDateIsAuthorDate;
     }
 }

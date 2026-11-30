@@ -1,9 +1,12 @@
+using System.Collections.ObjectModel;
 using Avalonia.Controls;
 using Avalonia.Controls.Templates;
 using Avalonia.Input;
+using Avalonia.Threading;
 using GitCommands;
 using GitCommands.Config;
 using GitCommands.Git;
+using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Configurations;
 using GitExtensions.Extensibility.Git;
 using GitExtensions.Extensibility.Translations;
@@ -12,20 +15,22 @@ using GitExtUtils.GitUI;
 using GitUI.CommandsDialogs.SubmodulesDialog;
 using GitUI.Compat;
 using GitUI.HelperDialogs;
+using Microsoft.VisualStudio.Threading;
 using ResourceManager;
 using WinFormsShims = GitExtensions.Shims.WinForms;
 
 namespace GitUI.CommandsDialogs;
 
 // The WinForms BindingSource and DataGridView become one explicitly populated ListBox.
-public sealed partial class FormSubmodules : GitModuleForm
+public partial class FormSubmodules : GitModuleForm
 {
     private readonly SplitterManager _splitterManager = new(new AppSettingsPath("FormSubmodules"));
     private readonly TranslationString _removeSelectedSubmodule = new("Are you sure you want remove the selected submodule?");
     private readonly TranslationString _removeSelectedSubmoduleCaption = new("Remove");
 
+    // Avalonia list changes are published through the owning dispatcher.
+    private readonly ObservableCollection<IGitSubmoduleInfo> _modules = [];
     private readonly CancellationTokenSequence _loadSequence = new();
-    private readonly List<IGitSubmoduleInfo> _modules = [];
     private bool _splitterRegistered;
 
     public FormSubmodules()
@@ -60,6 +65,7 @@ public sealed partial class FormSubmodules : GitModuleForm
             supportsRecycling: false);
 
         AddSubmodule.Click += AddSubmoduleClick;
+        Submodules.ItemsSource = _modules;
         Submodules.SelectionChanged += (_, _) => UpdateDetails();
         SynchronizeSubmodule.Click += SynchronizeSubmoduleClick;
         UpdateSubmodule.Click += UpdateSubmoduleClick;
@@ -68,32 +74,39 @@ public sealed partial class FormSubmodules : GitModuleForm
         UpdateDetails();
     }
 
-    protected override void OnRuntimeLoad(EventArgs e)
+    protected override void OnLoad(EventArgs e)
     {
-        base.OnRuntimeLoad(e);
-
-        if (!TryGetUICommands(out _))
-        {
-            return;
-        }
-
-        if (!_splitterRegistered)
+        if (TryGetUICommands(out _))
         {
             _splitterManager.AddSplitter(splitContainer1, nameof(splitContainer1), FixedPanel.Panel1);
             _splitterManager.RestoreSplitters();
             _splitterRegistered = true;
         }
 
-        Initialize();
+        base.OnLoad(e);
     }
 
-    protected override void OnClosed(EventArgs e)
+    protected override void OnFormClosing(WindowClosingEventArgs e)
     {
         if (_splitterRegistered)
         {
             _splitterManager.SaveSplitters();
         }
 
+        base.OnFormClosing(e);
+    }
+
+    protected override void OnShown(EventArgs e)
+    {
+        base.OnShown(e);
+        if (TryGetUICommands(out _))
+        {
+            FormSubmodulesShown(this, e);
+        }
+    }
+
+    protected override void OnClosed(EventArgs e)
+    {
         Cursor = null;
         _loadSequence.Dispose();
         base.OnClosed(e);
@@ -109,53 +122,58 @@ public sealed partial class FormSubmodules : GitModuleForm
         Initialize();
     }
 
+    private void FormSubmodulesShown(object sender, EventArgs e)
+    {
+        Initialize();
+    }
+
     private void Initialize()
     {
         string? oldLocalPath = (Submodules.SelectedItem as IGitSubmoduleInfo)?.LocalPath;
         CancellationToken cancellationToken = _loadSequence.Next();
         Cursor = new Cursor(StandardCursorType.Wait);
-        ApplyModules([], oldLocalPath);
+        _modules.Clear();
+        IGitModule module = Module;
 
         ThreadHelper.FileAndForget(async () =>
         {
-            List<IGitSubmoduleInfo> modules;
+            IGitSubmoduleInfo? automaticSelection = null;
             try
             {
-                modules = await Task.Run(
-                    () => Module.GetSubmodulesInfo()
-                        .WhereNotNull()
-                        .Select(submodule =>
+                await TaskScheduler.Default.SwitchTo(alwaysYield: true);
+                foreach (IGitSubmoduleInfo submodule in module.GetSubmodulesInfo().WhereNotNull())
+                {
+                    cancellationToken.ThrowIfCancellationRequested();
+                    await Dispatcher.UIThread.InvokeAsync(() =>
+                    {
+                        cancellationToken.ThrowIfCancellationRequested();
+                        IGitSubmoduleInfo? selection = Submodules.SelectedItem as IGitSubmoduleInfo;
+                        _modules.Add(submodule);
+
+                        // A selection made while the native list fills takes precedence over the remembered row.
+                        if (selection is null || (submodule.LocalPath == oldLocalPath && ReferenceEquals(selection, automaticSelection)))
                         {
-                            cancellationToken.ThrowIfCancellationRequested();
-                            return submodule;
-                        })
-                        .ToList(),
-                    cancellationToken);
+                            automaticSelection = submodule;
+                            Submodules.SelectedItem = submodule;
+                        }
+                    }, DispatcherPriority.Normal, cancellationToken);
+
+                    // The next enumeration step must stay off the view dispatcher.
+                    await TaskScheduler.Default.SwitchTo(alwaysYield: true);
+                }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
-                return;
             }
-
-            await this.SwitchToMainThreadAsync();
-            if (cancellationToken.IsCancellationRequested)
+            finally
             {
-                return;
+                await this.SwitchToMainThreadAsync();
+                if (!cancellationToken.IsCancellationRequested)
+                {
+                    Cursor = null;
+                }
             }
-
-            Cursor = null;
-            ApplyModules(modules, oldLocalPath);
         });
-    }
-
-    private void ApplyModules(IReadOnlyList<IGitSubmoduleInfo> modules, string? preferredLocalPath)
-    {
-        _modules.Clear();
-        _modules.AddRange(modules);
-        Submodules.ItemsSource = _modules.ToArray();
-        Submodules.SelectedItem = _modules.FirstOrDefault(module => module.LocalPath == preferredLocalPath)
-            ?? _modules.FirstOrDefault();
-        UpdateDetails();
     }
 
     private void UpdateDetails()
@@ -191,7 +209,8 @@ public sealed partial class FormSubmodules : GitModuleForm
 
     private void RemoveSubmoduleClick(object? sender, EventArgs e)
     {
-        if (Submodules.SelectedItem is not IGitSubmoduleInfo
+        // The native confirmation can dispatch a selection update. Keep the row that was confirmed.
+        if (Submodules.SelectedItem is not IGitSubmoduleInfo submodule
             || MessageBoxes.Show(
                 this,
                 _removeSelectedSubmodule.Text,
@@ -204,13 +223,18 @@ public sealed partial class FormSubmodules : GitModuleForm
 
         using (WaitCursorScope.Enter())
         {
-            string localPath = SubModuleLocalPath.Text ?? string.Empty;
-            string name = SubModuleName.Text ?? string.Empty;
-            Module.UnstageFile(localPath);
-
+            string localPath = submodule.LocalPath;
+            string name = submodule.Name;
             ISubmodulesConfigFile submoduleConfigFile;
             try
             {
+                // Git rejects unfinished config sections that the shared config editor can skip.
+                ExecutionResult validation = Module.GitExecutable.Execute("config --file .gitmodules --list", throwOnErrorExit: false);
+                if (!validation.ExitedSuccessfully)
+                {
+                    throw new GitConfigurationException(Path.Join(Module.WorkingDir, ".gitmodules"), validation.StandardError, innerException: null);
+                }
+
                 submoduleConfigFile = Module.GetSubmodulesConfigFile();
             }
             catch (GitConfigurationException ex)
@@ -219,6 +243,7 @@ public sealed partial class FormSubmodules : GitModuleForm
                 return;
             }
 
+            Module.UnstageFile(localPath);
             submoduleConfigFile.RemoveConfigSection("submodule \"" + name + "\"");
             if (submoduleConfigFile.ConfigSections.Count > 0)
             {
@@ -272,23 +297,5 @@ public sealed partial class FormSubmodules : GitModuleForm
         {
             textBlock.Text = text;
         }
-    }
-
-    internal TestAccessor GetTestAccessor() => new(this);
-
-    internal readonly struct TestAccessor(FormSubmodules form)
-    {
-        public ListBox Submodules => form.Submodules;
-        public TextBox Name => form.SubModuleName;
-        public TextBox RemotePath => form.SubModuleRemotePath;
-        public TextBox LocalPath => form.SubModuleLocalPath;
-        public TextBox Commit => form.SubModuleCommit;
-        public TextBox Branch => form.SubModuleBranch;
-        public TextBox Status => form.SubModuleStatus;
-        public Button Remove => form.RemoveSubmodule;
-        public Button Pull => form.Pull;
-
-        public void SetModules(IReadOnlyList<IGitSubmoduleInfo> modules, string? preferredLocalPath = null)
-            => form.ApplyModules(modules, preferredLocalPath);
     }
 }

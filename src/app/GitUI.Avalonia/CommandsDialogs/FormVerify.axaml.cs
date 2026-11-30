@@ -1,11 +1,13 @@
-﻿using Avalonia;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Templates;
 using Avalonia.Input;
+using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
 using Avalonia.VisualTree;
+using GitCommands;
 using GitCommands.Git;
 using GitCommands.Git.Tag;
 using GitExtensions.Extensibility;
@@ -17,35 +19,14 @@ using GitUI.Compat;
 using GitUI.HelperDialogs;
 using Microsoft.VisualStudio.Threading;
 using ResourceManager;
+using ToolTip = GitUI.Compat.Components.ToolTip;
 using WinFormsShims = GitExtensions.Shims.WinForms;
 
 namespace GitUI.CommandsDialogs;
 
 // Avalonia's header-plus-ListBox grid provides sortable columns and selection checkboxes.
-public sealed partial class FormVerify : GitModuleForm
+public partial class FormVerify : GitModuleForm
 {
-    private sealed partial class LostObject
-    {
-        public static LostObject CreatePreview(
-            LostObjectType objectType,
-            string rawType,
-            ObjectId objectId,
-            DateTime? date,
-            string? subject,
-            string? author,
-            ObjectId parent = default)
-        {
-            LostObject item = new(objectType, rawType, objectId)
-            {
-                Date = date,
-                Subject = subject,
-                Author = author,
-                Parent = parent,
-            };
-            return item;
-        }
-    }
-
     private const string _commitColumns = "21,112,164,*,150,60,60";
     private const string _objectColumns = "21,112,*,0,0,150,0";
     private const string _restoredObjectsTagPrefix = "LOST_FOUND_";
@@ -64,7 +45,8 @@ public sealed partial class FormVerify : GitModuleForm
 
     // Avalonia's designer constructs views before the application initializes ThreadHelper.
     private readonly TaskManager _loadOperations = GitUI.Compat.DesignTimeTaskManager.Create();
-    private readonly List<LostObject> _filteredLostObjects = [];
+    private readonly SortableLostObjectsList _filteredLostObjects = [];
+    private readonly SelectAllCheckBox _selectedItemsHeader;
     private readonly IGitTagController? _gitTagController;
 
     private LostObject? _previewedItem;
@@ -127,6 +109,7 @@ public sealed partial class FormVerify : GitModuleForm
     public FormVerify()
     {
         InitializeComponent();
+        _selectedItemsHeader = columnIsLostObjectSelected;
         WireControls();
         InitializeComplete();
     }
@@ -148,6 +131,9 @@ public sealed partial class FormVerify : GitModuleForm
         : base(commands, enablePositionRestore: false)
     {
         InitializeComponent();
+
+        // Avalonia uses one control for the checkbox column header and its select-all action.
+        _selectedItemsHeader = columnIsLostObjectSelected;
         WireControls();
         fileViewer.UICommandsSource = this;
         _gitTagController = new GitTagController(commands);
@@ -156,13 +142,19 @@ public sealed partial class FormVerify : GitModuleForm
 
     private void WireControls()
     {
+        // Avalonia attaches a popup to each control. Share the original component's timing across both.
+        ToolTip timing = new(initialDelay: 0, autoPopDelay: 5000, reshowDelay: 100);
+        timing.ConfigureTiming(ShowOtherObjects);
+        timing.ConfigureTiming(ShowCommitsAndTags);
+
         Warnings.ItemTemplate = new FuncDataTemplate<LostObject>(CreateLostObjectRow, supportsRecycling: false);
         Warnings.SelectionChanged += Warnings_SelectionChanged;
+        fileViewer.ExtraDiffArgumentsChanged += Warnings_SelectionChanged;
 
-        // ignore double click by header, user just wants to change sorting order
         Warnings.DoubleTapped += Warnings_CellMouseDoubleClick;
         Warnings.KeyDown += Warnings_KeyDown;
-        Warnings.AddHandler(PointerPressedEvent, Warnings_PointerPressed, Avalonia.Interactivity.RoutingStrategies.Tunnel);
+        Warnings.AddHandler(PointerPressedEvent, Warnings_CellMouseDown, RoutingStrategies.Tunnel);
+        AddHandler(KeyDownEvent, (_, e) => e.Handled = ProcessKeyPreview(e), RoutingStrategies.Tunnel);
         mnuLostObjects.Opening += mnuLostObjects_Opening;
         mnuLostObjectView.Click += mnuLostObjectView_Click;
         mnuLostObjectsCreateTag.Click += mnuLostObjectsCreateTag_Click;
@@ -175,7 +167,7 @@ public sealed partial class FormVerify : GitModuleForm
         NoReflogs.IsCheckedChanged += NoReflogsCheckedChanged;
         FullCheck.IsCheckedChanged += FullCheckCheckedChanged;
         Unreachable.IsCheckedChanged += UnreachableCheckedChanged;
-        columnIsLostObjectSelected.IsCheckedChanged += SelectionHeader_CheckedChanged;
+        _selectedItemsHeader.IsCheckedChanged += SelectionHeader_CheckedChanged;
         columnDate.PointerReleased += (_, e) => SortBy(nameof(LostObject.Date), e);
         columnType.PointerReleased += (_, e) => SortBy(nameof(LostObject.RawType), e);
         columnSubject.PointerReleased += (_, e) => SortBy(nameof(LostObject.Subject), e);
@@ -195,19 +187,8 @@ public sealed partial class FormVerify : GitModuleForm
         base.OnRuntimeLoad(e);
         if (TryGetUICommands(out _))
         {
-            UpdateLostObjects();
+            FormVerifyShown(this, e);
         }
-    }
-
-    /// <summary>
-    /// Clean up any resources being used.
-    /// </summary>
-    protected override void OnClosed(EventArgs e)
-    {
-        _typeDetectionSequence.CancelCurrent();
-        _loadOperations.JoinPendingOperations();
-        _typeDetectionSequence.Dispose();
-        base.OnClosed(e);
     }
 
     private Control CreateLostObjectRow(LostObject? lostObject, INameScope? nameScope)
@@ -267,7 +248,7 @@ public sealed partial class FormVerify : GitModuleForm
 
     private void SelectionHeader_CheckedChanged(object? sender, EventArgs e)
     {
-        if (_updatingSelectionHeader || columnIsLostObjectSelected.IsChecked is not bool selected)
+        if (_updatingSelectionHeader || _selectedItemsHeader.IsChecked is not bool selected)
         {
             return;
         }
@@ -288,7 +269,7 @@ public sealed partial class FormVerify : GitModuleForm
     {
         _updatingSelectionHeader = true;
         int selectedCount = _filteredLostObjects.Count(item => _selectedObjectIds.Contains(item.ObjectId));
-        columnIsLostObjectSelected.IsChecked = selectedCount == 0
+        _selectedItemsHeader.IsChecked = selectedCount == 0
             ? false
             : selectedCount == _filteredLostObjects.Count
                 ? true
@@ -297,6 +278,11 @@ public sealed partial class FormVerify : GitModuleForm
     }
 
     private LostObject? CurrentItem => Warnings.SelectedItem as LostObject;
+
+    private void FormVerifyShown(object sender, EventArgs e)
+    {
+        UpdateLostObjects();
+    }
 
     private void SaveObjectsClick(object? sender, EventArgs e)
     {
@@ -327,12 +313,12 @@ public sealed partial class FormVerify : GitModuleForm
 
     private void mnuLostObjectsCreateTag_Click(object? sender, EventArgs e)
     {
-        if (CurrentItem is not { ObjectType: LostObjectType.Commit } currentItem)
+        if (CurrentItem is not { ObjectType: LostObjectType.Commit })
         {
             return;
         }
 
-        using FormCreateTag form = new(UICommands, currentItem.ObjectId);
+        using FormCreateTag form = new(UICommands, GetCurrentGitRevision());
         if (form.ShowDialog(this) == WinFormsShims.DialogResult.OK)
         {
             UpdateLostObjects();
@@ -341,12 +327,12 @@ public sealed partial class FormVerify : GitModuleForm
 
     private void mnuLostObjectsCreateBranch_Click(object? sender, EventArgs e)
     {
-        if (CurrentItem is not { ObjectType: LostObjectType.Commit } currentItem)
+        if (CurrentItem is not { ObjectType: LostObjectType.Commit })
         {
             return;
         }
 
-        using FormCreateBranch form = new(UICommands, currentItem.ObjectId);
+        using FormCreateBranch form = new(UICommands, GetCurrentGitRevision());
         if (form.ShowDialog(this) == WinFormsShims.DialogResult.OK)
         {
             UpdateLostObjects();
@@ -421,8 +407,20 @@ public sealed partial class FormVerify : GitModuleForm
         }
     }
 
+    private void ShowOtherObjects_CheckedChanged(object? sender, EventArgs e)
+    {
+        if (ShowCommitsAndTags.IsChecked != true && ShowOtherObjects.IsChecked != true)
+        {
+            ShowCommitsAndTags.IsChecked = true;
+        }
+        else
+        {
+            UpdateFilteredLostObjects();
+        }
+    }
+
     // NOTE: hack to select row under cursor on right click and context menu open
-    private void Warnings_PointerPressed(object? sender, PointerPressedEventArgs e)
+    private void Warnings_CellMouseDown(object? sender, PointerPressedEventArgs e)
     {
         PointerPoint point = e.GetCurrentPoint(Warnings);
         if (!point.Properties.IsRightButtonPressed)
@@ -437,20 +435,23 @@ public sealed partial class FormVerify : GitModuleForm
         }
     }
 
-    private void ShowOtherObjects_CheckedChanged(object? sender, EventArgs e)
-    {
-        if (ShowCommitsAndTags.IsChecked != true && ShowOtherObjects.IsChecked != true)
-        {
-            ShowCommitsAndTags.IsChecked = true;
-        }
-        else
-        {
-            UpdateFilteredLostObjects();
-        }
-    }
-
     private void Warnings_CellMouseDoubleClick(object? sender, TappedEventArgs e)
     {
+        // ignore double click by header, user just wants to change sorting order
+        ListBoxItem? item = (e.Source as Visual)?.FindAncestorOfType<ListBoxItem>(includeSelf: true);
+        if (item?.Content is not LostObject)
+        {
+            return;
+        }
+
+        // ignore double click by checkbox, user probably wanted to change checked state
+        // Avalonia's list row uses a Grid, so locate the selection column by its arranged width.
+        if (item.GetVisualDescendants().OfType<Grid>().FirstOrDefault(row => row.ColumnDefinitions.Count == 7) is Grid row
+            && e.GetPosition(row).X < row.ColumnDefinitions[0].ActualWidth)
+        {
+            return;
+        }
+
         ViewCurrentItem();
     }
 
@@ -504,7 +505,8 @@ public sealed partial class FormVerify : GitModuleForm
     {
         using (WaitCursorScope.Enter())
         {
-            string cmdOutput = FormProcess.ReadDialog(this, UICommands, $"fsck-objects{GetOptions()}", Module.WorkingDir, input: null, useDialogSettings: true);
+            // The embedded terminal merges Git's progress with the object records this view parses.
+            string cmdOutput = FormProcess.ReadDialog(this, UICommands, $"fsck-objects --no-progress{GetOptions()}", Module.WorkingDir, input: null, useDialogSettings: true);
             if (FormProcess.IsOperationAborted(cmdOutput))
             {
                 DialogResult = WinFormsShims.DialogResult.Abort;
@@ -698,6 +700,22 @@ public sealed partial class FormVerify : GitModuleForm
         }
     }
 
+    private ObjectId GetCurrentGitRevision()
+    {
+        return CurrentItem?.ObjectId ?? throw new InvalidOperationException("There are no current selected item.");
+    }
+
+    /// <summary>
+    /// Clean up any resources being used.
+    /// </summary>
+    protected override void OnClosed(EventArgs e)
+    {
+        _typeDetectionSequence.CancelCurrent();
+        _loadOperations.JoinPendingOperations();
+        _typeDetectionSequence.Dispose();
+        base.OnClosed(e);
+    }
+
     private void UpdateContextMenuItems()
     {
         LostObject? lostObject = CurrentItem;
@@ -734,46 +752,6 @@ public sealed partial class FormVerify : GitModuleForm
         }
     }
 
-    private void SaveCurrentBlob()
-    {
-        if (CurrentItem is not { ObjectType: LostObjectType.Blob } lostObject)
-        {
-            return;
-        }
-
-        if (!PortalPickerGuard.IsAvailable())
-        {
-            return;
-        }
-
-        string fileName = _defaultFilename ?? lostObject.ObjectId + "_LOST_FOUND.txt";
-        string extension = Path.GetExtension(fileName).TrimStart('.');
-        List<FilePickerFileType> fileTypes = [CreateFileType(extension)];
-        if (_fileTypesEquivalences.TryGetValue(extension, out string[]? equivalentTypes))
-        {
-            fileTypes.AddRange(equivalentTypes.Select(CreateFileType));
-        }
-
-        fileTypes.Add(FilePickerFileTypes.All);
-        IStorageFile? file = DispatcherPump.Wait(() => PortalPickerGuard.SaveFilePickerAsync(StorageProvider, new FilePickerSaveOptions
-        {
-            SuggestedFileName = fileName,
-            DefaultExtension = extension,
-            FileTypeChoices = fileTypes,
-        }));
-        string? targetPath = file?.TryGetLocalPath();
-        if (!string.IsNullOrWhiteSpace(targetPath))
-        {
-            ThreadHelper.JoinableTaskFactory.Run(
-                () => Module.SaveBlobAsAsync(targetPath, lostObject.ObjectId.ToString(), CancellationToken.None));
-        }
-
-        return;
-
-        static FilePickerFileType CreateFileType(string type)
-            => new($"{type} Files") { Patterns = [$"*.{type}"] };
-    }
-
     private void SortBy(string column, PointerReleasedEventArgs e)
     {
         _sortAscending = _sortColumn != column || !_sortAscending;
@@ -791,16 +769,7 @@ public sealed partial class FormVerify : GitModuleForm
             return;
         }
 
-        Comparison<LostObject> comparison = _sortColumn switch
-        {
-            nameof(LostObject.Date) => (left, right) => Nullable.Compare(left.Date, right.Date),
-            nameof(LostObject.RawType) => (left, right) => string.Compare(left.RawType, right.RawType, StringComparison.Ordinal),
-            nameof(LostObject.Subject) => (left, right) => string.Compare(left.Subject, right.Subject, StringComparison.CurrentCulture),
-            nameof(LostObject.Author) => (left, right) => string.Compare(left.Author, right.Author, StringComparison.CurrentCulture),
-            nameof(LostObject.ObjectId) => (left, right) => left.ObjectId.CompareTo(right.ObjectId),
-            _ => (left, right) => left.Parent.CompareTo(right.Parent),
-        };
-        _filteredLostObjects.Sort((left, right) => _sortAscending ? comparison(left, right) : comparison(right, left));
+        _filteredLostObjects.SortBy(_sortColumn, _sortAscending);
     }
 
     private void RefreshRows(LostObject? selectedItem)
@@ -869,78 +838,78 @@ public sealed partial class FormVerify : GitModuleForm
 
     private void saveAsToolStripMenuItem_Click(object? sender, EventArgs e)
     {
-        SaveCurrentBlob();
+        if (CurrentItem is not { ObjectType: LostObjectType.Blob } lostObject)
+        {
+            return;
+        }
+
+        IXdgDesktopPortal portal = UICommands.GetService(typeof(IXdgDesktopPortal)) as IXdgDesktopPortal ?? new XdgDesktopPortal();
+        if (!PortalPickerGuard.IsAvailable(portal) || !IsVisible)
+        {
+            return;
+        }
+
+        IGitModule module = Module;
+        string fileName = _defaultFilename ?? lostObject.ObjectId + "_LOST_FOUND.txt";
+        string extension = Path.GetExtension(fileName).TrimStart('.');
+        List<FilePickerFileType> fileTypes = [CreateFileType(extension)];
+        if (_fileTypesEquivalences.TryGetValue(extension, out string[]? equivalentTypes))
+        {
+            fileTypes.AddRange(equivalentTypes.Select(CreateFileType));
+        }
+
+        fileTypes.Add(FilePickerFileTypes.All);
+        IStorageProvider storageProvider = StorageProvider;
+        IStorageFolder? startLocation = Directory.Exists(module.WorkingDir)
+            ? DispatcherPump.Wait(() => storageProvider.TryGetFolderFromPathAsync(module.WorkingDir))
+            : null;
+        string? targetPath = DispatcherPump.Wait(() => PortalPickerGuard.SaveFilePathAsync(storageProvider, new FilePickerSaveOptions
+        {
+            SuggestedStartLocation = startLocation,
+            SuggestedFileName = fileName,
+            DefaultExtension = extension,
+            FileTypeChoices = fileTypes,
+        }, portal, OperatingSystem.IsLinux));
+
+        // The native chooser can report a path after the recovery window closes.
+        if (IsVisible && !string.IsNullOrWhiteSpace(targetPath))
+        {
+            // The object may have been pruned while the native picker was open.
+            ExecutionResult available = module.GitExecutable.Execute(
+                new GitArgumentBuilder("cat-file") { "-e", $"{lostObject.ObjectId}^{{blob}}" }, throwOnErrorExit: false);
+            if (!available.ExitedSuccessfully)
+            {
+                MessageBoxes.Show(this, _lostObjectUnreadable.Text, TranslatedStrings.Error, WinFormsShims.MessageBoxButtons.OK, WinFormsShims.MessageBoxIcon.Error);
+                return;
+            }
+
+            ThreadHelper.JoinableTaskFactory.Run(
+                () => module.SaveBlobAsAsync(targetPath, lostObject.ObjectId.ToString(), CancellationToken.None));
+        }
+
+        return;
+
+        static FilePickerFileType CreateFileType(string type)
+            => new($"{type} Files") { Patterns = [$"*.{type}"] };
     }
 
-    internal TestAccessor GetTestAccessor() => new(this);
-
-    internal readonly struct TestAccessor(FormVerify form)
+    protected bool ProcessKeyPreview(KeyEventArgs e)
     {
-        public Button Close => form.btnCloseDialog;
-        public CheckBox FullCheck => form.FullCheck;
-        public CheckBox NoReflogs => form.NoReflogs;
-        public CheckBox ShowCommits => form.ShowCommitsAndTags;
-        public CheckBox ShowOther => form.ShowOtherObjects;
-        public CheckBox Unreachable => form.Unreachable;
-        public ListBox Warnings => form.Warnings;
-        public MenuItem CreateBranch => form.mnuLostObjectsCreateBranch;
-        public MenuItem CreateTag => form.mnuLostObjectsCreateTag;
-        public MenuItem SaveAs => form.saveAsToolStripMenuItem;
-        public IReadOnlyList<string> ObjectIds => form._filteredLostObjects.Select(item => item.ObjectId.ToString()).ToArray();
-        public IReadOnlyList<string> RawTypes => form._filteredLostObjects.Select(item => item.RawType).ToArray();
-        public string Options => form.GetOptions();
-
-        public static IReadOnlyList<(string RawType, string ObjectId, string? Subject)> Parse(IGitModule module, string output)
-            => ParseLostObjects(module, output)
-                .Select(item => (item.RawType, item.ObjectId.ToString(), item.Subject))
-                .ToArray();
-
-        public void SelectAll(bool selected) => form.columnIsLostObjectSelected.IsChecked = selected;
-
-        public int SelectedCount => form._selectedObjectIds.Count;
-
-        public FormEdit? CreateCurrentItemView() => form.CreateCurrentItemView();
-
-        public void SetPreviewRows()
+        // Check if keyboard shortcut is one provided by the contextual menu
+        // Avalonia registers menu hotkeys when the context menu joins the visual tree.
+        if (mnuLostObjects.IsOpen)
         {
-            LostObject first = LostObject.CreatePreview(
-                LostObjectType.Commit,
-                "dangling commit",
-                ObjectId.Parse("1111111111111111111111111111111111111111"),
-                new DateTime(2026, 7, 21, 10, 30, 0),
-                "Recover the lost feature work",
-                "Ada Developer",
-                ObjectId.Parse("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"));
-            LostObject second = LostObject.CreatePreview(
-                LostObjectType.Commit,
-                "unreachable commit",
-                ObjectId.Parse("2222222222222222222222222222222222222222"),
-                new DateTime(2026, 7, 19, 9, 15, 0),
-                "Temporary experiment",
-                "Grace Contributor");
-            LostObject blob = LostObject.CreatePreview(
-                LostObjectType.Blob,
-                "dangling blob (seemingly: cs)",
-                ObjectId.Parse("3333333333333333333333333333333333333333"),
-                new DateTime(2026, 7, 18, 8, 0, 0),
-                null,
-                null);
-            form._lostObjects.Clear();
-            form._lostObjects.AddRange([first, second, blob]);
-            form._sortColumn = nameof(LostObject.Date);
-            form._sortAscending = false;
-            form.UpdateFilteredLostObjects();
-            form.fileViewer.ViewFixedPatch(
-                "commit.patch",
-                "commit 1111111111111111111111111111111111111111\nAuthor: Ada Developer\n\n    Recover the lost feature work\n\ndiff --git a/recovered.cs b/recovered.cs\n--- a/recovered.cs\n+++ b/recovered.cs\n@@ -1 +1 @@\n-old content\n+recovered content\n");
+            return false;
         }
 
-        public void SortByType()
+        MenuItem? command = mnuLostObjects.Items.OfType<MenuItem>()
+            .FirstOrDefault(item => item.IsEffectivelyEnabled && item.HotKey?.Matches(e) == true);
+        if (command is null)
         {
-            form._sortColumn = nameof(LostObject.RawType);
-            form._sortAscending = true;
-            form.ApplySort();
-            form.RefreshRows(form.CurrentItem);
+            return false;
         }
+
+        command.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent, command));
+        return true;
     }
 }

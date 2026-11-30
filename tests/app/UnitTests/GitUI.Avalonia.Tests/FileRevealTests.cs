@@ -40,6 +40,80 @@ public sealed class FileRevealTests
     [OneTimeTearDown]
     public void OneTimeTearDown() => TestAppBuilder.UseDesktopLifetime = _previousDesktopLifetime;
 
+    [TestCase(true)]
+    [TestCase(false)]
+    public void OpenWithFileExplorer_should_preserve_raw_Windows_arguments_and_native_path_launches(bool quote)
+    {
+        string path = Path.Combine(Path.GetTempPath(), "repository with spaces");
+        bool useWindowsArguments = OperatingSystem.IsWindows() && !quote;
+        string target = useWindowsArguments ? $"/select, {path.Quote()}" : path;
+        IExecutable executable = Substitute.For<IExecutable>();
+        WinFormsShims.IOsShell shell = Substitute.For<WinFormsShims.IOsShell>();
+        shell.TryLaunch(Arg.Any<string>(), Arg.Any<WinFormsShims.OsShellLaunchKind>()).Returns(true);
+        IExecutable? previousExecutable = OsShellUtil.TestAccessor.MockExecutable;
+        FieldInfo shellField = typeof(WinFormsShims.ShimHost).GetField("_osShell", BindingFlags.Static | BindingFlags.NonPublic)!;
+        object? previousShell = shellField.GetValue(null);
+        try
+        {
+            WinFormsShims.ShimHost.OsShell = shell;
+            OsShellUtil.TestAccessor.MockExecutable = useWindowsArguments ? executable : null;
+
+            OsShellUtil.OpenWithFileExplorer(target, quote);
+
+            if (useWindowsArguments)
+            {
+                executable.Received(1).Start(target);
+                shell.ReceivedCalls().Should().BeEmpty();
+            }
+            else
+            {
+                shell.Received(1).TryLaunch(path, WinFormsShims.OsShellLaunchKind.OpenDirectory);
+            }
+        }
+        finally
+        {
+            OsShellUtil.TestAccessor.MockExecutable = previousExecutable;
+            shellField.SetValue(null, previousShell);
+        }
+    }
+
+    [TestCase(true)]
+    [TestCase(false)]
+    [Platform(Include = "Win")]
+    public async Task OpenDirectory_should_quote_the_folder_for_Explorer_even_before_a_main_window_exists(bool accepted)
+    {
+        IClassicDesktopStyleApplicationLifetime desktop = Substitute.For<IClassicDesktopStyleApplicationLifetime>();
+        IXdgDesktopPortal portal = Substitute.For<IXdgDesktopPortal>();
+        AvaloniaOsShell shell = new(desktop, portal, () => false);
+        string path = Path.Combine(Path.GetTempPath(), "repository with spaces");
+        Func<ProcessStartInfo, bool, Task<bool>> previous = NativeFileReveal.TestAccessor.StartProcess;
+        ProcessStartInfo? request = null;
+        bool? waitForExit = null;
+        try
+        {
+            NativeFileReveal.TestAccessor.StartProcess = (start, wait) =>
+            {
+                request = start;
+                waitForExit = wait;
+                return Task.FromResult(accepted);
+            };
+
+            bool launched = await shell.TryLaunchAsync(path, WinFormsShims.OsShellLaunchKind.OpenDirectory);
+
+            launched.Should().Be(accepted);
+            request.Should().NotBeNull();
+            request!.FileName.Should().Be("explorer.exe");
+            request.Arguments.Should().Be($"\"{path}\"");
+            request.ArgumentList.Should().BeEmpty();
+            request.UseShellExecute.Should().BeFalse();
+            waitForExit.Should().BeFalse();
+        }
+        finally
+        {
+            NativeFileReveal.TestAccessor.StartProcess = previous;
+        }
+    }
+
     [TestCase(true, true)]
     [TestCase(true, false)]
     [TestCase(false, true)]
@@ -223,8 +297,8 @@ public sealed class FileRevealTests
             await WaitUntilAsync(() => browse.RevisionGrid.SelectedRevision?.ObjectId == module.GetCurrentCheckout()
                 && browse.RevisionGrid.FindControl<TextBlock>("lblLoadingStatus")!.Text!.EndsWith(" revisions", StringComparison.Ordinal));
             browse.CommitInfoTabControl.SelectedItem = browse.TreeTabPage;
-            await WaitUntilAsync(() => browse.fileTree.FileStatusList.GitItemStatuses.Any(item => item.Name == name));
             FileStatusList list = browse.fileTree.FileStatusList;
+            TreeView tree = await WaitForFileTreeAsync(list, name);
             list.SelectFileOrFolder(RelativePath.From(name)).Should().BeTrue();
             list.TryGetUICommandsDirect(out IGitUICommands? actualCommands).Should().BeTrue();
             actualCommands.Should().BeSameAs(commands);
@@ -233,7 +307,6 @@ public sealed class FileRevealTests
                 frame.Should().NotBeNull();
             }
 
-            TreeView tree = list.FindControl<TreeView>("tvFiles")!;
             ContextMenu menu = tree.ContextMenu!;
             list.FindControl<ContextMenu>("ItemContextMenu").Should().BeSameAs(menu);
             ProcessStartInfo? reveal = null;
@@ -309,6 +382,15 @@ public sealed class FileRevealTests
             Dispatcher.UIThread.RunJobs();
             await Task.Delay(10, deadline.Token);
         }
+    }
+
+    internal static async Task<TreeView> WaitForFileTreeAsync(FileStatusList list, string fileName)
+    {
+        TreeView tree = list.FindControl<TreeView>("tvFiles")!;
+        TextBlock loading = list.FindControl<TextBlock>("LoadingFiles")!;
+        await WaitUntilAsync(() => tree.IsEffectivelyVisible && !loading.IsVisible && tree.ItemCount > 0
+            && list.GitItemFilteredStatuses.Any(item => item.Name == fileName));
+        return tree;
     }
 
     internal static IDisposable InstallStorageFactory(IStorageProviderFactory factory)

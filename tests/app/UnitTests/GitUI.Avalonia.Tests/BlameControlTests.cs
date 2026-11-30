@@ -9,6 +9,7 @@ using Avalonia.Styling;
 using Avalonia.Threading;
 using GitCommands;
 using GitCommands.Settings;
+using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Configurations;
 using GitExtensions.Extensibility.Git;
 using GitExtensions.Extensibility.Plugins;
@@ -18,6 +19,7 @@ using GitUI;
 using GitUI.Avatars;
 using GitUI.Blame;
 using GitUI.Editor;
+using GitUIPluginInterfaces;
 using GitUIPluginInterfaces.RepositoryHosts;
 using Microsoft.VisualStudio.Threading;
 using NSubstitute;
@@ -68,6 +70,143 @@ public sealed class BlameControlTests
     }
 
     [AvaloniaTest]
+    public async Task BlameControl_should_ignore_a_superseded_repository_result_that_finishes_last()
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.BlameShowAuthorAvatar = false;
+        using ManualResetEventSlim releaseOld = new();
+        TaskCompletionSource oldStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        bool oldWaitExpired = false;
+        GitRevision oldRevision = new(ObjectId.Random());
+        GitRevision currentRevision = new(ObjectId.Random());
+        GitBlame oldBlame = new([_gitBlameLine]);
+        GitBlame currentBlame = new([new GitBlameLine(_gitBlameLine.Commit, 1, 1, "current line")]);
+        IGitModule module = Substitute.For<IGitModule>();
+        module.Blame("file.txt", oldRevision.Guid, Encoding.UTF8, null, Arg.Any<CancellationToken>())
+            .Returns(_ =>
+            {
+                oldStarted.TrySetResult();
+                oldWaitExpired = !releaseOld.Wait(TimeSpan.FromSeconds(5));
+                return oldBlame;
+            });
+        module.Blame("file.txt", currentRevision.Guid, Encoding.UTF8, null, Arg.Any<CancellationToken>()).Returns(currentBlame);
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(commands);
+        using BlameControl control = new() { UICommandsSource = source };
+        Task oldLoad = control.LoadBlameAsync(oldRevision, null, "file.txt", null, null, null, Encoding.UTF8,
+            joinableTaskFactory: ThreadHelper.JoinableTaskFactory);
+        try
+        {
+            await oldStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            await control.LoadBlameAsync(currentRevision, null, "file.txt", null, null, null, Encoding.UTF8,
+                joinableTaskFactory: ThreadHelper.JoinableTaskFactory).WaitAsync(TimeSpan.FromSeconds(5));
+            control.GetBlameTestAccessor().Blame.Should().BeSameAs(currentBlame);
+        }
+        finally
+        {
+            releaseOld.Set();
+            await oldLoad.WaitAsync(TimeSpan.FromSeconds(5));
+        }
+
+        oldWaitExpired.Should().BeFalse("the first Git request must leave the native dispatcher available");
+        control.GetBlameTestAccessor().Blame.Should().BeSameAs(currentBlame);
+        control.BlameFile.GetText().Should().Contain("current line");
+    }
+
+    [AvaloniaTest]
+    [TestCase("Git error")]
+    [TestCase("control cancellation")]
+    [TestCase("owner cancellation")]
+    public async Task BlameControl_should_release_only_the_current_viewers_mask(string completion)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.BlameShowAuthorAvatar = false;
+        using ManualResetEventSlim releaseOld = new();
+        using ManualResetEventSlim releaseCurrent = new();
+        TaskCompletionSource oldStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource currentStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        GitRevision previous = new(ObjectId.Random());
+        GitRevision current = new(ObjectId.Random());
+        GitBlame previousBlame = new([_gitBlameLine]);
+        IGitModule module = Substitute.For<IGitModule>();
+        module.Blame("file.txt", previous.Guid, Encoding.UTF8, null, Arg.Any<CancellationToken>())
+            .Returns(_ =>
+            {
+                oldStarted.TrySetResult();
+                if (!releaseOld.Wait(TimeSpan.FromSeconds(10)))
+                {
+                    throw new TimeoutException("The superseded Git request was not released.");
+                }
+
+                return previousBlame;
+            });
+        module.Blame("file.txt", current.Guid, Encoding.UTF8, null, Arg.Any<CancellationToken>())
+            .Returns(_ =>
+            {
+                currentStarted.TrySetResult();
+                if (!releaseCurrent.Wait(TimeSpan.FromSeconds(10)))
+                {
+                    throw new TimeoutException("The active Git request was not released.");
+                }
+
+                throw new ExternalOperationException(innerException: new InvalidOperationException("blame verification failure"));
+            });
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(commands);
+        using CancellationTokenSequence owner = new();
+        using BlameControl control = new() { UICommandsSource = source };
+        Grid host = new() { Children = { control } };
+        Task oldLoad = control.LoadBlameAsync(previous, null, "file.txt", null, null, host, Encoding.UTF8,
+            joinableTaskFactory: ThreadHelper.JoinableTaskFactory);
+        Task? currentLoad = null;
+        try
+        {
+            await oldStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            host.Children.OfType<GitUI.UserControls.RevisionGrid.LoadingControl>().Should().ContainSingle();
+            currentLoad = control.LoadBlameAsync(current, null, "file.txt", null, null, host, Encoding.UTF8,
+                cancellationTokenSequence: owner, joinableTaskFactory: ThreadHelper.JoinableTaskFactory);
+            await currentStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            releaseOld.Set();
+            await oldLoad.WaitAsync(TimeSpan.FromSeconds(5));
+            host.Children.OfType<GitUI.UserControls.RevisionGrid.LoadingControl>().Should().ContainSingle()
+                .Which.IsAnimating.Should().BeTrue();
+
+            if (completion == "control cancellation")
+            {
+                control.CancelBackgroundTasks();
+                host.Children.OfType<GitUI.UserControls.RevisionGrid.LoadingControl>().Should().BeEmpty();
+            }
+            else if (completion == "owner cancellation")
+            {
+                owner.Next();
+            }
+
+            releaseCurrent.Set();
+            await currentLoad.WaitAsync(TimeSpan.FromSeconds(5));
+            host.Children.OfType<GitUI.UserControls.RevisionGrid.LoadingControl>().Should().BeEmpty();
+            if (completion == "Git error")
+            {
+                control.BlameFile.GetText().Should().Contain("blame verification failure");
+            }
+        }
+        finally
+        {
+            releaseOld.Set();
+            releaseCurrent.Set();
+            await oldLoad.WaitAsync(TimeSpan.FromSeconds(5));
+            if (currentLoad is not null)
+            {
+                await currentLoad.WaitAsync(TimeSpan.FromSeconds(5));
+            }
+        }
+    }
+
+    [AvaloniaTest]
     public void BlameControl_should_use_existing_translation_keys_once()
     {
         BlameControl control = new();
@@ -110,7 +249,7 @@ public sealed class BlameControlTests
             });
         BlameControl control = new();
         control.ConfigureRepositoryHostPlugin(host);
-        BlameControl.TestAccessor accessor = control.GetTestAccessor();
+        BlameControlTestSupport.Accessor accessor = control.GetBlameTestAccessor();
         MenuItem rootItem = accessor.RepositoryHostMenuItems.Should().ContainSingle().Subject;
         MenuItem childItem = rootItem.Items.OfType<MenuItem>().Should().ContainSingle().Subject;
         ObjectId blameId = ObjectId.Random();
@@ -139,7 +278,7 @@ public sealed class BlameControlTests
     [AvaloniaTest]
     public void BuildAuthorLine_should_format_like_WinForms()
     {
-        BlameControl.TestAccessor accessor = new BlameControl().GetTestAccessor();
+        BlameControlTestSupport.Accessor accessor = new BlameControl().GetBlameTestAccessor();
 
         // The cases of the WinForms BlameControlTests, including a differing file path.
         (bool ShowAuthorDate, bool ShowAuthor, bool ShowFilePath, bool DisplayAuthorFirst, string ExpectedResult)[] cases =
@@ -167,7 +306,7 @@ public sealed class BlameControlTests
     {
         StringBuilder line = new();
 
-        new BlameControl().GetTestAccessor().BuildAuthorLine(_gitBlameLine, line, 50, CultureInfo.CurrentCulture.DateTimeFormat.ShortDatePattern,
+        new BlameControl().GetBlameTestAccessor().BuildAuthorLine(_gitBlameLine, line, 50, CultureInfo.CurrentCulture.DateTimeFormat.ShortDatePattern,
             "fileName.txt", true, true, true, false);
 
         line.ToString().Should().StartWith("3/22/2010 - author1");
@@ -177,7 +316,7 @@ public sealed class BlameControlTests
     [AvaloniaTest]
     public void CalculateBlameGutterData_should_put_old_and_recent_commits_in_the_outer_age_buckets()
     {
-        BlameControl.TestAccessor accessor = new BlameControl().GetTestAccessor();
+        BlameControlTestSupport.Accessor accessor = new BlameControl().GetBlameTestAccessor();
         GitBlameLine oldLine = new(CreateCommitWithAuthorTime(DateTime.Now.AddYears(-5)), 1, 1, "old");
         GitBlameLine recentLine = new(CreateCommitWithAuthorTime(DateTime.Now), 2, 2, "recent");
 
@@ -190,7 +329,7 @@ public sealed class BlameControlTests
     [AvaloniaTest]
     public void CalculateBlameGutterData_should_put_DateMin_in_the_first_age_bucket()
     {
-        BlameControl.TestAccessor accessor = new BlameControl().GetTestAccessor();
+        BlameControlTestSupport.Accessor accessor = new BlameControl().GetBlameTestAccessor();
         GitBlameLine line = new(CreateCommitWithAuthorTime(DateTime.MinValue), 1, 1, "old");
 
         List<GitBlameEntry> blameEntries = accessor.CalculateBlameGutterData([line]);
@@ -217,13 +356,13 @@ public sealed class BlameControlTests
             control = new BlameControl(provider);
             GitBlameCommit firstCommit = _gitBlameLine.Commit;
             GitBlameCommit secondCommit = CreateCommitWithAuthorTime(DateTime.Now);
-            BlameControl.TestAccessor accessor = control.GetTestAccessor();
-            accessor.Blame = new GitBlame(
+            BlameControlTestSupport.Accessor accessor = control.GetBlameTestAccessor();
+            accessor.SetBlame(new GitBlame(
             [
                 _gitBlameLine,
                 new GitBlameLine(firstCommit, 2, 2, "line2"),
                 new GitBlameLine(secondCommit, 3, 3, "line3"),
-            ]);
+            ]));
 
             (string gutter, _, List<GitBlameEntry> entries) = accessor.BuildBlameContents("fileName.txt");
             await accessor.LoadAvatarsAsync(entries);
@@ -269,8 +408,8 @@ public sealed class BlameControlTests
         {
             AppSettings.BlameShowAuthorAvatar = false;
             BlameControl control = new();
-            BlameControl.TestAccessor accessor = control.GetTestAccessor();
-            accessor.Blame = new GitBlame([_gitBlameLine]);
+            BlameControlTestSupport.Accessor accessor = control.GetBlameTestAccessor();
+            accessor.SetBlame(new GitBlame([_gitBlameLine]));
 
             (string gutter, string body, List<GitBlameEntry> entries) = accessor.BuildBlameContents("fileName.txt");
 
@@ -320,7 +459,7 @@ public sealed class BlameControlTests
             manager.RestoreSplitters();
             Dispatcher.UIThread.RunJobs();
             firstWindow.UpdateLayout();
-            Grid top = first.GetTestAccessor().SplitContainer;
+            Grid top = first.GetBlameTestAccessor().SplitContainer;
             Grid author = first.FindControl<Grid>("splitContainer2")!;
             DragSplitter(top, columns: false, distance: 120);
             DragSplitter(author, columns: true, distance: 140);
@@ -346,8 +485,8 @@ public sealed class BlameControlTests
             restoredManager.RestoreSplitters();
             Dispatcher.UIThread.RunJobs();
             restoredWindow.UpdateLayout();
-            restored.GetTestAccessor().SplitContainer.RowDefinitions[0].Height.Should().Be(new GridLength(120));
-            restored.GetTestAccessor().AuthorMarginWidth.Should().Be(140);
+            restored.GetBlameTestAccessor().SplitContainer.RowDefinitions[0].Height.Should().Be(new GridLength(120));
+            restored.GetBlameTestAccessor().AuthorMarginWidth.Should().Be(140);
         }
         finally
         {
@@ -360,7 +499,7 @@ public sealed class BlameControlTests
         embedded.InitSplitterManager(new NestedSplitterManager(embeddedManager, "revisionDiff"));
         embeddedManager.RestoreSplitters();
 
-        embedded.GetTestAccessor().SplitContainer.RowDefinitions[0].Height.Should().Be(new GridLength(0),
+        embedded.GetBlameTestAccessor().SplitContainer.RowDefinitions[0].Height.Should().Be(new GridLength(0),
             "restoring a standalone Blame splitter must not reveal blank commit-info space in RevisionDiffControl");
 
         void DragSplitter(Grid grid, bool columns, double distance)
@@ -390,7 +529,7 @@ public sealed class BlameControlTests
         try
         {
             Dispatcher.UIThread.RunJobs();
-            BlameControl.TestAccessor accessor = control.GetTestAccessor();
+            BlameControlTestSupport.Accessor accessor = control.GetBlameTestAccessor();
             return (accessor.GetAgeBucketGradientColors(), accessor.GetCommitHighlightColor());
         }
         finally

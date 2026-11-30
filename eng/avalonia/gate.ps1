@@ -37,7 +37,7 @@ param(
     [ValidateSet('Edit', 'Batch', 'Exit')]
     [string]$Level = 'Batch',
 
-    # dotnet test filter for the focused tests. Required unless only other legs run.
+    # dotnet test filter for the focused tests. Omit for a tooling-only Batch with -ToolTestProject.
     [string]$Filter,
 
     # Prove the complete HEAD delta first, then build Windows and measure inventory without tests.
@@ -67,6 +67,9 @@ param(
 
     # Permit changes to the read-only original sources. They must also enter the permanent delta.
     [switch]$AllowProtected,
+
+    # Preserve existing run logs, results, test deployments, and the previous reviewed inventory.
+    [switch]$KeepEvidence,
 
     # Remove the Windows test and application build outputs, then exit.
     [switch]$CleanOutputs
@@ -331,7 +334,21 @@ bash '$(ConvertTo-WslPath $repo)/eng/avalonia/wsl-gate.sh' run dotnet test '$pro
             Invoke-WindowsTests 'inventory-tests' $inventoryProject 'FullyQualifiedName~GitExtensions.ParityInventory.Tests'
         }
         $latest = Join-Path $gateRoot 'latest-inventory'
-        if (Test-Path -LiteralPath $latest) { Remove-Item -LiteralPath $latest -Recurse }
+        if (Test-Path -LiteralPath $latest) {
+            if ($KeepEvidence) {
+                $inventoryDirectory = Get-Item -LiteralPath $latest
+                $currentRunDirectory = Get-Item -LiteralPath $runDirectory
+                $previousInventory = Join-Path $currentRunDirectory.FullName 'previous-inventory'
+                if ($inventoryDirectory.Parent.FullName -ne $gateRoot -or
+                    $currentRunDirectory.Parent.FullName -ne $gateRoot -or
+                    (Test-Path -LiteralPath $previousInventory)) {
+                    throw "cannot preserve the previous inventory at $previousInventory"
+                }
+                Move-Item -LiteralPath $inventoryDirectory.FullName -Destination $previousInventory
+            } else {
+                Remove-Item -LiteralPath $latest -Recurse
+            }
+        }
         $null = New-Item -ItemType Directory -Path $latest
         $output = Join-Path $latest 'current-inventory.json'
         $exitCode = Invoke-Dotnet (Join-Path $runDirectory 'inventory-sweep.log') @(
@@ -437,6 +454,10 @@ $winFormsReasons = @($changedSinceBase | Where-Object { $_ -notmatch $cannotAffe
 
 $focusedFilter = if ($Level -eq 'Exit') { $wholeAssemblyFilter } else { $Filter }
 $skipWinForms = if ($Level -eq 'Batch' -and -not $winFormsReasons.Count) { "none of the $($changedSinceBase.Count) changed paths can affect it" } else { $null }
+$skipProduct = if ($Level -eq 'Batch' -and -not $NoReuse -and -not $Filter -and $ToolTestProject.Count -and $changedSinceBase.Count `
+    -and -not @($changedSinceBase | Where-Object { $_ -notmatch $cannotAffectProduct }).Count) {
+    "none of the $($changedSinceBase.Count) changed paths can affect the application tests"
+} else { $null }
 $legs = if ($CommentOnly) { Get-CommentOnlyLegs } else { switch ($Level) {
     'Edit' {
         @{ Name = 'edit-build'; Ignored = $anyPath }
@@ -445,12 +466,12 @@ $legs = if ($CommentOnly) { Get-CommentOnlyLegs } else { switch ($Level) {
     }
     default {
         @{ Name = 'winforms'; Ignored = $cannotAffectWinForms; Skip = $skipWinForms }
-        @{ Name = 'avalonia-build'; Ignored = $cannotAffectProduct }
-        @{ Name = 'focused'; Ignored = $cannotAffectProduct; TestFilter = $focusedFilter }
-        @{ Name = 'construction'; Ignored = $cannotAffectProduct }
+        @{ Name = 'avalonia-build'; Ignored = $cannotAffectProduct; Skip = $skipProduct }
+        @{ Name = 'focused'; Ignored = $cannotAffectProduct; TestFilter = $focusedFilter; Skip = $skipProduct }
+        @{ Name = 'construction'; Ignored = $cannotAffectProduct; Skip = $skipProduct }
         if ($ToolTestProject.Count) { @{ Name = 'tool-tests'; Ignored = $anyPath; TestFilter = ($ToolTestProject -join '|') } }
         @{ Name = 'inventory'; Ignored = $cannotAffectInventory }
-        @{ Name = 'linux'; Ignored = $cannotAffectProduct; TestFilter = $focusedFilter }
+        @{ Name = 'linux'; Ignored = $cannotAffectProduct; TestFilter = $focusedFilter; Skip = $skipProduct }
         if ($ToolTestProject.Count) { @{ Name = 'linux-tool-tests'; Ignored = $anyPath; TestFilter = ($ToolTestProject -join '|') } }
         if ($Level -eq 'Exit') {
             @{ Name = 'linux-inventory'; Ignored = $anyPath }
@@ -623,7 +644,9 @@ if ((Get-WorkTree) -ne $tree) {
 } | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $runDirectory 'receipt.json') -Encoding utf8
 
 # Receipts and retained evidence stay forever; prune old successful logs/results.
-Remove-ExpiredGateLogs $gateRoot $keepPassingLogs
+if (!$KeepEvidence) {
+    Remove-ExpiredGateLogs $gateRoot $keepPassingLogs
+}
 
 $total = [math]::Round(((Get-Date) - $started).TotalMinutes, 1)
 "$($status.ToUpperInvariant()) $Level tree $tree in $total min, $(Get-FreeGb) GB free; receipt: eng/avalonia/parity-evidence/gates/$id/receipt.json"

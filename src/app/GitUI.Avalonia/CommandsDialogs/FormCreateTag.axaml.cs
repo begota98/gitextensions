@@ -67,7 +67,12 @@ public sealed partial class FormCreateTag : GitModuleForm
     protected override void OnOpened(EventArgs e)
     {
         base.OnOpened(e);
+        FormCreateTag_Load(this, e);
+    }
 
+    // Avalonia gives the tag textbox a focus scope by the time the window opens.
+    private void FormCreateTag_Load(object sender, EventArgs e)
+    {
         textBoxTagName.Focus();
         _currentRemote = Module.GetCurrentRemote();
         if (string.IsNullOrEmpty(_currentRemote))
@@ -133,14 +138,22 @@ public sealed partial class FormCreateTag : GitModuleForm
             return;
         }
 
+        bool remotePushSucceeded = false;
         using FormRemoteProcess form = new(UICommands, pushCommand)
         {
             Remote = _currentRemote,
             Text = string.Format(_pushToCaption.Text, _currentRemote),
+
+            // The Avalonia progress dialog can close before the command reports its exit status.
+            HandleOnExitCallback = (ref bool isError, FormProcess _) =>
+            {
+                remotePushSucceeded = !isError;
+                return false;
+            }
         };
         form.ShowDialog(this);
 
-        if (!Module.InTheMiddleOfAction() && !form.ErrorOccurred())
+        if (remotePushSucceeded && !Module.InTheMiddleOfAction() && !form.ErrorOccurred())
         {
             ScriptsRunner.RunEventScripts(ScriptEvent.AfterPush, this);
         }

@@ -37,7 +37,7 @@ public sealed partial class FormMergeSubmodule : GitModuleForm
     protected override void OnRuntimeLoad(EventArgs e)
     {
         base.OnRuntimeLoad(e);
-        RefreshConflict();
+        FormMergeSubmodule_Load(this, e);
     }
 
     private void InitializeStaticContent()
@@ -49,7 +49,8 @@ public sealed partial class FormMergeSubmodule : GitModuleForm
         AcceptButton = btOpenSubmodule;
     }
 
-    private void RefreshConflict()
+    // The portable form exposes its runtime load through an override.
+    private void FormMergeSubmodule_Load(object sender, EventArgs e)
     {
         ConflictData item = ThreadHelper.JoinableTaskFactory.Run(() => Module.GetConflictAsync(_filename));
 
@@ -57,7 +58,9 @@ public sealed partial class FormMergeSubmodule : GitModuleForm
         tbLocal.Text = item.Local.ObjectId.IsZero ? _deleted.Text : item.Local.ObjectId.ToString();
         tbRemote.Text = item.Remote.ObjectId.IsZero ? _deleted.Text : item.Remote.ObjectId.ToString();
         RefreshCurrentRevision();
-        btCheckoutBranch.IsEnabled = !item.Base.ObjectId.IsZero && !item.Remote.ObjectId.IsZero;
+
+        // The checkout action requires the two revisions passed to the branch dialog.
+        btCheckoutBranch.IsEnabled = !item.Local.ObjectId.IsZero && !item.Remote.ObjectId.IsZero;
     }
 
     private void btRefresh_Click(object? sender, EventArgs e)
@@ -72,27 +75,29 @@ public sealed partial class FormMergeSubmodule : GitModuleForm
 
     private void StageSubmodule()
     {
-        GitArgumentBuilder arguments = new("add")
+        // The submodule name comes from a specific conflict path.
+        GitArgumentBuilder arguments = new("add", gitOptions: "--literal-pathspecs")
         {
             "--",
             _filename.QuoteNE()
         };
-        string output = Module.GitExecutable.GetOutput(arguments);
-
-        if (string.IsNullOrWhiteSpace(output))
+        ExecutionResult result = Module.GitExecutable.Execute(arguments, throwOnErrorExit: false);
+        if (!result.ExitedSuccessfully || !string.IsNullOrWhiteSpace(result.StandardOutput))
         {
-            return;
+            string text = string.Format(_stageFilename.Text, _filename);
+            FormStatus.ShowErrorDialog(this, UICommands, text, text, result.AllOutput);
         }
 
-        string text = string.Format(_stageFilename.Text, _filename);
-        FormStatus.ShowErrorDialog(this, UICommands, text, text, output);
+        if (result.ExitedSuccessfully)
+        {
+            DialogResult = WinFormsShims.DialogResult.OK;
+            Close();
+        }
     }
 
     private void btStageCurrent_Click(object? sender, EventArgs e)
     {
         StageSubmodule();
-        DialogResult = WinFormsShims.DialogResult.OK;
-        Close();
     }
 
     private void btOpenSubmodule_Click(object? sender, EventArgs e)
@@ -111,7 +116,5 @@ public sealed partial class FormMergeSubmodule : GitModuleForm
         }
 
         StageSubmodule();
-        DialogResult = WinFormsShims.DialogResult.OK;
-        Close();
     }
 }

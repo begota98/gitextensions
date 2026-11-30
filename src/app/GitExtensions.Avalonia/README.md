@@ -51,8 +51,10 @@ all windows, which closes the windows of that instance only; the Dock icon shows
 and the status dot. On Linux, launchers that read the `com.canonical.Unity.LauncherEntry` signal
 (Ubuntu Dock, Dash to Dock, Dash to Panel, KDE Plasma, Plank) show the progress of running
 commands and request attention while the working directory has changes; opened repositories are
-added to the shared recently-used list that KDE's task manager offers. Stock GNOME Shell and COSMIC
-show neither yet. The desktop entry also offers Commit, Push, Pull and Close all windows: the first
+added to the shared recently-used list that KDE's task manager offers. These entries reopen the
+repository in the current application launch mode, including framework-dependent .NET runs and
+Flatpak. Repository shortcuts preserve directory names with trailing spaces where the filesystem supports them.
+Stock GNOME Shell and COSMIC show neither yet. The desktop entry also offers Commit, Push, Pull and Close all windows: the first
 three act in the most recently used Browse window (or start Git Extensions when none is running),
 and Close all windows closes every running instance.
 Dialogs that originally expose context help provide a Help icon in their footer and the F1 key.
@@ -71,9 +73,9 @@ Open with requests the Windows system application chooser, the Linux XDG portal 
 or a macOS application-bundle picker. Choosing an application opens the selected file with
 it; cancelling leaves the file alone. The macOS picker uses AppKit directly because the
 current Avalonia storage provider filters application bundles out of file-picker results.
-On Windows, selecting Plink enables the original PuTTY recovery dialogs: load a private key
-through Pageant, confirm an unknown host key, and retry the remote command. Linux and macOS
-use OpenSSH and the process dialog's existing input instead.
+On Windows, selecting Plink enables PuTTY recovery when Clone lists branches and when remote
+commands run. Users can load a private key through Pageant, confirm an unknown host key, and
+retry the operation. Linux and macOS use OpenSSH and the process dialog's existing input.
 On Linux with `setsid` available, commands shown in the process dialog run in an isolated
 process group so cancelling the dialog also terminates descendant processes, including
 children that have been re-parented.
@@ -150,6 +152,10 @@ unconfined toolkit dialog or invoke `xdg-open` directly.
 On Windows, automatic Git discovery also checks `GITEXT_GIT` (an installation directory
 ending in a path separator), the Git installer registry, standard and per-user installations,
 and legacy locations. An explicitly selected executable keeps priority.
+Shell discovery checks the installation's `usr\bin` and `bin` folders when the configured
+executable is `cmd\git.exe` or `bin\git.exe`.
+If startup cannot find Git, choose its executable in the file picker or open the
+installation instructions from the startup prompt.
 
 ## Building
 
@@ -226,6 +232,38 @@ Windows Forms application additionally requires the submodules
 dotnet run --project src/app/GitExtensions.Avalonia -- browse /path/to/repository
 ```
 
+On Linux and macOS, spellcheck uses the existing Dictionaries folder from a configured installation
+directory when available. The bundled dictionaries beside the application are the fallback.
+
+The command-line `reset` and `revert` commands accept file and directory paths.
+A file argument matches its literal Git path.
+A directory argument selects files in that directory and its descendants.
+
+### Embedded Console
+
+The Browse Console tab starts the configured shell in the repository's working directory using a
+pseudoterminal. Type in the terminal and use Ctrl+C to interrupt a command. The default console style
+uses Tomorrow in light mode and Tomorrow Night in dark mode. It follows application theme changes
+while the shell is running. An explicitly selected ConEmu palette stays active across theme
+changes. The cursor blinks in the palette's foreground color. A bell leaves the terminal's colors
+steady. Console style settings also retain font selection. If a pseudoterminal cannot start, the tab
+uses the redirected plain-text shell with a line input. The Windows backend
+uses ConPTY, which requires Windows 10 version 1809 or later.
+
+Flatpak starts the shell inside the sandbox by default. To use the host, enable **Use the host shell
+in the Console tab** under **Console style**, then restart Git Extensions. Console opens the
+selected host shell through the Flatpak host-command service and passes it the terminal
+descriptors. If the service is unavailable or access is denied, Console shows a message and starts
+the sandbox shell. On hosts with a separate sandbox device mount, use `tty -s` to check the
+terminal descriptor. Bare `tty` can fail to find its pathname from the host.
+
+Process dialogs use the configured terminal when **Use Console Emulator for console output in
+command dialogs** is enabled under **Advanced** settings. Choose Plain text in Console style or
+turn the option off to use redirected output. Redirected output also takes over if a terminal
+cannot start. Flatpak keeps the configured Git executable selection. Other command-dialog
+executables can use the host terminal when the host-shell option is enabled.
+
+
 ### Maintainer testing builds
 
 Every successful merge to `master` in the development fork creates an
@@ -264,15 +302,20 @@ Use `linux-arm64` on ARM64. An ordinary Microsoft-provided SDK already reports a
 so the shorter commands above remain the default. The Flatpak build selects its release RID
 explicitly as part of publishing.
 
-The command-line arguments follow the Windows Forms application: the first argument is the
-command (for example `browse`), the second is the repository path. Without arguments the
-application starts without an opened repository. The standalone `--` separates `dotnet run`
+The first command-line argument names the command, for example `browse`. Commands that take a
+repository path accept it after the command. Pass the path as one shell argument. On Linux and
+macOS, quotes that are part of a path are preserved. Use `compare HEAD~1 HEAD` to open a diff between
+the two revisions in the repository discovered from the current directory. Without arguments
+the application starts without an opened repository. The standalone `--` separates `dotnet run`
 options from application arguments; `--browse` is not a command. If the explicit MSBuild
 property is used on Windows, it must remain before that separator:
 
 ```
 dotnet run --project src/app/GitExtensions.Avalonia -p:BuildAvalonia=true -- browse .
 ```
+
+FileViewer previews WebP and AVIF images from the working tree and from Git blobs.
+The application includes the AVIF fallback codec.
 
 ## Debugging
 
@@ -297,6 +340,9 @@ arguments. The equivalent executable launched by the debugger is:
 ```console
 dotnet artifacts/Debug/bin/GitExtensions.Avalonia/net10.0/GitExtensions.Avalonia.dll browse .
 ```
+
+Script commands using `{gitextensions}` or `{gitex}` follow the current launch mode. When the
+application runs from a DLL, the script passes that DLL to `dotnet` before its own arguments.
 
 On Linux, a session with `WAYLAND_DISPLAY` set uses Avalonia's native Wayland backend.
 An X11-only session, or an explicit launch with `WAYLAND_DISPLAY` unset, uses the X11

@@ -21,11 +21,16 @@ public partial class CommitSummaryUserControl : GitExtensionsControl
     private readonly IDateFormatter _dateFormatter = new DateFormatter();
     private readonly string _tagsCaption;
     private readonly string _branchesCaption;
+
+    // Avalonia resolves these backgrounds from the active theme resources.
+    private readonly string _tagsBackColor = "GitExtensionsCommitSummaryTagsBackgroundBrush";
+    private readonly string _branchesBackColor = "GitExtensionsCommitSummaryBranchesBackgroundBrush";
     private GitRevision? _revision;
 
     public CommitSummaryUserControl()
     {
         InitializeComponent();
+        tableLayoutPanel1.SizeChanged += groupBox1_Resize;
         InitializeComplete();
         _tagsCaption = labelTagsCaption.Text ?? string.Empty;
         _branchesCaption = labelBranchesCaption.Text ?? string.Empty;
@@ -58,7 +63,7 @@ public partial class CommitSummaryUserControl : GitExtensionsControl
                 {
                     SetRefAppearance(
                         labelTags,
-                        "GitExtensionsCommitSummaryTagsBackgroundBrush",
+                        _tagsBackColor,
                         "GitExtensionsCommitSummaryTagsForegroundBrush");
                     string tagListStr = string.Join(", ", tagList.Select(h => h.LocalName)).ShortenTo(MaxBranchTagLength);
                     labelTags.Text = tagListStr;
@@ -73,7 +78,7 @@ public partial class CommitSummaryUserControl : GitExtensionsControl
                 {
                     SetRefAppearance(
                         labelBranches,
-                        "GitExtensionsCommitSummaryBranchesBackgroundBrush",
+                        _branchesBackColor,
                         "GitExtensionsCommitSummaryBranchesForegroundBrush");
                     string branchesListStr = string.Join(", ", branchesList.Select(h => h.LocalName)).ShortenTo(MaxBranchTagLength);
                     labelBranches.Text = branchesListStr;
@@ -95,6 +100,13 @@ public partial class CommitSummaryUserControl : GitExtensionsControl
                 labelBranches.ClearValue(TextBlock.BackgroundProperty);
             }
         }
+    }
+
+    private void groupBox1_Resize(object? sender, SizeChangedEventArgs e)
+    {
+        // Avalonia reports the group content size through its grid. Leave room for the revision details.
+        double detailsHeight = tableLayoutPanel1.RowDefinitions.Skip(1).Sum(row => row.Height.IsAbsolute ? row.Height.Value : row.MinHeight);
+        labelMessage.MaxHeight = Math.Clamp(e.NewSize.Height - detailsHeight, labelMessage.MinHeight, 50);
     }
 
     // Avalonia constraint: dynamic resources preserve the original adapted label colors when

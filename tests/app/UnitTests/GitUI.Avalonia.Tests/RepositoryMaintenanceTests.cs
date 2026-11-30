@@ -1,22 +1,36 @@
+using System.Diagnostics;
+using System.Reflection;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
+using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
+using Avalonia.Interactivity;
+using Avalonia.LogicalTree;
 using Avalonia.Media;
 using Avalonia.Styling;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using CommonTestUtils;
 using GitCommands;
+using GitCommands.Git;
+using GitCommands.Settings;
+using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
 using GitExtensions.Extensibility.Translations;
 using GitUI;
 using GitUI.CommandsDialogs;
 using GitUI.CommandsDialogs.BrowseDialog;
 using GitUI.Compat;
+using GitUI.ConsoleEmulation;
+using GitUI.ConsoleEmulation.PlainText;
+using GitUI.HelperDialogs;
 using GitUI.Theming;
 using GitUIPluginInterfaces;
 using Microsoft.VisualStudio.Threading;
 using NSubstitute;
+using ResourceManager;
+using WinFormsShims = GitExtensions.Shims.WinForms;
 
 namespace GitExtensionsTests;
 
@@ -34,7 +48,7 @@ public sealed class RepositoryMaintenanceTests
     public void FormCleanupRepository_should_construct_with_the_original_controls()
     {
         FormCleanupRepository form = new();
-        FormCleanupRepository.TestAccessor accessor = form.GetTestAccessor();
+        BranchWorkflowTestSupport.CleanupAccessor accessor = form.GetTestAccessor();
 
         accessor.RemoveAll.Should().NotBeNull();
         accessor.RemoveNonIgnored.Should().NotBeNull();
@@ -145,7 +159,7 @@ public sealed class RepositoryMaintenanceTests
     public void FormCleanupRepository_should_map_radio_selection_to_clean_mode()
     {
         FormCleanupRepository form = new();
-        FormCleanupRepository.TestAccessor accessor = form.GetTestAccessor();
+        BranchWorkflowTestSupport.CleanupAccessor accessor = form.GetTestAccessor();
 
         accessor.RemoveAll.IsChecked = true;
         accessor.RemoveNonIgnored.IsChecked = false;
@@ -165,7 +179,7 @@ public sealed class RepositoryMaintenanceTests
     public void FormCleanupRepository_should_build_path_arguments_from_the_text_boxes()
     {
         FormCleanupRepository form = new();
-        FormCleanupRepository.TestAccessor accessor = form.GetTestAccessor();
+        BranchWorkflowTestSupport.CleanupAccessor accessor = form.GetTestAccessor();
 
         accessor.GetInclusivePathArgumentFromGui().Should().BeNull();
         accessor.GetExclusivePathArgumentFromGui().Should().BeNull();
@@ -225,6 +239,169 @@ public sealed class RepositoryMaintenanceTests
     }
 
     [AvaloniaTest]
+    [TestCase("Start", "BISECT_START")]
+    [TestCase("Stop", "index.lock")]
+    [TestCase("Good", "refs/bisect/good-{0}.lock")]
+    [TestCase("Bad", "refs/bisect/bad.lock")]
+    [TestCase("btnSkip", "refs/bisect/skip-{0}.lock")]
+    [NonParallelizable]
+    public void FormBisect_should_preserve_controls_and_retry_a_rejected_command(string buttonName, string obstructionName)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.CloseProcessDialog = true;
+        using GitModuleTestHelper repository = new("bisect-command-retry");
+        GitModule module = repository.Module;
+        string trackedFile = Path.Combine(module.WorkingDir, "tracked.txt");
+        for (int version = 1; version <= 6; version++)
+        {
+            File.WriteAllText(trackedFile, $"version {version}");
+            module.GitExecutable.RunCommand("add -- tracked.txt").Should().BeTrue();
+            module.GitExecutable.RunCommand($"commit --quiet -m version-{version}").Should().BeTrue();
+        }
+
+        ObjectId first = module.RevParse("HEAD~5");
+        ObjectId last = module.GetCurrentCheckout();
+        bool starting = buttonName == "Start";
+        bool stopping = buttonName == "Stop";
+        if (!starting)
+        {
+            module.GitExecutable.RunCommand($"bisect start {last} {first}").Should().BeTrue();
+        }
+
+        ObjectId current = module.GetCurrentCheckout();
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        commands.GetService(typeof(IConsoleEmulatorsRegistry)).Returns(PlainTextConsoleEmulatorsRegistry.Instance);
+        commands.GetService(typeof(IHotkeySettingsLoader)).Returns(Substitute.For<IHotkeySettingsLoader>());
+        IGitUICommandsSource commandSource = Substitute.For<IGitUICommandsSource>();
+        commandSource.UICommands.Returns(commands);
+        RevisionGridControl revisionGrid = new() { UICommandsSource = commandSource };
+        if (starting)
+        {
+            GitRevision bad = new(last);
+            GitRevision good = new(first);
+            revisionGrid._gridView.ItemsSource = new[] { bad, good };
+            revisionGrid._gridView.SelectedItems!.Add(bad);
+            revisionGrid._gridView.SelectedItems.Add(good);
+            revisionGrid.GetSelectedRevisions().Select(revision => revision.ObjectId).Should().Equal(first, last);
+        }
+
+        using FormBisect form = new(revisionGrid);
+        FieldInfo hostField = typeof(WinFormsShims.ShimHost).GetField("_messageBoxHost", BindingFlags.Static | BindingFlags.NonPublic)!;
+        object? previousHost = hostField.GetValue(null);
+        WinFormsShims.IMessageBoxHost messageHost = Substitute.For<WinFormsShims.IMessageBoxHost>();
+        messageHost.Show(
+            form,
+            Arg.Any<string>(),
+            Arg.Any<string>(),
+            WinFormsShims.MessageBoxButtons.YesNo,
+            WinFormsShims.MessageBoxIcon.Question,
+            Arg.Any<WinFormsShims.MessageBoxDefaultButton>()).Returns(WinFormsShims.DialogResult.Yes);
+        WinFormsShims.ShimHost.MessageBoxHost = messageHost;
+        List<FormProcess> processes = [];
+        using IDisposable opened = Window.WindowOpenedEvent.AddClassHandler<Window>((window, _) =>
+        {
+            if (window is FormProcess process)
+            {
+                processes.Add(process);
+            }
+        });
+        DateTime timeout = DateTime.UtcNow.AddSeconds(30);
+        using IDisposable closeProcess = DispatcherTimer.Run(() =>
+        {
+            if (processes.LastOrDefault() is { IsVisible: true } process)
+            {
+                if (process.GetOkButton().IsEnabled)
+                {
+                    process.GetOkButton().RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                }
+                else if (DateTime.UtcNow >= timeout)
+                {
+                    process.GetAbortButton().RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                }
+            }
+
+            return true;
+        }, TimeSpan.FromMilliseconds(20));
+
+        string obstruction = module.ResolveGitInternalPath(string.Format(obstructionName, current));
+        string obstructionFile = starting ? Path.Combine(obstruction, "blocked") : obstruction;
+        try
+        {
+            if (starting)
+            {
+                Directory.CreateDirectory(obstruction);
+            }
+
+            File.WriteAllText(obstructionFile, string.Empty);
+            string? expectedStartError = null;
+            if (starting)
+            {
+                ExecutionResult start = module.GitExecutable.Execute(Commands.StartBisect(), throwOnErrorExit: false);
+                start.ExitedSuccessfully.Should().BeFalse();
+                expectedStartError = start.AllOutput.Trim().ReplaceLineEndings("\n");
+                expectedStartError.Should().NotBeEmpty();
+            }
+
+            form.Show();
+            Button button = form.FindControl<Button>(buttonName)!;
+            button.IsEnabled.Should().BeTrue();
+            button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            FormProcess rejected = processes[0];
+            rejected.ErrorOccurred().Should().BeTrue();
+            if (expectedStartError is not null)
+            {
+                rejected.GetOutputString().Trim().ReplaceLineEndings("\n").Should().Be(expectedStartError);
+            }
+            else
+            {
+                rejected.GetOutputString().Should().Contain(Path.GetFileName(obstruction));
+            }
+
+            form.IsVisible.Should().BeTrue();
+            button.IsEnabled.Should().BeTrue();
+            module.InTheMiddleOfBisect().Should().Be(!starting);
+            module.GetCurrentCheckout().Should().Be(current);
+            messageHost.ReceivedCalls().Should().BeEmpty();
+            processes.Should().ContainSingle();
+
+            File.Delete(obstructionFile);
+            if (starting)
+            {
+                Directory.Delete(obstruction);
+            }
+
+            processes.Clear();
+            button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            processes.Should().HaveCount(starting ? 3 : 1);
+            processes.Should().OnlyContain(process => !process.ErrorOccurred());
+            form.IsVisible.Should().BeFalse();
+            module.InTheMiddleOfBisect().Should().Be(!stopping);
+            if (starting)
+            {
+                module.RevParse("refs/bisect/bad").Should().Be(last);
+                module.RevParse($"refs/bisect/good-{first}").Should().Be(first);
+            }
+            else if (stopping)
+            {
+                module.GetCurrentCheckout().Should().Be(last);
+            }
+            else
+            {
+                string markedRef = obstructionName.Replace(".lock", string.Empty, StringComparison.Ordinal);
+                module.RevParse(string.Format(markedRef, current)).Should().Be(current);
+            }
+        }
+        finally
+        {
+            form.Close();
+            hostField.SetValue(null, previousHost);
+        }
+    }
+
+    [AvaloniaTest]
     public void FormSparseWorkingCopy_should_construct_with_ui_commands()
     {
         IGitModule module = Substitute.For<IGitModule>();
@@ -265,6 +442,77 @@ public sealed class RepositoryMaintenanceTests
 
         form.Close();
         Directory.Delete(root, recursive: true);
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task FormSparseWorkingCopy_should_apply_the_original_tooltip_timing(bool verifyExpiry)
+    {
+        using AppSettingsTestScope settings = new();
+        string root = Path.Combine(Path.GetTempPath(), $"ge-sparse-tips-{Guid.NewGuid():N}");
+        string info = Path.Combine(root, ".git", "info");
+        Directory.CreateDirectory(info);
+        File.WriteAllText(Path.Combine(info, "sparse-checkout"), "/*");
+        IGitModule module = Substitute.For<IGitModule>();
+        module.WorkingDir.Returns(root);
+        module.ResolveGitInternalPath("info").Returns(info);
+        module.GetEffectiveSetting(FormSparseWorkingCopyViewModel.SettingCoreSparseCheckout).Returns("true");
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        commands.GetService(typeof(IHotkeySettingsLoader)).Returns(Substitute.For<IHotkeySettingsLoader>());
+
+        FormSparseWorkingCopy? form = null;
+        try
+        {
+            form = new FormSparseWorkingCopy(commands);
+            Control[] targets = form.GetLogicalDescendants().OfType<Control>()
+                .Where(control => ToolTip.GetTip(control) is not null
+                    && !control.GetLogicalAncestors().Any(ancestor => ancestor is GitUI.Editor.FileViewer))
+                .ToArray();
+            targets.Should().HaveCount(4);
+            if (!verifyExpiry)
+            {
+                targets.Select(ToolTip.GetShowDelay).Should().Equal(100, 100, 100, 100);
+                return;
+            }
+
+            form.Show();
+            Dispatcher.UIThread.RunJobs();
+            form.UpdateLayout();
+            CheckBox refresh = targets.OfType<CheckBox>().Should().ContainSingle().Subject;
+            TaskCompletionSource<long> opening = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            TaskCompletionSource<long> closing = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            refresh.PropertyChanged += (_, e) =>
+            {
+                if (e.Property == ToolTip.IsOpenProperty)
+                {
+                    if (ToolTip.GetIsOpen(refresh))
+                    {
+                        opening.TrySetResult(Stopwatch.GetTimestamp());
+                    }
+                    else if (opening.Task.IsCompleted)
+                    {
+                        closing.TrySetResult(Stopwatch.GetTimestamp());
+                    }
+                }
+            };
+
+            Point position = refresh.TranslatePoint(new Point(20, refresh.Bounds.Height / 2), form)!.Value;
+            form.MouseMove(position);
+            long opened = await opening.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            targets.Where(target => target != refresh).Select(ToolTip.GetShowDelay).Should().Equal(20, 20, 20);
+            Task winner = await Task.WhenAny(closing.Task, Task.Delay(TimeSpan.FromSeconds(3)));
+            winner.Should().BeSameAs(closing.Task, "the original tooltip expires with the pointer stationary");
+            long closed = await closing.Task;
+            Stopwatch.GetElapsedTime(opened, closed).Should().BeGreaterThan(TimeSpan.FromMilliseconds(750));
+            ToolTip.GetIsOpen(refresh).Should().BeFalse();
+        }
+        finally
+        {
+            form?.Close();
+            TestDirectory.Delete(root);
+        }
     }
 
     [AvaloniaTest]

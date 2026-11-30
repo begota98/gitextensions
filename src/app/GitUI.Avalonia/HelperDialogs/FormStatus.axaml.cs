@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using Avalonia.Controls;
 using GitCommands;
 using GitExtensions.Extensibility;
@@ -7,6 +7,7 @@ using GitExtensions.Shims.WinForms;
 using GitExtUtils;
 using GitUI.Compat;
 using GitUI.ConsoleEmulation;
+using GitUI.ConsoleEmulation.Embedded;
 using GitUI.ConsoleEmulation.PlainText;
 using GitUI.Models;
 using GitUI.Properties;
@@ -14,7 +15,7 @@ using GitUI.UserControls;
 
 namespace GitUI.HelperDialogs;
 
-// Status badge window icons replace the WinForms form icon, and the console uses the plain-text emulator.
+// Status badge window icons replace the WinForms form icon.
 public partial class FormStatus : GitExtensionsDialog
 {
     private static readonly Lazy<IReadOnlyDictionary<Avalonia.Media.Imaging.Bitmap, Avalonia.Controls.WindowIcon>> _statusIcons = new(
@@ -26,7 +27,10 @@ public partial class FormStatus : GitExtensionsDialog
         });
 
     private readonly bool _useDialogSettings;
-    private bool _errorOccurred;
+
+    // Avalonia can close the dialog while a command is still waiting for its exit callback.
+    private bool? _errorOccurred;
+    private bool _consoleClosed;
 
     private protected Action<FormStatus>? ProcessCallback;
     private protected Action<FormStatus>? AbortCallback;
@@ -87,6 +91,15 @@ public partial class FormStatus : GitExtensionsDialog
     public string? ProcessString { get; protected init; }
     public string? ProcessArguments { get; set; }
 
+    /// <summary>
+    /// Clean up any resources being used.
+    /// </summary>
+    /// <remarks>Avalonia closes the window before releasing its managed console runner.</remarks>
+    protected void Dispose()
+    {
+        (ConsoleCommandRunner as IDisposable)?.Dispose();
+    }
+
     private protected IConsoleCommandRunner ConsoleCommandRunner { get; }
 
     /// <summary>
@@ -97,7 +110,7 @@ public partial class FormStatus : GitExtensionsDialog
 
     public bool ErrorOccurred()
     {
-        return _errorOccurred;
+        return _errorOccurred == true;
     }
 
     public string GetOutputString()
@@ -107,8 +120,16 @@ public partial class FormStatus : GitExtensionsDialog
 
     public void Retry()
     {
+        if (_consoleClosed)
+        {
+            return;
+        }
+
         Reset();
-        ProcessCallback?.Invoke(this);
+        if (!_consoleClosed)
+        {
+            ProcessCallback?.Invoke(this);
+        }
     }
 
     public static void ShowErrorDialog(IWin32Window? owner, IGitUICommands commands, string text, params string[] output)
@@ -136,14 +157,14 @@ public partial class FormStatus : GitExtensionsDialog
         form.ShowDialog(owner);
     }
 
-    /// <summary>
-    /// Clean up any resources being used.
-    /// </summary>
-    protected override void OnClosed(EventArgs e)
+    protected override void OnFormClosed(EventArgs e)
     {
+        // Avalonia funnels native window closure through the original form hook.
+        _consoleClosed = true;
+        _errorOccurred ??= true;
         TaskbarProgress.Clear();
-        (ConsoleCommandRunner as IDisposable)?.Dispose();
-        base.OnClosed(e);
+        Dispose();
+        base.OnFormClosed(e);
     }
 
     // Framework constraint: Avalonia supplies a closing veto rather than CP_NOCLOSE_BUTTON.
@@ -165,7 +186,7 @@ public partial class FormStatus : GitExtensionsDialog
 
         // If the dialog was invoked via ShowErrorDialog, there is no operation to invoke
         // it has already failed (i.e. completed).
-        if (!_errorOccurred)
+        if (!ErrorOccurred())
         {
             Start();
         }
@@ -173,6 +194,11 @@ public partial class FormStatus : GitExtensionsDialog
 
     private protected void Done(bool isSuccess)
     {
+        if (_consoleClosed)
+        {
+            return;
+        }
+
         _errorOccurred = !isSuccess;
 
         try
@@ -205,13 +231,14 @@ public partial class FormStatus : GitExtensionsDialog
     private protected void Reset()
     {
         SetIcon(Images.StatusBadgeWaiting);
+        _errorOccurred = null;
         ConsoleCommandRunner.ResetConsole();
         OutputLog.Clear();
         ShowPassword.IsVisible = true;
         PasswordInput.IsVisible = ShowPassword.IsChecked != false;
         ProgressBar.IsVisible = true;
         Ok.IsEnabled = false;
-        ActiveControl = PasswordInput.IsVisible ? PasswordInput : null;
+        ActiveControl = PasswordInput.IsVisible ? PasswordInput : (ConsoleCommandRunner as EmbeddedConsoleCommandRunner)?.TerminalInput;
     }
 
     private void SetIcon(Avalonia.Media.Imaging.Bitmap image)
@@ -233,7 +260,7 @@ public partial class FormStatus : GitExtensionsDialog
         }
 
         // Show last progress message in the title, unless it's showing in the control body already
-        if (ConsoleCommandRunner is IPlainTextConsoleCommandRunner)
+        if (EmbeddedConsoleCommandRunner.GetPlainTextRunner(ConsoleCommandRunner) is not null)
         {
             Text = text;
         }
@@ -254,7 +281,12 @@ public partial class FormStatus : GitExtensionsDialog
         TaskbarProgress.SetState(TaskbarProgressBarState.Indeterminate);
 
         Reset();
-        ProcessCallback(this);
+
+        // Avalonia can close the window while the console is resetting on the dispatcher.
+        if (!_consoleClosed)
+        {
+            ProcessCallback(this);
+        }
     }
 
     private void Abort_Click(object sender, EventArgs e)
@@ -277,7 +309,7 @@ public partial class FormStatus : GitExtensionsDialog
 
         // Maintain the invariant: if changing to "don't keep" and conditions are such that the dialog would have closed in dont-keep mode, then close it
         // Not checking for UseDialogSettings because checkbox is only visible with True
-        if ((KeepDialogOpen.IsChecked != true /* keep off */) && Ok.IsEnabled /* done */ && (!_errorOccurred /* and successful */))
+        if ((KeepDialogOpen.IsChecked != true /* keep off */) && Ok.IsEnabled /* done */ && (_errorOccurred == false /* and successful */))
         {
             Close();
         }

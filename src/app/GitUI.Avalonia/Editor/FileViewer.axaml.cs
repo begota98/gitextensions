@@ -29,6 +29,7 @@ using GitUI.CommandsDialogs.SettingsDialog.Pages;
 using GitUI.Compat;
 using GitUI.Editor.Diff;
 using GitUI.UserControls;
+using GitUIPluginInterfaces;
 using Microsoft.VisualStudio.Threading;
 using ResourceManager;
 using ResourceManager.Hotkey;
@@ -39,13 +40,9 @@ namespace GitUI.Editor;
 
 public partial class FileViewer : GitModuleControl
 {
-    private const string EndOfLineGlyph = "¶";
-
-    private readonly CancellationTokenSequence _viewSequence = new();
     private readonly DiffBackgroundRenderer _diffBackgroundRenderer;
     private readonly DiffTextColorizer _diffTextColorizer;
     private CancellationTokenRegistration _externalCancellationRegistration;
-    private bool _allowLinePatching;
 
     // The commands source is assigned once, but Avalonia can reattach the same live control.
     private IGitUICommandsSource? _commandsSource;
@@ -57,7 +54,6 @@ public partial class FileViewer : GitModuleControl
     private Bitmap? _image;
     private Action? _openWithDifftool;
     private string? _fileName;
-    private bool _showNonPrintingChars;
     private IGitUICommands? _settingsCommands;
     private bool _updatingEncoding;
 
@@ -65,6 +61,9 @@ public partial class FileViewer : GitModuleControl
     /// Raised when the Escape key is pressed (and only when no selection exists, as the default behaviour of escape is to clear the selection).
     /// </summary>
     public event Action? EscapePressed;
+
+    /// <summary>Forwards mouse entry from the inner text area.</summary>
+    public event EventHandler? MouseEnter;
 
     /// <summary>
     ///  Gets or sets the owning task factory so its synchronous joins can pump rendering work.
@@ -120,6 +119,9 @@ public partial class FileViewer : GitModuleControl
     ///  Raised after a selected-line or whole-file patch has been applied.
     /// </summary>
     public event EventHandler<EventArgs>? PatchApplied;
+
+    // The native loader posts results through the viewer's owning dispatcher.
+    private readonly FileViewerAsyncLoader _async;
     private readonly IFullPathResolver _fullPathResolver;
     private readonly TaskDialogPage _NO_TRANSLATE_resetSelectedLinesConfirmationDialog;
     private readonly ContinuousScrollEventManager _continuousScrollEventManager = new();
@@ -155,6 +157,7 @@ public partial class FileViewer : GitModuleControl
         // The source occurrence marker overrides syntax and diff foreground colors.
         TextEditor.TextArea.TextView.LineTransformers.Insert(0, _diffTextColorizer);
         internalFileViewer.AddHandler(InputElement.KeyDownEvent, TextEditor_KeyDown, RoutingStrategies.Tunnel);
+        internalFileViewer.MouseEnter += (_, e) => MouseEnter?.Invoke(this, e);
         internalFileViewer.EscapePressed += () => EscapePressed?.Invoke();
         internalFileViewer.MouseMove += (_, _) =>
         {
@@ -188,6 +191,17 @@ public partial class FileViewer : GitModuleControl
         _continuousScrollEventManager.TopScrollReached += _continuousScrollEventManager_TopScrollReached;
         _continuousScrollEventManager.BottomScrollReached += _continuousScrollEventManager_BottomScrollReached;
         internalFileViewer.SetContinuousScrollManager(_continuousScrollEventManager);
+        _async = new FileViewerAsyncLoader(InvokeOnOwnerMainThreadAsync);
+        _async.LoadingError +=
+            (_, e) =>
+            {
+                if (!_isDisposed)
+                {
+                    ResetView(ViewMode.Text, null);
+                    internalFileViewer.SetText("Unsupported file: \n\n" + e.Exception.ToString(), openWithDifftool: null /* not applicable */);
+                    TextLoaded?.Invoke(this, null!);
+                }
+            };
         PictureBox.PointerWheelChanged += PictureBox_MouseWheel;
         AttachedToLogicalTree += (_, _) =>
         {
@@ -328,7 +342,7 @@ public partial class FileViewer : GitModuleControl
         AttachedToVisualTree += (_, _) => ApplyRuntimeStateIfVisible();
         LayoutUpdated += (_, _) => ApplyRuntimeStateIfVisible();
 
-        _showNonPrintingChars = AppSettings.ShowNonPrintingChars.GetValue(
+        bool showNonPrintingChars = AppSettings.ShowNonPrintingChars.GetValue(
             reload: !AppSettings.RememberShowNonPrintingCharsPreference);
         ShowSyntaxHighlightingInDiff = AppSettings.ShowSyntaxHighlightingInDiff.GetValue(
             reload: !AppSettings.RememberShowSyntaxHighlightingInDiff);
@@ -336,12 +350,18 @@ public partial class FileViewer : GitModuleControl
         TreatAllFilesAsText = false;
         automaticContinuousScrollToolStripMenuItem.IsChecked = AppSettings.AutomaticContinuousScroll;
         automaticContinuousScrollToolStripMenuItem.Header = TranslatedStrings.ContScrollToNextFileOnlyWithAlt;
-        ToggleNonPrintingChars(_showNonPrintingChars);
+        ToggleNonPrintingChars(showNonPrintingChars);
         UpdateSyntaxHighlightingToggleState();
         UpdateDiffOptionState();
         VRulerPosition = AppSettings.DiffVerticalRulerPosition;
 
         InitializeComplete();
+    }
+
+    // Avalonia Loaded can run for an editor in a hidden tab. Use the existing visibility boundary.
+    protected override void OnLoad(EventArgs e)
+    {
+        ApplyRuntimeStateIfVisible();
     }
 
     // WinForms initializes viewers when their owning tab loads. Avalonia can attach a
@@ -392,6 +412,8 @@ public partial class FileViewer : GitModuleControl
     ///  Gets the preamble detected while reading the current working-tree file.
     /// </summary>
     public byte[]? FilePreamble { get; private set; }
+
+    internal bool HasFileName => !string.IsNullOrEmpty(_fileName);
 
     public WinFormsShims.Font Font
     {
@@ -859,8 +881,8 @@ public partial class FileViewer : GitModuleControl
     /// </summary>
     public Task ViewGitItemAsync(
         FileStatusItem item,
-        int? line = null,
-        Action? openWithDifftool = null,
+        int? line,
+        Action? openWithDifftool,
         CancellationToken cancellationToken = default)
         => ViewGitItemAsync(item.Item, item.SecondRevision.ObjectId, item, line, openWithDifftool, cancellationToken);
 
@@ -890,14 +912,14 @@ public partial class FileViewer : GitModuleControl
         FileStatusItem? item,
         int? line,
         Action? openWithDifftool,
-        CancellationToken cancellationToken)
+        CancellationToken cancellationToken = default)
     {
         CancellationToken viewToken = BeginView(cancellationToken);
 
         // set fields possibly not set from git-diff (etc); treeGuid and IsSubmodule.
         // (git-status does not report submodule, IsSubmodule is not set if not TreeId is)
         // treeId (blobId) is only recalculated if required.
-        await LoadWithErrorHandlingAsync(
+        await _async.LoadAsync(
             () => ViewGitItemCoreAsync(file, objectId, item, line, openWithDifftool, viewToken),
             viewToken);
     }
@@ -920,7 +942,7 @@ public partial class FileViewer : GitModuleControl
         CancellationToken cancellationToken = default)
     {
         CancellationToken viewToken = BeginView(cancellationToken);
-        return LoadWithErrorHandlingAsync(
+        return _async.LoadAsync(
             () => ViewFileCoreAsync(fileName, isSubmodule, item, line, openWithDifftool, viewToken),
             viewToken);
     }
@@ -951,11 +973,7 @@ public partial class FileViewer : GitModuleControl
     /// Current state for line patching allowed for worktree/index
     /// Cleared when the file is reloaded.
     /// </summary>
-    private bool AllowLinePatching
-    {
-        get => _allowLinePatching;
-        set => _allowLinePatching = value;
-    }
+    private bool AllowLinePatching { get; set; }
 
     /// <summary>Configures cross-file search navigation.</summary>
     public void SetFileLoader(GetNextFileFnc fileLoader)
@@ -1231,8 +1249,39 @@ public partial class FileViewer : GitModuleControl
     }
 
     // Avalonia's bitmap decoder handles icons and ordinary images through one stream API.
-    private static Bitmap CreateImage(Stream stream)
-        => new(stream);
+    private static Bitmap CreateImage(string fileName, Stream stream)
+    {
+        try
+        {
+            return new Bitmap(stream);
+        }
+        catch (ArgumentException) when (fileName.EndsWith(".avif", StringComparison.OrdinalIgnoreCase))
+        {
+            stream.Position = 0;
+
+            // Use libvips as fallback for formats Avalonia's Skia decoder doesn't support (e.g. AVIF).
+            try
+            {
+                return CreateImageFromAvif();
+            }
+            catch (Exception ex)
+            {
+                Trace.WriteLine($"The display of image '{fileName}' failed in the bundled AVIF codec.\n{ex.Message}");
+                throw;
+            }
+        }
+
+        Bitmap CreateImageFromAvif()
+        {
+            using NetVips.Image image = NetVips.Image.HeifloadStream(stream, n: 1);
+            using MemoryStream pngStream = new();
+            image.PngsaveStream(pngStream);
+            pngStream.Position = 0;
+
+            // Avalonia's bitmap owns the decoded image, so we can dispose the MemoryStream.
+            return new Bitmap(pngStream);
+        }
+    }
 
     private void OnIgnoreWhitespaceChanged()
     {
@@ -1443,13 +1492,13 @@ public partial class FileViewer : GitModuleControl
 
     private void ToggleNonPrintingChars(bool show)
     {
-        _showNonPrintingChars = show;
+        const string endOfLineGlyph = "¶";
         TextEditor.Options.ShowSpaces = show;
         TextEditor.Options.ShowTabs = show;
         TextEditor.Options.ShowEndOfLine = show;
-        TextEditor.Options.EndOfLineCRLFGlyph = AppSettings.ShowEolMarkerAsGlyph ? EndOfLineGlyph : "\\r\\n";
-        TextEditor.Options.EndOfLineCRGlyph = AppSettings.ShowEolMarkerAsGlyph ? EndOfLineGlyph : "\\r";
-        TextEditor.Options.EndOfLineLFGlyph = AppSettings.ShowEolMarkerAsGlyph ? EndOfLineGlyph : "\\n";
+        TextEditor.Options.EndOfLineCRLFGlyph = AppSettings.ShowEolMarkerAsGlyph ? endOfLineGlyph : "\\r\\n";
+        TextEditor.Options.EndOfLineCRGlyph = AppSettings.ShowEolMarkerAsGlyph ? endOfLineGlyph : "\\r";
+        TextEditor.Options.EndOfLineLFGlyph = AppSettings.ShowEolMarkerAsGlyph ? endOfLineGlyph : "\\n";
         showNonprintableCharactersToolStripMenuItem.IsChecked = show;
         SetToolbarChecked(showNonPrintChars, show);
     }
@@ -1787,27 +1836,47 @@ public partial class FileViewer : GitModuleControl
     public void ResetNoncommittedSelectedLines()
     {
         // reload not completed
-        if (!AllowLinePatching || _viewItem is null
+        if (!AllowLinePatching || _viewItem is not { } viewItem)
+        {
+            return;
+        }
 
-            // Reset only on an explicit confirmation, so that cancelling declines the destructive action
-            || TaskDialog.ShowDialog(GetOwner(), _NO_TRANSLATE_resetSelectedLinesConfirmationDialog) != TaskDialogButton.Yes)
+        IGitModule module = Module;
+        ITextSourceVersion reviewedVersion = TextEditor.Document.Version;
+        int selectionPosition = GetSelectionPosition();
+        int selectionLength = GetSelectionLength();
+        Encoding encoding = Encoding;
+
+        // Reset only on an explicit confirmation, so that cancelling declines the destructive action
+        if (TaskDialog.ShowDialog(GetOwner(), _NO_TRANSLATE_resetSelectedLinesConfirmationDialog) != TaskDialogButton.Yes)
+        {
+            return;
+        }
+
+        // The native dialog can dispatch a repository or diff refresh while it is open.
+        if (_isDisposed
+            || !AllowLinePatching
+            || !ReferenceEquals(_viewItem, viewItem)
+            || !ReferenceEquals(TextEditor.Document.Version, reviewedVersion)
+            || !TryGetUICommandsDirect(out IGitUICommands? commands)
+            || !ReferenceEquals(commands.Module, module))
         {
             return;
         }
 
         byte[]? patch;
-        bool currentItemStaged = _viewItem.SecondRevision.ObjectId == ObjectId.IndexId;
-        if (_viewItem.Item.IsNew)
+        bool currentItemStaged = viewItem.SecondRevision.ObjectId == ObjectId.IndexId;
+        if (viewItem.Item.IsNew)
         {
             byte[] filePreamble = FilePreamble ?? throw new InvalidOperationException("The new file preamble was not loaded.");
-            ObjectId itemBlobId = GetUpdateTreeId(_viewItem.Item, _viewItem.SecondRevision.ObjectId);
+            ObjectId itemBlobId = GetUpdateTreeId(viewItem.Item, viewItem.SecondRevision.ObjectId);
             patch = PatchManager.GetSelectedLinesAsNewPatch(
-                Module,
-                _viewItem.Item.Name,
+                module,
+                viewItem.Item.Name,
                 GetText(),
-                GetSelectionPosition(),
-                GetSelectionLength(),
-                Encoding,
+                selectionPosition,
+                selectionLength,
+                encoding,
                 reset: true,
                 filePreamble,
                 itemBlobId.ToString());
@@ -1816,21 +1885,21 @@ public partial class FileViewer : GitModuleControl
         {
             patch = PatchManager.GetSelectedLinesAsPatch(
                 GetText(),
-                GetSelectionPosition(),
-                GetSelectionLength(),
+                selectionPosition,
+                selectionLength,
                 isIndex: true,
-                Encoding,
+                encoding,
                 reset: true,
-                _viewItem.Item.IsNew,
-                _viewItem.Item.IsRenamed);
+                viewItem.Item.IsNew,
+                viewItem.Item.IsRenamed);
         }
         else
         {
             patch = PatchManager.GetResetWorkTreeLinesAsPatch(
                 GetText(),
-                GetSelectionPosition(),
-                GetSelectionLength(),
-                Encoding);
+                selectionPosition,
+                selectionLength,
+                encoding);
         }
 
         if (patch?.Length is not > 0)
@@ -1860,7 +1929,7 @@ public partial class FileViewer : GitModuleControl
 
         int selectionStart = allFile ? 0 : GetSelectionPosition();
         int selectionLength = allFile ? GetText().Length : GetSelectionLength();
-        if (selectionLength == 0)
+        if (allFile && selectionLength == 0)
         {
             return;
         }
@@ -2064,8 +2133,9 @@ public partial class FileViewer : GitModuleControl
 
     private void ShowNonprintableCharactersToolStripMenuItemClick(object? sender, EventArgs e)
     {
-        ToggleNonPrintingChars(!_showNonPrintingChars);
-        AppSettings.ShowNonPrintingChars.Value = _showNonPrintingChars;
+        bool show = !TextEditor.Options.ShowEndOfLine;
+        ToggleNonPrintingChars(show);
+        AppSettings.ShowNonPrintingChars.Value = show;
     }
 
     private void FindToolStripMenuItemClick(object? sender, EventArgs e)
@@ -2182,10 +2252,10 @@ public partial class FileViewer : GitModuleControl
             case Command.PreviousChange:
                 return PerformClickIfAvailable(previousChangeButton);
             case Command.NextOccurrence:
-                GoToNextOccurrence();
+                internalFileViewer.GoToNextOccurrence();
                 break;
             case Command.PreviousOccurrence:
-                GoToPreviousOccurrence();
+                internalFileViewer.GoToPreviousOccurrence();
                 break;
             case Command.StageLines:
                 return StageSelectedLines();
@@ -2226,20 +2296,49 @@ public partial class FileViewer : GitModuleControl
             _fileViewer = fileViewer;
         }
 
-        public bool IsFindAndReplaceFormCreated => _fileViewer.internalFileViewer.GetTestAccessor().IsFindAndReplaceFormCreated;
+        public MenuItem CopyToolStripMenuItem => _fileViewer.copyToolStripMenuItem;
 
-        public FindAndReplaceForm FindAndReplaceForm => _fileViewer.internalFileViewer.GetTestAccessor().FindAndReplaceForm;
+        public FileViewerInternal FileViewerInternal => _fileViewer.internalFileViewer;
 
-        public bool ShowSyntaxHighlightingInDiff => _fileViewer.ShowSyntaxHighlightingInDiff;
+        public IgnoreWhitespaceKind IgnoreWhitespace
+        {
+            get => _fileViewer.IgnoreWhitespace;
+            set => _fileViewer.IgnoreWhitespace = value;
+        }
 
-        public HyperlinkButton ShowPreviewLink => _fileViewer._NO_TRANSLATE_lblShowPreview;
+        public bool ShowSyntaxHighlightingInDiff
+        {
+            get => _fileViewer.ShowSyntaxHighlightingInDiff;
+            set => _fileViewer.ShowSyntaxHighlightingInDiff = value;
+        }
 
-        public ViewMode ViewMode => _fileViewer._viewMode;
+        public TaskDialogPage ResetSelectedLinesConfirmationDialog => _fileViewer._NO_TRANSLATE_resetSelectedLinesConfirmationDialog;
+        public Button IgnoreWhitespaceAtEolButton => _fileViewer.ignoreWhitespaceAtEol;
+        public MenuItem IgnoreWhitespaceAtEolMenuItem => _fileViewer.ignoreWhitespaceAtEolToolStripMenuItem;
 
-        public FileStatusItem? ViewItem => _fileViewer._viewItem;
+        public Button IgnoreWhiteSpacesButton => _fileViewer.ignoreWhiteSpaces;
+        public MenuItem IgnoreWhiteSpacesMenuItem => _fileViewer.ignoreWhitespaceChangesToolStripMenuItem;
 
-        public bool RaiseContinuousScroll(double delta, KeyModifiers keyModifiers)
-            => _fileViewer.RaiseContinuousScroll(delta, keyModifiers);
+        public Button IgnoreAllWhitespacesButton => _fileViewer.ignoreAllWhitespaces;
+        public MenuItem IgnoreAllWhitespacesMenuItem => _fileViewer.ignoreAllWhitespaceChangesToolStripMenuItem;
+
+        internal bool ExecuteCommand(Command command) => _fileViewer.ExecuteCommand((int)command);
+
+        internal void IgnoreWhitespaceAtEolToolStripMenuItem_Click(object? sender, EventArgs e) => _fileViewer.IgnoreWhitespaceAtEolToolStripMenuItem_Click(sender, e);
+        internal void IgnoreWhitespaceChangesToolStripMenuItemClick(object? sender, EventArgs e) => _fileViewer.IgnoreWhitespaceChangesToolStripMenuItemClick(sender, e);
+        internal void IgnoreAllWhitespaceChangesToolStripMenuItem_Click(object? sender, EventArgs e) => _fileViewer.IgnoreAllWhitespaceChangesToolStripMenuItem_Click(sender, e);
+
+        public void ViewPatch(string? fileName,
+            string text,
+            Action? openWithDifftool = null)
+        {
+            FileStatusItem f = new(new GitRevision(ObjectId.Random()),
+                new GitRevision(ObjectId.Random()),
+                new GitItemStatus(name: fileName ?? ""));
+            FileViewer fileViewer = _fileViewer;
+            ThreadHelper.JoinableTaskFactory.Run(
+                () => fileViewer.ViewPatchAsync(f, text, line: null, openWithDifftool));
+        }
     }
 
     internal ThemeAwareTextEditor TextEditor => internalFileViewer.Editor;
@@ -2284,23 +2383,6 @@ public partial class FileViewer : GitModuleControl
     }
 
     /// <summary>
-    /// Shows the output of git range-diff with its single right-side line-number column.
-    /// </summary>
-    public void ViewRangeDiff(string? text)
-    {
-        CancelPendingView();
-        ResetView(ViewMode.RangeDiff, fileName: null);
-        string parsedText = text ?? string.Empty;
-        RangeDiffHighlightService highlightService = new(ref parsedText);
-        if (!SetDiffText(parsedText, highlightService, showLeftColumn: false))
-        {
-            internalFileViewer.GoToFirstChange(NumberOfContextLines);
-        }
-
-        TextLoaded?.Invoke(this, EventArgs.Empty);
-    }
-
-    /// <summary>
     ///  Shows plain text without diff coloring, like the WinForms text mode.
     /// </summary>
     public Task ViewTextAsync(string? fileName, string text, CancellationToken cancellationToken)
@@ -2334,7 +2416,7 @@ public partial class FileViewer : GitModuleControl
         await ViewItemAsync(
             file.Name,
             file.IsSubmodule,
-            getImage: () => LoadBlobImageAsync(blobId, viewToken),
+            getImage: () => LoadBlobImageAsync(file.Name, blobId, viewToken),
             getFileText: async () => (await LoadBlobTextAsync(file.Name, blobId, viewToken), []),
             getSubmoduleText: () => SubmoduleResources.GetSubmoduleText(Module, file.Name.TrimEnd('/'), blobId.ToString()),
             item: item,
@@ -2392,7 +2474,7 @@ public partial class FileViewer : GitModuleControl
             () => ViewItemAsync(
                 fileName,
                 isSubmodule,
-                getImage: () => LoadFileImageAsync(fullPath, viewToken),
+                getImage: () => LoadFileImageAsync(fileName, fullPath, viewToken),
                 getFileText: () => LoadFileTextAsync(fullPath, viewToken),
                 getSubmoduleText: () => SubmoduleResources.GetSubmoduleText(Module, fileName.TrimEnd('/'), ""),
                 item: item,
@@ -2491,7 +2573,7 @@ public partial class FileViewer : GitModuleControl
             cancellationToken);
     }
 
-    private async Task<Bitmap?> LoadBlobImageAsync(ObjectId blobId, CancellationToken cancellationToken)
+    private async Task<Bitmap?> LoadBlobImageAsync(string fileName, ObjectId blobId, CancellationToken cancellationToken)
     {
         IGitModule module = Module;
         await TaskScheduler.Default.SwitchTo(alwaysYield: true);
@@ -2500,7 +2582,7 @@ public partial class FileViewer : GitModuleControl
             cancellationToken.ThrowIfCancellationRequested();
             using MemoryStream? stream = await module.GetFileStreamAsync(blobId.ToString(), cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
-            return stream is null ? null : CreateImage(stream);
+            return stream is null ? null : CreateImage(fileName, stream);
         }
         catch (Exception exception) when (exception is not OperationCanceledException)
         {
@@ -2508,7 +2590,7 @@ public partial class FileViewer : GitModuleControl
         }
     }
 
-    private static async Task<Bitmap?> LoadFileImageAsync(string fullPath, CancellationToken cancellationToken)
+    private static async Task<Bitmap?> LoadFileImageAsync(string fileName, string fullPath, CancellationToken cancellationToken)
     {
         await TaskScheduler.Default.SwitchTo(alwaysYield: true);
         try
@@ -2519,7 +2601,7 @@ public partial class FileViewer : GitModuleControl
             await stream.CopyToAsync(copy, cancellationToken);
             cancellationToken.ThrowIfCancellationRequested();
             copy.Position = 0;
-            return CreateImage(copy);
+            return CreateImage(fileName, copy);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -2539,36 +2621,6 @@ public partial class FileViewer : GitModuleControl
         return (content, reader.CurrentEncoding.GetPreamble());
     }
 
-    private async Task LoadWithErrorHandlingAsync(Func<Task> load, CancellationToken cancellationToken)
-    {
-        try
-        {
-            await load();
-        }
-        catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
-        {
-        }
-        catch (Exception exception)
-        {
-            if (cancellationToken.IsCancellationRequested)
-            {
-                return;
-            }
-
-            await InvokeOnOwnerMainThreadAsync(() =>
-            {
-                if (cancellationToken.IsCancellationRequested)
-                {
-                    return;
-                }
-
-                ResetView(ViewMode.Text, fileName: null, openWithDifftool: null /* not applicable */);
-                SetText("Unsupported file: \n\n" + exception);
-                TextLoaded?.Invoke(this, EventArgs.Empty);
-            }, cancellationToken);
-        }
-    }
-
     private CancellationToken BeginView(CancellationToken cancellationToken)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -2577,9 +2629,9 @@ public partial class FileViewer : GitModuleControl
         // The previous caller's callback cancels the current sequence token.
         // Remove it before publishing the replacement view token.
         _externalCancellationRegistration.Dispose();
-        CancellationToken viewToken = _viewSequence.Next();
+        CancellationToken viewToken = _async.Next();
         _externalCancellationRegistration = cancellationToken.CanBeCanceled
-            ? cancellationToken.Register(_viewSequence.CancelCurrent)
+            ? cancellationToken.Register(_async.CancelCurrent)
             : default;
         return viewToken;
     }
@@ -2592,11 +2644,11 @@ public partial class FileViewer : GitModuleControl
         // Avalonia can detach and later reattach this view.
         if (_isDisposed)
         {
-            _viewSequence.Dispose();
+            _async.Dispose();
         }
         else
         {
-            _viewSequence.CancelCurrent();
+            _async.CancelCurrent();
         }
 
         _deferShowFunc = null;
@@ -2740,22 +2792,6 @@ public partial class FileViewer : GitModuleControl
         internalFileViewer.LineNumbersControl.InvalidateVisual();
     }
 
-    /// <summary>
-    ///  Loads and displays the diff represented by a file-status entry.
-    /// </summary>
-    public Task ViewChangesAsync(FileStatusItem? item, CancellationToken cancellationToken)
-        => GitUIExtensions.ViewChangesAsync(this, item, cancellationToken);
-
-    /// <summary>
-    ///  Loads and displays the diff represented by a file-status entry and retains the
-    ///  consumer's external-difftool action for the shared FileViewer hotkey.
-    /// </summary>
-    public Task ViewChangesAsync(
-        FileStatusItem? item,
-        Action? openWithDiffTool = null,
-        CancellationToken cancellationToken = default)
-        => GitUIExtensions.ViewChangesAsync(this, item, cancellationToken, openWithDiffTool: openWithDiffTool);
-
     private async Task InvokeOnOwnerMainThreadAsync(Action action, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
@@ -2795,12 +2831,6 @@ public partial class FileViewer : GitModuleControl
 
     /// <summary>Gets the number of document lines.</summary>
     public int TotalNumberOfLines => internalFileViewer.TotalNumberOfLines;
-
-    /// <summary>Moves to the next highlighted Find occurrence.</summary>
-    public void GoToNextOccurrence() => internalFileViewer.GoToNextOccurrence();
-
-    /// <summary>Moves to the previous highlighted Find occurrence.</summary>
-    public void GoToPreviousOccurrence() => internalFileViewer.GoToPreviousOccurrence();
 
     private WinFormsShims.IWin32Window? GetOwner()
         => TopLevel.GetTopLevel(this) as WinFormsShims.IWin32Window;

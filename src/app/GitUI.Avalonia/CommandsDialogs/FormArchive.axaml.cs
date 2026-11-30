@@ -1,4 +1,4 @@
-﻿using Avalonia.Controls;
+using Avalonia.Controls;
 using Avalonia.Platform.Storage;
 using GitCommands;
 using GitCommands.Git;
@@ -116,24 +116,38 @@ public sealed partial class FormArchive : GitModuleForm
         AcceptButton = buttonArchiveRevision;
         UpdateFilterState();
 
-        EventHandler? focusInitialControl = null;
-        focusInitialControl = (_, _) =>
-        {
-            Activated -= focusInitialControl;
-            buttonArchiveRevision.Focus();
-        };
-        Activated += focusInitialControl;
+        // Avalonia needs an activated window before it can focus the initial button.
+        Activated += FormArchive_Load;
     }
 
-    protected override void OnRuntimeLoad(EventArgs e)
+    private void FormArchive_Load(object? sender, EventArgs e)
     {
-        base.OnRuntimeLoad(e);
-        UpdateFilterState();
+        Activated -= FormArchive_Load;
+        buttonArchiveRevision.Focus();
+        checkBoxPathFilter_CheckedChanged(this, EventArgs.Empty);
+        checkboxRevisionFilter_CheckedChanged(this, EventArgs.Empty);
     }
 
     private void Save_Click(object? sender, EventArgs e)
     {
-        this.InvokeAndForget(SaveAsync);
+        if (!IsVisible || !buttonArchiveRevision.IsEnabled)
+        {
+            return;
+        }
+
+        // The native chooser completes asynchronously. Keep the original single Save action active.
+        buttonArchiveRevision.IsEnabled = false;
+        this.InvokeAndForget(async () =>
+        {
+            try
+            {
+                await SaveAsync();
+            }
+            finally
+            {
+                buttonArchiveRevision.IsEnabled = true;
+            }
+        });
     }
 
     private async Task SaveAsync()
@@ -149,21 +163,63 @@ public sealed partial class FormArchive : GitModuleForm
             return;
         }
 
-        if (!await PortalPickerGuard.IsAvailableAsync())
+        string revision = SelectedRevision.Guid;
+        bool compareRevisions = checkboxRevisionFilter.IsChecked == true;
+        string pathArgument = GetPathArgumentFromGui();
+        if (pathArgument.Length == 0 && (compareRevisions || checkBoxPathFilter.IsChecked == true))
         {
+            // An empty path list makes Git archive the whole revision.
+            MessageBoxes.Show(
+                this,
+                compareRevisions ? TranslatedStrings.NoChanges : "Enter at least one path to archive.",
+                _saveFileDialogCaption.Text,
+                WinFormsShims.MessageBoxButtons.OK,
+                WinFormsShims.MessageBoxIcon.Exclamation);
             return;
         }
 
         FilePickerSaveOptions options = CreateSaveFileOptions();
-        IStorageFile? file = await PortalPickerGuard.SaveFilePickerAsync(StorageProvider, options);
-        string? fileName = file?.TryGetLocalPath();
-        if (string.IsNullOrWhiteSpace(fileName))
+        IXdgDesktopPortal portal = UICommands.GetService(typeof(IXdgDesktopPortal)) as IXdgDesktopPortal ?? new XdgDesktopPortal();
+        if (!await PortalPickerGuard.IsAvailableAsync(portal) || !IsVisible)
         {
             return;
         }
 
-        string arguments = BuildArchiveArguments(fileName);
-        FormProcess.ShowDialog(this, UICommands, arguments, Module.WorkingDir, input: null, useDialogSettings: true);
+        string? fileName = await PortalPickerGuard.SaveFilePathAsync(StorageProvider, options, portal, OperatingSystem.IsLinux);
+        if (!IsVisible || string.IsNullOrWhiteSpace(fileName))
+        {
+            return;
+        }
+
+        // Git opens its output before validating the revision. Keep the native picker destination intact until Git succeeds.
+        using StagedFile stagedFile = new(fileName);
+        string arguments = BuildArchiveArguments(stagedFile.FileName, revision, options.DefaultExtension!, pathArgument, compareRevisions);
+        bool succeeded = false;
+        using (FormProcess form = new(UICommands, arguments, Module.WorkingDir, input: null, useDialogSettings: true))
+        {
+            form.HandleOnExitCallback = (ref bool isError, FormProcess _) =>
+            {
+                succeeded = !isError;
+                return false;
+            };
+            form.ShowDialog(this);
+        }
+
+        if (!succeeded)
+        {
+            return;
+        }
+
+        try
+        {
+            stagedFile.Publish();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            MessageBoxes.Show(this, ex.Message, TranslatedStrings.Error, WinFormsShims.MessageBoxButtons.OK, WinFormsShims.MessageBoxIcon.Error);
+            return;
+        }
+
         Close();
     }
 
@@ -202,15 +258,11 @@ public sealed partial class FormArchive : GitModuleForm
         return filenameSuggestion;
     }
 
-    private string BuildArchiveArguments(string fileName)
+    private static string BuildArchiveArguments(string fileName, string revision, string format, string pathArgument, bool compareRevisions)
     {
-        string format = GetSelectedOutputFormat() == OutputFormat.Zip ? "zip" : "tar";
-        return string.Format(
-            "archive --format=\"{0}\" {1} --output {2} {3}",
-            format,
-            SelectedRevision?.Guid,
-            fileName.Quote(),
-            GetPathArgumentFromGui());
+        // Diff paths are repository filenames. Keep explicit Git path patterns available in the typed filter.
+        string globalOptions = compareRevisions ? "--literal-pathspecs " : string.Empty;
+        return $"{globalOptions}archive --format=\"{format}\" {revision} --output {fileName.Quote()} -- {pathArgument}";
     }
 
     private string GetPathArgumentFromGui()
@@ -220,7 +272,7 @@ public sealed partial class FormArchive : GitModuleForm
             // 1. get all lines (paths) from text box
             // 2. wrap lines that are not empty with ""
             // 3. join together with space as separator
-            return string.Join(" ", GetPathLines().Select(path => path.QuoteNE()));
+            return string.Join(" ", GetPathLines().Where(path => path.Length > 0).Select(path => path.Quote()));
         }
 
         if (checkboxRevisionFilter.IsChecked == true)
@@ -297,24 +349,5 @@ public sealed partial class FormArchive : GitModuleForm
         bool revisionFilterEnabled = checkboxRevisionFilter.IsChecked == true;
         gbDiffRevision.IsEnabled = revisionFilterEnabled;
         btnDiffChooseRevision.IsEnabled = revisionFilterEnabled;
-    }
-
-    internal TestAccessor GetTestAccessor() => new(this);
-
-    internal readonly struct TestAccessor(FormArchive form)
-    {
-        public Button Archive => form.buttonArchiveRevision;
-        public Button ChooseDiffRevision => form.btnDiffChooseRevision;
-        public CheckBox PathFilter => form.checkBoxPathFilter;
-        public CheckBox RevisionFilter => form.checkboxRevisionFilter;
-        public TextBox Paths => form.textBoxPaths;
-        public RadioButton Tar => form._NO_TRANSLATE_radioButtonFormatTar;
-        public string? DiffAuthor => form.labelAuthor.Text;
-        public object? DiffHeader => form.gbDiffRevision.Header;
-        public string? DiffMessage => form.labelMessage.Text;
-
-        public string BuildArchiveArguments(string fileName) => form.BuildArchiveArguments(fileName);
-        public FilePickerSaveOptions CreateSaveFileOptions() => form.CreateSaveFileOptions();
-        public string GetPathArgument() => form.GetPathArgumentFromGui();
     }
 }

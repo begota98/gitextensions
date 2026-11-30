@@ -1,9 +1,12 @@
+using Avalonia.Input;
+using Avalonia.Interactivity;
 using GitCommands;
 using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
 using GitExtensions.Shims.WinForms;
 using GitExtUtils;
 using GitUI.ConsoleEmulation;
+using GitUI.ConsoleEmulation.Embedded;
 
 namespace GitUI.HelperDialogs;
 
@@ -57,6 +60,15 @@ public class FormProcess : FormStatus
 
         ConsoleCommandRunner.CommandProcessExited += (_, args) => OnExit(args.ExitCode);
         ConsoleCommandRunner.CommandOutputReceived += DataReceivedCore;
+
+        // Avalonia routes Escape through the terminal before it reaches the window's bubbling handler.
+        AddHandler(KeyDownEvent, (_, e) =>
+        {
+            if (e.Key == Key.Escape && e.KeyModifiers == KeyModifiers.None)
+            {
+                e.Handled = ProcessCmdKey(e.Key, e.KeyModifiers);
+            }
+        }, RoutingStrategies.Tunnel);
     }
 
     public FormProcess(IGitUICommands commands, ArgumentString arguments, string workingDirectory, string? input, bool useDialogSettings, string? process = null)
@@ -92,6 +104,18 @@ public class FormProcess : FormStatus
 
     protected virtual void BeforeProcessStart()
     {
+    }
+
+    // The portable form translates Avalonia key input into the original command boundary.
+    protected override bool ProcessCmdKey(Key key, KeyModifiers keyModifiers)
+    {
+        if (key == Key.Escape && keyModifiers == KeyModifiers.None)
+        {
+            Close();
+            return true;
+        }
+
+        return base.ProcessCmdKey(key, keyModifiers);
     }
 
     private void ProcessStart(FormStatus form)
@@ -188,7 +212,7 @@ public class FormProcess : FormStatus
             // To the internal log (which can be then retrieved as full text from this form)
             OutputLog.Append(line);
 
-            if (ConsoleCommandRunner is ConsoleEmulation.PlainText.IPlainTextConsoleCommandRunner plainTextRunner)
+            if (EmbeddedConsoleCommandRunner.GetPlainTextRunner(ConsoleCommandRunner) is { } plainTextRunner)
             {
                 // Plain text emulator is not emitting process output, so do it manually
                 plainTextRunner.WriteOutputText(line);

@@ -66,6 +66,10 @@ partial class FileStatusList
         private static StatusNode CreateParent(RelativePath relativePath)
             => new(relativePath.Value) { Tag = relativePath };
 
+        // The native Save As workflow uses the same Git directory segments as the status tree.
+        internal static RelativePath GetCommonDirectory(IEnumerable<RelativePath> paths)
+            => paths.Aggregate(GetCommonPath);
+
         private static RelativePath GetCommonPath(RelativePath relativePathA, RelativePath relativePathB)
         {
             string a = $"{relativePathA}/";

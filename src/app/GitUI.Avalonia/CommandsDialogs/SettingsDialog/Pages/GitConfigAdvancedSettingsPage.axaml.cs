@@ -3,6 +3,7 @@ using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Layout;
+using Avalonia.Media;
 using GitCommands;
 using GitCommands.Git;
 using Image = Avalonia.Controls.Image;
@@ -23,7 +24,6 @@ public partial class GitConfigAdvancedSettingsPage : GitConfigBaseSettingsPage
     private readonly string[] _boolValues = ["false", "true"];
 
     private readonly List<GitSettingUiMapping> _gitSettings;
-    private bool _settingNamesAppended;
 
     public GitConfigAdvancedSettingsPage()
         : this(EmptyServiceProvider.Instance)
@@ -48,6 +48,8 @@ public partial class GitConfigAdvancedSettingsPage : GitConfigBaseSettingsPage
             new("rerere.enabled", lblReReReEnabled, _boolValues),
             new("rerere.autoupdate", lblReReReAutoUpdate, _boolValues),
             new("status.showuntrackedfiles", lblStatusShowUntrackedFiles, ["no", "normal", "all"]),
+            new("core.untrackedcache", lblCoreUntrackedCache, [.. _boolValues, "keep"]),
+            new("core.fsmonitor", lblCoreFsMonitor, _boolValues),
         ];
 
         lblUpdateRefs.IsVisible = GitVersion.Current.SupportUpdateRefs;
@@ -83,18 +85,27 @@ public partial class GitConfigAdvancedSettingsPage : GitConfigBaseSettingsPage
             tlpnlMain.Children.Add(comboBox);
 
             string url = $"{_gitConfigDocsBaseUrl}{gitSettingId}";
-            Image helpIcon = new()
+
+            // Avalonia's Image has no Click event. Keep the icon's source click boundary on a button.
+            Button helpIcon = new()
             {
+                Background = Brushes.Transparent,
+                BorderThickness = default,
+                Content = new Image { Source = Properties.Images.Information },
                 HorizontalAlignment = HorizontalAlignment.Left,
                 Cursor = new Cursor(StandardCursorType.Hand),
-                Source = Properties.Images.Information,
+                Focusable = false,
                 Margin = new Thickness(3),
                 Name = "pic" + gitSettingId,
+                MinWidth = 0,
+                MinHeight = 0,
                 Width = 16,
                 Height = 16,
+                Padding = default,
                 IsVisible = visible
             };
-            helpIcon.PointerPressed += (_, _) => OsShellUtil.OpenUrlInDefaultBrowser(url);
+            AutomationProperties.SetName(helpIcon, gitSetting.DescriptionLabel.Content?.ToString());
+            helpIcon.Click += (_, _) => OsShellUtil.OpenUrlInDefaultBrowser(url);
             Grid.SetColumn(helpIcon, 2);
             Grid.SetRow(helpIcon, row);
             tlpnlMain.Children.Add(helpIcon);
@@ -103,12 +114,8 @@ public partial class GitConfigAdvancedSettingsPage : GitConfigBaseSettingsPage
 
     private void GitConfigAdvancedSettingsPage_Load(object? sender, EventArgs e)
     {
-        if (_settingNamesAppended)
-        {
-            return;
-        }
-
-        _settingNamesAppended = true;
+        // Avalonia raises Loaded again when the page is reattached.
+        Loaded -= GitConfigAdvancedSettingsPage_Load;
         foreach (GitSettingUiMapping gitSetting in _gitSettings)
         {
             gitSetting.DescriptionLabel.Content += $" [{gitSetting.GitSettingKey}]";
@@ -145,12 +152,5 @@ public partial class GitConfigAdvancedSettingsPage : GitConfigBaseSettingsPage
         }
 
         base.PageToSettings();
-    }
-
-    internal TestAccessor GetTestAccessor() => new(this);
-
-    internal readonly struct TestAccessor(GitConfigAdvancedSettingsPage page)
-    {
-        public IReadOnlyList<ComboBox> Settings => [.. page._gitSettings.Select(mapping => mapping.MappedComboBox)];
     }
 }

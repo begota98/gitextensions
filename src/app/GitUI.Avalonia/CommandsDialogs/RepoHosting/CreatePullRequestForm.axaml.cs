@@ -1,6 +1,7 @@
 ﻿using Avalonia.Controls;
 using Avalonia.Controls.Templates;
 using Avalonia.Threading;
+using GitCommands;
 using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
 using GitExtensions.Extensibility.Plugins;
@@ -272,12 +273,12 @@ public partial class CreatePullRequestForm : GitModuleForm
     {
         try
         {
-            BranchSnapshot snapshot = await Task.Run(
+            (string[] Branches, string DefaultBranch) snapshot = await Task.Run(
                 () =>
                 {
                     IHostedRepository repository = remote.GetHostedRepository();
                     IReadOnlyList<IHostedBranch> branches = repository.GetBranches();
-                    return new BranchSnapshot(
+                    return (
                         branches.Select(branch => branch.Name).ToArray(),
                         repository.GetDefaultBranch());
                 },
@@ -332,14 +333,16 @@ public partial class CreatePullRequestForm : GitModuleForm
     private void _yourBranchCB_SelectedIndexChanged(object sender, EventArgs e)
     {
         UpdateCreateButton();
+        string branch = GetComboText(_yourBranchesCB);
         if (!string.Equals(_prevTitle, _titleTB.Text ?? string.Empty, StringComparison.Ordinal)
-            || string.IsNullOrWhiteSpace(GetComboText(_yourBranchesCB))
+            || string.IsNullOrWhiteSpace(branch)
             || MyRemote?.Name is not { } remoteName)
         {
+            // Clearing the native selection invalidates any outstanding title suggestion.
+            _titleSequence.CancelCurrent();
             return;
         }
 
-        string branch = GetComboText(_yourBranchesCB);
         string expectedTitle = _titleTB.Text ?? string.Empty;
         CancellationToken cancellationToken = _titleSequence.Next();
         _remoteLoader.FileAndForget(
@@ -358,7 +361,8 @@ public partial class CreatePullRequestForm : GitModuleForm
     {
         try
         {
-            string revision = remoteName.Combine("/", branch)!;
+            // Qualify the tracking ref because a tag can have the same short name.
+            string revision = $"{GitRefName.RefsRemotesPrefix}{remoteName}/{branch}";
             string? title = await Task.Run(
                 () => Module
                     .GetPreviousCommitMessages(count: 1, revision, authorPattern: string.Empty)
@@ -370,7 +374,7 @@ public partial class CreatePullRequestForm : GitModuleForm
             if (string.Equals(_titleTB.Text ?? string.Empty, expectedTitle, StringComparison.Ordinal))
             {
                 _titleTB.Text = title;
-                _prevTitle = title;
+                _prevTitle = _titleTB.Text ?? string.Empty;
             }
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
@@ -469,42 +473,7 @@ public partial class CreatePullRequestForm : GitModuleForm
             && !string.IsNullOrWhiteSpace(GetComboText(_remoteBranchesCB));
     }
 
+    // These native ComboBoxes display the selected branch.
     private static string GetComboText(ComboBox comboBox)
-        => comboBox.SelectedItem as string ?? comboBox.Text ?? string.Empty;
-
-    // parity-scaffolding: Exposes repository-host state and actions to the cross-platform parity suite.
-    internal TestAccessor GetTestAccessor() => new(this);
-
-    internal readonly struct TestAccessor(CreatePullRequestForm form)
-    {
-        public ComboBox TargetRepositories => form._pullReqTargetsCB;
-
-        public ComboBox SourceBranches => form._yourBranchesCB;
-
-        public ComboBox TargetBranches => form._remoteBranchesCB;
-
-        public string Title
-        {
-            get => form._titleTB.Text ?? string.Empty;
-            set => form._titleTB.Text = value;
-        }
-
-        public string Body
-        {
-            get => form._bodyTB.Text;
-            set => form._bodyTB.Text = value;
-        }
-
-        public bool CreateEnabled => form._createBtn.IsEnabled;
-
-        public Task InitializeAsync(CancellationToken cancellationToken = default)
-            => form.InitializeAsync(cancellationToken);
-
-        public Task JoinOperationsAsync(CancellationToken cancellationToken = default)
-            => form._remoteLoader.JoinPendingOperationsAsync(cancellationToken);
-
-        public void Create() => form._createBtn_Click(form, EventArgs.Empty);
-    }
-
-    private sealed record BranchSnapshot(string[] Branches, string DefaultBranch);
+        => comboBox.SelectedItem as string ?? string.Empty;
 }

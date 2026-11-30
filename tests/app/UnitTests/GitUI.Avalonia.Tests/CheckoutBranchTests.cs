@@ -1,9 +1,11 @@
 using System.ComponentModel.Design;
+using System.Reflection;
 using Avalonia.Controls;
 using Avalonia.Headless.NUnit;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using CommonTestUtils;
 using GitCommands;
 using GitCommands.Git;
 using GitExtensions.Extensibility;
@@ -11,6 +13,8 @@ using GitExtensions.Extensibility.Git;
 using GitExtUtils;
 using GitUI;
 using GitUI.CommandsDialogs;
+using GitUI.Compat;
+using GitUI.HelperDialogs;
 using GitUI.ScriptsEngine;
 using Microsoft.VisualStudio.Threading;
 using NSubstitute;
@@ -26,6 +30,45 @@ public sealed class CheckoutBranchTests
     {
         AvaloniaSynchronizationContext.InstallIfNeeded();
         ThreadHelper.JoinableTaskContext = new JoinableTaskContext();
+    }
+
+    [AvaloniaTest]
+    public void Branches_should_show_a_validation_error_on_focus_loss_and_clear_it_on_edit()
+    {
+        (IGitUICommands commands, IGitModule module) = CreateCommands("main", "feature");
+        module.IsDirtyDir().Returns(true);
+        using TranslationTestScope translationScope = new("");
+        using FormCheckoutBranch form = new(commands, branch: "feature", remote: false);
+        try
+        {
+            form.Show();
+            form.UpdateLayout();
+            ComboBox branches = form.FindControl<ComboBox>("Branches")!;
+            TextBox editor = branches.GetVisualDescendants().OfType<TextBox>()
+                .Single(textBox => textBox.Name == "PART_EditableTextBox");
+            editor.Focus().Should().BeTrue();
+            editor.Text = "absent-branch";
+            Dispatcher.UIThread.RunJobs();
+
+            RadioButton merge = form.FindControl<RadioButton>("rbMerge")!;
+            merge.Focus();
+            Dispatcher.UIThread.RunJobs();
+
+            editor.IsFocused.Should().BeTrue();
+            branches.GetValue(DataValidationErrors.HasErrorsProperty).Should().BeTrue();
+            branches.GetValue(DataValidationErrors.ErrorsProperty).Should()
+                .Contain(error => error.ToString() == "An existing branch must be selected.");
+
+            editor.Text = "another-branch";
+            Dispatcher.UIThread.RunJobs();
+            branches.GetValue(DataValidationErrors.HasErrorsProperty).Should().BeFalse();
+
+            form.FindControl<RadioButton>("Remotebranch")!.Focus().Should().BeTrue();
+        }
+        finally
+        {
+            form.Close();
+        }
     }
 
     [AvaloniaTest]
@@ -142,7 +185,7 @@ public sealed class CheckoutBranchTests
             ok.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
 
             checkoutCommand.Should().NotBeNull();
-            checkoutCommand!.Arguments.ToString().Should().Be("checkout -b \"origin_feature\" --track \"origin/feature\"");
+            checkoutCommand!.Arguments.ToString().Should().Be("checkout -b \"origin_feature\" --track \"refs/remotes/origin/feature\"");
             form.DialogResult.Should().Be(WinFormsShims.DialogResult.OK);
         }
         finally
@@ -175,7 +218,7 @@ public sealed class CheckoutBranchTests
             ok.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
 
             checkoutCommand.Should().NotBeNull();
-            checkoutCommand!.Arguments.ToString().Should().Be("checkout \"origin/feature\"");
+            checkoutCommand!.Arguments.ToString().Should().Be("checkout \"refs/remotes/origin/feature\"");
             form.DialogResult.Should().Be(WinFormsShims.DialogResult.OK);
         }
         finally
@@ -192,6 +235,7 @@ public sealed class CheckoutBranchTests
     {
         (IGitUICommands commands, IGitModule module) = CreateCommands("main", "feature");
         module.IsDirtyDir().Returns(true);
+        ConfigureAutoStash(commands, module);
         commands.StartCommandLineProcessDialog(Arg.Any<WinFormsShims.IWin32Window>(), Arg.Any<IGitCommand>()).Returns(true);
 
         bool? original = AppSettings.AutoPopStashAfterCheckoutBranch;
@@ -240,6 +284,7 @@ public sealed class CheckoutBranchTests
     {
         (IGitUICommands commands, IGitModule module) = CreateCommands("main", "feature");
         module.IsDirtyDir().Returns(true);
+        ConfigureAutoStash(commands, module);
         commands.StartCommandLineProcessDialog(Arg.Any<WinFormsShims.IWin32Window>(), Arg.Any<IGitCommand>()).Returns(true);
         bool? original = AppSettings.AutoPopStashAfterCheckoutBranch;
         AppSettings.AutoPopStashAfterCheckoutBranch = null;
@@ -279,6 +324,87 @@ public sealed class CheckoutBranchTests
         {
             form.Close();
             AppSettings.AutoPopStashAfterCheckoutBranch = original;
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void OkClick_should_only_restore_the_stash_created_by_that_checkout(bool createsStash)
+    {
+        using AppSettingsTestScope settings = new();
+        using TranslationTestScope translation = new("");
+        AppSettings.AutoPopStashAfterCheckoutBranch = null;
+        using GitModuleTestHelper repository = new("checkout-autostash");
+        GitModule module = repository.Module;
+        module.GitExecutable.RunCommand("symbolic-ref HEAD refs/heads/main").Should().BeTrue();
+        string file = Path.Join(module.WorkingDir, "tracked.txt");
+        File.WriteAllText(file, "baseline\n");
+        module.GitExecutable.RunCommand("add -- tracked.txt").Should().BeTrue();
+        module.GitExecutable.RunCommand("commit -m initial").Should().BeTrue();
+        module.GitExecutable.RunCommand("branch feature").Should().BeTrue();
+        ObjectId original = PushStash("older stash");
+        File.WriteAllText(file, "changes from checkout\n");
+
+        (IGitUICommands commands, _) = CreateCommands("main", "feature");
+        commands.Module.Returns(module);
+        commands.StartCommandLineProcessDialog(Arg.Any<WinFormsShims.IWin32Window>(), Arg.Any<IGitCommand>())
+            .Returns(call => module.GitExecutable.RunCommand(call.ArgAt<IGitCommand>(1).Arguments));
+        commands.StashSave(Arg.Any<WinFormsShims.IWin32Window>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<string>(), Arg.Any<IReadOnlyList<string>>())
+            .Returns(call =>
+            {
+                if (!createsStash)
+                {
+                    module.GitExecutable.RunCommand("restore -- tracked.txt").Should().BeTrue();
+                }
+
+                return module.GitExecutable.RunCommand(
+                    Commands.StashSave(call.ArgAt<bool>(1), call.ArgAt<bool>(2), call.ArgAt<string>(3), call.ArgAt<IReadOnlyList<string>?>(4)));
+            });
+        commands.StashPop(Arg.Any<WinFormsShims.IWin32Window>(), Arg.Any<string>()).Returns(
+            call => module.GitExecutable.RunCommand($"stash pop {call.ArgAt<string>(1).QuoteNE()}"));
+
+        ObjectId newer = default;
+        using UpstreamTaskDialogObserver observer = new(window =>
+        {
+            if (createsStash)
+            {
+                newer = PushStash("newer stash");
+            }
+
+            UpstreamTaskDialogObserver.Click(window, "Yes");
+        });
+        using FormCheckoutBranch form = new(commands, branch: string.Empty, remote: false);
+        try
+        {
+            form.Show();
+            form.FindControl<ComboBox>("Branches")!.SelectedItem = "feature";
+            form.FindControl<RadioButton>("rbStash")!.IsChecked = true;
+            form.FindControl<Button>("Ok")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            form.DialogResult.Should().Be(WinFormsShims.DialogResult.OK);
+            observer.Failure.Should().BeNull();
+            observer.Count.Should().Be(createsStash ? 1 : 0);
+            File.ReadAllText(file).TrimEnd().Should().Be(createsStash ? "changes from checkout" : "baseline");
+            module.GetStashes().Should().HaveCount(createsStash ? 2 : 1);
+            if (createsStash)
+            {
+                module.RevParse("refs/stash@{0}").Should().Be(newer);
+            }
+
+            module.RevParse(createsStash ? "refs/stash@{1}" : "refs/stash@{0}").Should().Be(original);
+        }
+        finally
+        {
+            form.Close();
+        }
+
+        ObjectId PushStash(string content)
+        {
+            File.WriteAllText(file, content + "\n");
+            module.GitExecutable.RunCommand($"stash push -m {content.Quote()}").Should().BeTrue();
+            return module.RevParse("refs/stash");
         }
     }
 
@@ -371,6 +497,186 @@ public sealed class CheckoutBranchTests
         }
     }
 
+    [AvaloniaTest]
+    [TestCase(true, false)]
+    [TestCase(false, false)]
+    [TestCase(false, true)]
+    public void Remote_checkout_should_warn_before_resetting_the_exact_branch(bool caseDistinctLocal, bool selectExplicitly)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.CloseProcessDialog = true;
+        using GitModuleTestHelper repository = new("checkout-case");
+        GitModule module = repository.Module;
+        module.GitExecutable.RunCommand("commit --allow-empty -m base").Should().BeTrue();
+        string startBranch = module.GetSelectedBranch();
+        ObjectId baseCommit = module.GetCurrentCheckout();
+        module.GitExecutable.RunCommand("commit --allow-empty -m advanced").Should().BeTrue();
+        ObjectId advancedCommit = module.GetCurrentCheckout();
+        string alternateRef = caseDistinctLocal ? "refs/heads/Topic" : "refs/remotes/origin/Topic";
+        ObjectId alternateCommit = caseDistinctLocal ? baseCommit : advancedCommit;
+        module.GitExecutable.RunCommand($"update-ref {alternateRef} {alternateCommit}").Should().BeTrue();
+        module.GitExecutable.RunCommand("pack-refs --all --prune").Should().BeTrue();
+        module.GitExecutable.RunCommand($"update-ref refs/heads/topic {advancedCommit}").Should().BeTrue();
+        module.GitExecutable.RunCommand($"update-ref refs/remotes/origin/topic {baseCommit}").Should().BeTrue();
+        module.SetSetting("remote.origin.url", module.WorkingDir);
+        module.SetSetting("branch.topic.remote", "origin");
+        module.SetSetting("branch.topic.merge", "refs/heads/topic");
+
+        IGitRef[] caseDistinctRefs = module.GetRefs(caseDistinctLocal ? RefsFilter.Heads : RefsFilter.Remotes)
+            .Where(reference => reference.CompleteName.Equals(alternateRef, StringComparison.OrdinalIgnoreCase))
+            .ToArray();
+        caseDistinctRefs.Select(reference => reference.ObjectId).Should().Equal(
+            alternateCommit, caseDistinctLocal ? advancedCommit : baseCommit);
+
+        FieldInfo hostField = typeof(WinFormsShims.ShimHost).GetField("_messageBoxHost", BindingFlags.Static | BindingFlags.NonPublic)!;
+        object? previous = hostField.GetValue(null);
+        WinFormsShims.IMessageBoxHost messages = Substitute.For<WinFormsShims.IMessageBoxHost>();
+        messages.Show(Arg.Any<WinFormsShims.IWin32Window?>(), Arg.Any<string?>(), Arg.Any<string?>(),
+            WinFormsShims.MessageBoxButtons.YesNo, WinFormsShims.MessageBoxIcon.Exclamation,
+            Arg.Any<WinFormsShims.MessageBoxDefaultButton>()).Returns(WinFormsShims.DialogResult.No);
+        WinFormsShims.ShimHost.MessageBoxHost = messages;
+        try
+        {
+            using ServiceContainer services = CreateServiceContainer();
+            string initialSelection = selectExplicitly ? "origin/Topic" : "origin/topic";
+            using FormCheckoutBranch form = new(new GitUICommands(services, module), initialSelection, remote: true);
+            form.Show();
+            ComboBox branches = form.FindControl<ComboBox>("Branches")!;
+            if (selectExplicitly)
+            {
+                branches.SelectedItem = branches.ItemsSource!.Cast<string>().Single(branch => branch == "origin/topic");
+                Dispatcher.UIThread.RunJobs();
+            }
+
+            branches.Text.Should().Be("origin/topic");
+            branches.SelectedItem.Should().Be("origin/topic");
+            form.FindControl<RadioButton>("rbResetBranch")!.IsChecked = true;
+            form.FindControl<Button>("Ok")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            messages.Received(1).Show(Arg.Any<WinFormsShims.IWin32Window?>(),
+                Arg.Is<string?>(message => message != null && message.Contains("topic", StringComparison.Ordinal)),
+                Arg.Any<string?>(), WinFormsShims.MessageBoxButtons.YesNo, WinFormsShims.MessageBoxIcon.Exclamation,
+                Arg.Any<WinFormsShims.MessageBoxDefaultButton>());
+            module.RevParse("refs/heads/topic").Should().Be(advancedCommit);
+            module.GetSelectedBranch().Should().Be(startBranch);
+        }
+        finally
+        {
+            hostField.SetValue(null, previous);
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Remote_checkout_should_check_refs_again_before_resetting_a_branch(bool remoteChanged)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.CloseProcessDialog = true;
+        using GitModuleTestHelper repository = new("checkout-refresh");
+        GitModule module = repository.Module;
+        module.GitExecutable.RunCommand("commit --allow-empty -m base").Should().BeTrue();
+        string startBranch = module.GetSelectedBranch();
+        ObjectId baseCommit = module.GetCurrentCheckout();
+        module.GitExecutable.RunCommand("commit --allow-empty -m advanced").Should().BeTrue();
+        ObjectId advancedCommit = module.GetCurrentCheckout();
+        ObjectId initialTip = remoteChanged ? advancedCommit : baseCommit;
+        module.GitExecutable.RunCommand($"update-ref refs/heads/topic {initialTip}").Should().BeTrue();
+        module.GitExecutable.RunCommand($"update-ref refs/remotes/origin/topic {initialTip}").Should().BeTrue();
+        module.SetSetting("remote.origin.url", module.WorkingDir);
+        module.SetSetting("branch.topic.remote", "origin");
+        module.SetSetting("branch.topic.merge", "refs/heads/topic");
+
+        FieldInfo hostField = typeof(WinFormsShims.ShimHost).GetField("_messageBoxHost", BindingFlags.Static | BindingFlags.NonPublic)!;
+        object? previous = hostField.GetValue(null);
+        WinFormsShims.IMessageBoxHost messages = Substitute.For<WinFormsShims.IMessageBoxHost>();
+        messages.Show(Arg.Any<WinFormsShims.IWin32Window?>(), Arg.Any<string?>(), Arg.Any<string?>(),
+            WinFormsShims.MessageBoxButtons.YesNo, WinFormsShims.MessageBoxIcon.Exclamation,
+            Arg.Any<WinFormsShims.MessageBoxDefaultButton>()).Returns(WinFormsShims.DialogResult.No);
+        WinFormsShims.ShimHost.MessageBoxHost = messages;
+        try
+        {
+            using ServiceContainer services = CreateServiceContainer();
+            using FormCheckoutBranch form = new(new GitUICommands(services, module), "origin/topic", remote: true);
+            form.Show();
+            form.FindControl<ComboBox>("Branches")!.SelectedItem.Should().Be("origin/topic");
+            form.FindControl<RadioButton>("rbResetBranch")!.IsChecked = true;
+
+            string changedRef = remoteChanged ? "refs/remotes/origin/topic" : "refs/heads/topic";
+            ObjectId changedTip = remoteChanged ? baseCommit : advancedCommit;
+            module.GitExecutable.RunCommand($"update-ref {changedRef} {changedTip} {initialTip}").Should().BeTrue();
+
+            form.FindControl<Button>("Ok")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            module.RevParse("refs/heads/topic").Should().Be(advancedCommit);
+            module.GetSelectedBranch().Should().Be(startBranch);
+            messages.Received(1).Show(Arg.Any<WinFormsShims.IWin32Window?>(),
+                Arg.Is<string?>(message => message != null && message.Contains("topic", StringComparison.Ordinal)),
+                Arg.Any<string?>(), WinFormsShims.MessageBoxButtons.YesNo, WinFormsShims.MessageBoxIcon.Exclamation,
+                Arg.Any<WinFormsShims.MessageBoxDefaultButton>());
+        }
+        finally
+        {
+            hostField.SetValue(null, previous);
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase("rbDontCreate", "")]
+    [TestCase("rbCreateBranchWithCustomName", "origin_topic")]
+    [TestCase("rbResetBranch", "topic")]
+    public void Remote_checkout_should_use_the_selected_ref_when_a_tag_has_the_same_name(string optionName, string expectedBranch)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.CloseProcessDialog = true;
+        using GitModuleTestHelper repository = new("checkout-remote");
+        GitModule module = repository.Module;
+        module.GitExecutable.RunCommand("commit --allow-empty -m base").Should().BeTrue();
+        ObjectId baseCommit = module.GetCurrentCheckout();
+        module.GitExecutable.RunCommand("branch topic").Should().BeTrue();
+        module.GitExecutable.RunCommand("tag origin/topic").Should().BeTrue();
+        module.GitExecutable.RunCommand("commit --allow-empty -m advanced").Should().BeTrue();
+        ObjectId remoteCommit = module.GetCurrentCheckout();
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("remote") { "add", "origin", module.WorkingDir.Quote() }).Should().BeTrue();
+        module.GitExecutable.RunCommand($"update-ref refs/remotes/origin/topic {remoteCommit}").Should().BeTrue();
+        module.RevParse("refs/tags/origin/topic").Should().Be(baseCommit);
+        module.RevParse("refs/remotes/origin/topic").Should().Be(remoteCommit);
+
+        using IDisposable processOpened = Window.WindowOpenedEvent.AddClassHandler<Window>((window, _) =>
+        {
+            if (window is FormProcess process)
+            {
+                Button ok = process.FindControl<Button>("Ok")!;
+                ok.PropertyChanged += (_, e) =>
+                {
+                    if (e.Property == Button.IsEnabledProperty && ok.IsEnabled && process.ErrorOccurred())
+                    {
+                        Dispatcher.UIThread.Post(process.Close);
+                    }
+                };
+                if (ok.IsEnabled && process.ErrorOccurred())
+                {
+                    Dispatcher.UIThread.Post(process.Close);
+                }
+            }
+        });
+        using ServiceContainer services = CreateServiceContainer();
+        using FormCheckoutBranch form = new(new GitUICommands(services, module), "origin/topic", remote: true);
+        form.Show();
+        form.FindControl<RadioButton>(optionName)!.IsChecked = true;
+
+        form.FindControl<Button>("Ok")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+        module.GetCurrentCheckout().Should().Be(remoteCommit);
+        module.GetSelectedBranch(emptyIfDetached: true).Should().Be(expectedBranch);
+        module.RevParse("refs/tags/origin/topic").Should().Be(baseCommit);
+        if (optionName == "rbCreateBranchWithCustomName")
+        {
+            module.GetSetting("branch.origin_topic.remote").Should().Be("origin");
+            module.GetSetting("branch.origin_topic.merge").Should().Be("refs/heads/topic");
+        }
+    }
+
     [Test]
     public void StartCheckoutBranch_should_honor_pre_checkout_cancellation()
     {
@@ -425,6 +731,26 @@ public sealed class CheckoutBranchTests
             branch.Name.Returns(name);
             return branch;
         }
+    }
+
+    private static void ConfigureAutoStash(IGitUICommands commands, IGitModule module)
+    {
+        ObjectId id = ObjectId.Parse("3333333333333333333333333333333333333333");
+        bool saved = false;
+        module.GitExecutable.Returns(_ =>
+        {
+            MockExecutable git = new();
+            string output = saved ? $"stash@{{0}}\0{id}\0saved changes" : "";
+            git.StageOutput(StashSelection.ListArguments, output);
+            return git;
+        });
+        module.RevParse("stash@{0}").Returns(id);
+        commands.StashSave(Arg.Any<WinFormsShims.IWin32Window>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<string>(), Arg.Any<IReadOnlyList<string>>())
+            .Returns(_ =>
+            {
+                saved = true;
+                return true;
+            });
     }
 
     private static ServiceContainer CreateServiceContainer()

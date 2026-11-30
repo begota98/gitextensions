@@ -3,6 +3,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Media;
+using Avalonia.Threading;
 using Color = Avalonia.Media.Color;
 using Point = Avalonia.Point;
 using AvaloniaToolTip = Avalonia.Controls.ToolTip;
@@ -14,31 +15,14 @@ namespace GitExtensions.Plugins.GitStatistics.PieChart;
 /// </summary>
 public partial class PieChartControl : UserControl
 {
-    public static readonly StyledProperty<double> InitialAngleProperty =
-        AvaloniaProperty.Register<PieChartControl, double>(nameof(InitialAngle));
-
-    private static readonly Color[] DefaultColors =
-    [
-        Colors.Red,
-        Colors.Green,
-        Colors.Blue,
-        Colors.Yellow,
-        Colors.Purple,
-        Colors.Olive,
-        Colors.Navy,
-        Colors.Aqua,
-        Colors.Lime,
-        Colors.Maroon,
-        Colors.Teal,
-        Colors.Fuchsia,
-    ];
-
     private double _bottomMargin;
-    private Color[] _colors = DefaultColors;
+    private Color[] _colors = PieChart3D.DefaultColors;
+    private int _defaultToolTipAutoPopDelay;
     private EdgeColorType _edgeColorType = EdgeColorType.SystemColor;
     private double _edgeLineWidth = 1;
     private bool _fitChart;
     private int _highlightedIndex = -1;
+    private float _initialAngle;
     private double _leftMargin;
     private PieChart3D? _pieChart;
     private double[] _relativeSliceDisplacements = [0];
@@ -46,20 +30,36 @@ public partial class PieChartControl : UserControl
     private ShadowStyle _shadowStyle = ShadowStyle.GradualShadow;
     private double _sliceRelativeHeight;
     private object[]? _tags;
+    private readonly DispatcherTimer _toolTipAutoPopTimer = new();
     private double _topMargin;
     private decimal[] _values = [];
 
     /// <summary>
-        ///   Initializes the <c>PieChartControl</c>.
-        /// </summary>
-    static PieChartControl()
-    {
-        AffectsRender<PieChartControl>(InitialAngleProperty);
-    }
-
+    ///   Initializes the <c>PieChartControl</c>.
+    /// </summary>
     public PieChartControl()
     {
         InitializeComponent();
+        SizeChanged += (_, args) => OnResize(args);
+
+        // Avalonia has a shorter default initial delay and no AutoPopDelay.
+        const int initialDelay = 500;
+        AvaloniaToolTip.SetShowDelay(this, initialDelay);
+        _defaultToolTipAutoPopDelay = 10 * initialDelay;
+        _toolTipAutoPopTimer.Interval = TimeSpan.FromMilliseconds(_defaultToolTipAutoPopDelay);
+        _toolTipAutoPopTimer.Tick += (_, _) => AvaloniaToolTip.SetIsOpen(this, false);
+        PropertyChanged += (_, args) =>
+        {
+            if (args.Property == AvaloniaToolTip.IsOpenProperty)
+            {
+                _toolTipAutoPopTimer.IsEnabled = AvaloniaToolTip.GetIsOpen(this);
+            }
+        };
+        DetachedFromVisualTree += (_, _) =>
+        {
+            _toolTipAutoPopTimer.Stop();
+            _toolTipAutoPopTimer.Interval = TimeSpan.FromMilliseconds(_defaultToolTipAutoPopDelay);
+        };
     }
 
     /// <summary>
@@ -71,10 +71,14 @@ public partial class PieChartControl : UserControl
     /// <summary>
         ///   Sets the initial angle from which pies are drawn.
         /// </summary>
-    public double InitialAngle
+    public float InitialAngle
     {
-        get => GetValue(InitialAngleProperty);
-        set => SetValue(InitialAngleProperty, value);
+        get => _initialAngle;
+        set
+        {
+            _initialAngle = value;
+            InvalidateVisual();
+        }
     }
 
     /// <summary>
@@ -147,7 +151,7 @@ public partial class PieChartControl : UserControl
         /// </summary>
     public void SetColors(Color[] value)
     {
-        _colors = value.Length == 0 ? DefaultColors : value;
+        _colors = value.Length == 0 ? PieChart3D.DefaultColors : value;
         InvalidateVisual();
     }
 
@@ -196,8 +200,6 @@ public partial class PieChartControl : UserControl
         InvalidateVisual();
     }
 
-    public event EventHandler<SliceSelectedArgs>? SliceSelected;
-
     /// <summary>
     ///   Handles <c>Render</c> event.
     /// </summary>
@@ -207,18 +209,66 @@ public partial class PieChartControl : UserControl
     public override void Render(DrawingContext context)
     {
         base.Render(context);
+        OnPaint(context);
+    }
 
-        /* Sets values for the chart and draws them.
-         * context: DrawingContext object used for drawing.
-         */
+    /// <summary>
+    ///   Handles <c>OnPaint</c> event.
+    /// </summary>
+    /// <param name = "args">
+    ///   <c>DrawingContext</c> object.
+    /// </param>
+    protected void OnPaint(DrawingContext args)
+    {
+        DoDraw(args);
+    }
+
+    /// <summary>
+    ///   Handles <c>OnResize</c> event.
+    /// </summary>
+    protected void OnResize(SizeChangedEventArgs args)
+    {
+        _pieChart = null;
+        InvalidateVisual();
+    }
+
+    /// <summary>
+    ///   Sets values for the chart and draws them.
+    /// </summary>
+    /// <param name = "graphics">
+    ///   DrawingContext object used for drawing.
+    /// </param>
+    protected void DoDraw(DrawingContext graphics)
+    {
         _pieChart = CreateChart();
-        _pieChart?.Draw(context);
+        _pieChart?.Draw(graphics);
+    }
+
+    private bool HasNonZeroValue()
+    {
+        return _values.Any(value => value != 0);
+    }
+
+    // Avalonia receives pointer entry and applies the original hover delay to its owner-local timer.
+    protected override void OnPointerEntered(PointerEventArgs e)
+        => OnMouseEnter(e);
+
+    protected void OnMouseEnter(PointerEventArgs e)
+    {
+        base.OnPointerEntered(e);
+        _defaultToolTipAutoPopDelay = (int)_toolTipAutoPopTimer.Interval.TotalMilliseconds;
+        _toolTipAutoPopTimer.Interval = TimeSpan.FromMilliseconds(short.MaxValue);
     }
 
     protected override void OnPointerExited(PointerEventArgs e)
+        => OnMouseLeave(e);
+
+    protected void OnMouseLeave(PointerEventArgs e)
     {
         base.OnPointerExited(e);
+        AvaloniaToolTip.SetIsOpen(this, false);
         AvaloniaToolTip.SetTip(this, null);
+        _toolTipAutoPopTimer.Interval = TimeSpan.FromMilliseconds(_defaultToolTipAutoPopDelay);
         if (_highlightedIndex != -1)
         {
             _highlightedIndex = -1;
@@ -227,6 +277,9 @@ public partial class PieChartControl : UserControl
     }
 
     protected override void OnPointerMoved(PointerEventArgs e)
+        => OnMouseMove(e);
+
+    protected void OnMouseMove(PointerEventArgs e)
     {
         base.OnPointerMoved(e);
         int index = FindSlice(e.GetPosition(this));
@@ -234,6 +287,9 @@ public partial class PieChartControl : UserControl
     }
 
     protected override void OnPointerPressed(PointerPressedEventArgs e)
+        => OnMouseDown(e);
+
+    protected void OnMouseDown(PointerPressedEventArgs e)
     {
         int index = FindSlice(e.GetPosition(this));
         UpdateHover(index);
@@ -246,9 +302,11 @@ public partial class PieChartControl : UserControl
         base.OnPointerPressed(e);
     }
 
+    public event EventHandler<SliceSelectedArgs>? SliceSelected;
+
     private PieChart3D? CreateChart()
     {
-        if (_values.Length == 0 || _values.All(value => value == 0))
+        if (_values.Length == 0 || !HasNonZeroValue())
         {
             return null;
         }
@@ -263,12 +321,11 @@ public partial class PieChartControl : UserControl
             return null;
         }
 
-        double size = Math.Min(availableWidth, availableHeight);
         PieChart3D chart = new(
             _leftMargin,
             _topMargin,
-            size,
-            size,
+            availableWidth,
+            availableHeight,
             _values,
             _colors,
             _sliceRelativeHeight)
@@ -292,6 +349,11 @@ public partial class PieChartControl : UserControl
 
     private void UpdateHover(int index)
     {
+        if (index == -1)
+        {
+            AvaloniaToolTip.SetIsOpen(this, false);
+        }
+
         AvaloniaToolTip.SetTip(this, index == -1 ? null : GetToolTip(index));
         Cursor = index == -1 ? Cursor.Default : new Cursor(StandardCursorType.Hand);
         if (_highlightedIndex != index)
@@ -313,50 +375,4 @@ public partial class PieChartControl : UserControl
                 _values[index],
                 GetToolTip(index),
                 _tags is not null && index < _tags.Length ? _tags[index] : null));
-
-    internal TestAccessor GetTestAccessor() => new(this);
-
-    internal readonly struct TestAccessor(PieChartControl control)
-    {
-        public int HighlightedIndex => control._highlightedIndex;
-
-        public int SliceCount
-        {
-            get
-            {
-                return control._pieChart?.SliceCount ?? 0;
-            }
-        }
-
-        public Point GetSliceHitPoint(int index)
-        {
-            return control._pieChart?.GetSliceHitPoint(index)
-                ?? throw new InvalidOperationException("The chart has no drawable slices.");
-        }
-
-        public Color GetSliceColor(int index)
-        {
-            return control._pieChart?.GetSliceColor(index)
-                ?? throw new InvalidOperationException("The chart has no drawable slices.");
-        }
-
-        public Color GetEdgeColor(int index)
-        {
-            return control._pieChart?.GetEdgeColor(index)
-                ?? throw new InvalidOperationException("The chart has no drawable slices.");
-        }
-
-        public int FindSlice(Point point) => control.FindSlice(point);
-
-        public void Hover(Point point) => control.UpdateHover(control.FindSlice(point));
-
-        public void Select(Point point)
-        {
-            int index = control.FindSlice(point);
-            if (index != -1)
-            {
-                control.SelectSlice(index);
-            }
-        }
-    }
 }

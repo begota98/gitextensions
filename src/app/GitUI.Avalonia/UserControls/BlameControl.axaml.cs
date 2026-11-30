@@ -1,5 +1,6 @@
 using System.Globalization;
 using System.Text;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
 using GitCommands;
@@ -32,7 +33,7 @@ public sealed partial class BlameControl : GitModuleControl
     /// </summary>
     public event Action? EscapePressed;
 
-    private readonly CancellationTokenSequence _blameLoadSequence = new();
+    private readonly CancellationTokenSequence _blameLoader = new();
     private static readonly IAvatarProvider _noAuthorAvatarProvider = new StaticImageAvatarProvider(AvatarImage.Encode(Images.User80));
     private readonly IAvatarProvider _avatarProvider;
     private int _lineIndex = -1;
@@ -50,6 +51,8 @@ public sealed partial class BlameControl : GitModuleControl
 
     // Avalonia supplies pointer coordinates on input events rather than through a global MousePosition.
     private int? _lastAuthorPointerY;
+    private int _lastTooltipX = int.MinValue;
+    private int _lastTooltipY = int.MinValue;
     private GitBlameCommit? _tooltipCommit;
     private bool _changingScrollPosition;
     private static readonly TranslationString _blameActualPreviousRevision = new("&Blame previous revision");
@@ -57,6 +60,7 @@ public sealed partial class BlameControl : GitModuleControl
     private readonly IGitRevisionSummaryBuilder _gitRevisionSummaryBuilder;
     private readonly IGitBlameParser _gitBlameParser;
     private bool _loading;
+    private Control? _controlToMask;
 
     public BlameControl()
         : this(AvatarService.DefaultProvider)
@@ -75,6 +79,8 @@ public sealed partial class BlameControl : GitModuleControl
         BlameAuthor.VScrollPositionChanged += BlameAuthor_VScrollPositionChanged;
         BlameAuthor.PointerMoved += BlameAuthor_MouseMove;
         BlameAuthor.PointerExited += BlameAuthor_MouseLeave;
+        ToolTip.SetServiceEnabled(BlameAuthor, false);
+        ToolTip.SetPlacement(BlameAuthor, PlacementMode.RightEdgeAlignedTop);
         BlameAuthor.SelectedLineChanged += SelectedLineChanged;
         BlameAuthor.RequestDiffView += ActiveTextAreaControlDoubleClick;
         BlameAuthor.EscapePressed += () => EscapePressed?.Invoke();
@@ -213,7 +219,10 @@ public sealed partial class BlameControl : GitModuleControl
 
     internal void CancelBackgroundTasks()
     {
-        _blameLoadSequence.CancelCurrent();
+        _blameLoader.CancelCurrent();
+        _loading = false;
+        _controlToMask?.UnMask();
+        _controlToMask = null;
         BlameAuthor.ClearBlameGutter();
     }
 
@@ -231,9 +240,11 @@ public sealed partial class BlameControl : GitModuleControl
 
     public async Task LoadBlameAsync(
         GitRevision revision,
+        IReadOnlyList<ObjectId>? children,
         string fileName,
         IRevisionGridInfo? revisionGridInfo,
         IRevisionGridFileUpdate? revisionGridFileUpdate,
+        Control? controlToMask,
         Encoding encoding,
         int? initialLine = null,
         bool force = false,
@@ -254,7 +265,7 @@ public sealed partial class BlameControl : GitModuleControl
         }
 
         CancellationToken ownerCancellationToken = cancellationTokenSequence?.Next() ?? default;
-        CancellationToken loadCancellationToken = _blameLoadSequence.Next();
+        CancellationToken loadCancellationToken = _blameLoader.Next();
         using CancellationTokenSource linkedCancellation = CancellationTokenSource.CreateLinkedTokenSource(
             ownerCancellationToken,
             loadCancellationToken);
@@ -268,18 +279,29 @@ public sealed partial class BlameControl : GitModuleControl
         _fileName = fileName;
         _encoding = encoding;
 
-        // Clear the contents of the viewer while loading
-        BlameAuthor.ClearBlameGutter();
-        await BlameAuthor.ClearAsync();
-        await BlameFile.ClearAsync();
+        if (!ReferenceEquals(_controlToMask, controlToMask))
+        {
+            _controlToMask?.UnMask();
+            _controlToMask = controlToMask;
+        }
+
+        controlToMask?.Mask();
 
         try
         {
-            await TaskScheduler.Default;
+            // Clear the contents of the viewer while loading
+            BlameAuthor.ClearBlameGutter();
+            await BlameAuthor.ClearAsync();
+            await BlameFile.ClearAsync();
+
+            // Avalonia can run with the default scheduler on the dispatcher.
+            await TaskScheduler.Default.SwitchTo(alwaysYield: true);
             cancellationToken.ThrowIfCancellationRequested();
-            _blame = Module.Blame(fileName, objectId.ToString(), encoding, lines: null, cancellationToken: cancellationToken);
+            GitBlame blame = Module.Blame(fileName, objectId.ToString(), encoding, lines: null, cancellationToken: cancellationToken);
             await mainThreadFactory.SwitchToMainThreadAsync(cancellationToken);
-            await ProcessBlameAsync(fileName, revision, line, mainThreadFactory, cancellationToken);
+            cancellationToken.ThrowIfCancellationRequested();
+            _blame = blame;
+            await ProcessBlame(fileName, revision, children, line, mainThreadFactory, cancellationToken);
         }
         catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
         {
@@ -292,12 +314,27 @@ public sealed partial class BlameControl : GitModuleControl
             }
 
             await mainThreadFactory.SwitchToMainThreadAsync();
+            if (cancellationToken.IsCancellationRequested)
+            {
+                return;
+            }
+
             _blame = null;
             await BlameFile.ViewTextAsync(fileName, ex.Message);
         }
         finally
         {
-            _loading = false;
+            if (!loadCancellationToken.IsCancellationRequested)
+            {
+                // The latest request owns the native visual overlay, including on cancellation.
+                await mainThreadFactory.SwitchToMainThreadAsync();
+                if (!loadCancellationToken.IsCancellationRequested)
+                {
+                    _loading = false;
+                    _controlToMask?.UnMask();
+                    _controlToMask = null;
+                }
+            }
         }
     }
 
@@ -308,6 +345,7 @@ public sealed partial class BlameControl : GitModuleControl
 
     private void BlameAuthor_MouseLeave(object? sender, PointerEventArgs e)
     {
+        ToolTip.SetIsOpen(BlameAuthor, false);
         _lastAuthorPointerY = null;
         _tooltipCommit = null;
     }
@@ -345,10 +383,21 @@ public sealed partial class BlameControl : GitModuleControl
             return;
         }
 
-        if (_tooltipCommit != blameCommit)
+        int newTooltipX = (int)splitContainer2.ColumnDefinitions[0].ActualWidth + 60;
+        int newTooltipY = pointerY + (int)splitContainer1.RowDefinitions[0].ActualHeight + 20;
+
+        if ((_tooltipCommit != blameCommit || Math.Abs(_lastTooltipX - newTooltipX) > 5 || Math.Abs(_lastTooltipY - newTooltipY) > 5)
+            && BlameAuthor.TranslatePoint(default, this) is { } authorOrigin)
         {
             _tooltipCommit = blameCommit;
+            _lastTooltipX = newTooltipX;
+            _lastTooltipY = newTooltipY;
+
+            // Avalonia tooltip offsets follow the author visual's upper-right edge.
+            ToolTip.SetHorizontalOffset(BlameAuthor, newTooltipX - authorOrigin.X - BlameAuthor.Bounds.Width);
+            ToolTip.SetVerticalOffset(BlameAuthor, newTooltipY - authorOrigin.Y);
             ToolTip.SetTip(BlameAuthor, blameCommit.ToString(_gitRevisionSummaryBuilder.BuildSummary));
+            ToolTip.SetIsOpen(BlameAuthor, true);
         }
     }
 
@@ -478,9 +527,11 @@ public sealed partial class BlameControl : GitModuleControl
         _changingScrollPosition = false;
     }
 
-    private async Task ProcessBlameAsync(
+#pragma warning disable VSTHRD200 // Preserve the original processing member name.
+    private async Task ProcessBlame(
         string? filename,
         GitRevision revision,
+        IReadOnlyList<ObjectId>? children,
         int lineNumber,
         JoinableTaskFactory mainThreadFactory,
         CancellationToken cancellationToken = default)
@@ -492,19 +543,25 @@ public sealed partial class BlameControl : GitModuleControl
         await Task.WhenAll(
             BlameAuthor.ViewTextAsync("committer.txt", gutter, cancellationToken),
             BlameFile.ViewTextAsync(_fileName, body, cancellationToken));
+        cancellationToken.ThrowIfCancellationRequested();
         BlameFile.GoToLine(Math.Min(lineNumber, _blame!.Lines.Count));
         _clickedBlameLine = null;
 
         _blameId = revision.ObjectId;
-        CommitInfo.Revision = revision;
+        if (CommitInfo.IsVisible)
+        {
+            CommitInfo.SetRevisionWithChildren(revision, children);
+        }
 
         if (AppSettings.BlameShowAuthorAvatar)
         {
             await LoadAvatarsAsync(gitBlameEntries, mainThreadFactory, cancellationToken);
         }
 
+        cancellationToken.ThrowIfCancellationRequested();
         BlameAuthor.SetGitBlameGutter(gitBlameEntries);
     }
+#pragma warning restore VSTHRD200
 
     private async Task LoadAvatarsAsync(
         IReadOnlyList<GitBlameEntry> gitBlameEntries,
@@ -921,6 +978,20 @@ public sealed partial class BlameControl : GitModuleControl
         HighlightLinesForCommit(highlightedCommit);
     }
 
+    /// <summary>
+    /// Clean up any resources being used.
+    /// </summary>
+    /// <param name="disposing">true if managed resources should be disposed; otherwise, false.</param>
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            _blameLoader.Dispose();
+        }
+
+        base.Dispose(disposing);
+    }
+
     internal TestAccessor GetTestAccessor()
         => new(this);
 
@@ -941,52 +1012,14 @@ public sealed partial class BlameControl : GitModuleControl
 
         public FileViewer BlameFile => _control.BlameFile;
 
-        public Grid SplitContainer => _control.splitContainer1;
-
-        public IReadOnlyList<MenuItem> RepositoryHostMenuItems => _control._repositoryHostMenuItems;
-
-        public double AuthorMarginWidth
-        {
-            get
-            {
-                ColumnDefinition authorColumn = _control.splitContainer2.ColumnDefinitions[0];
-                return authorColumn.ActualWidth > 0
-                    ? authorColumn.ActualWidth
-                    : authorColumn.Width.Value;
-            }
-            set => _control.splitContainer2.ColumnDefinitions[0].Width = new GridLength(value);
-        }
-
         public DateTime ArtificialOldBoundary => _control.ArtificialOldBoundary;
 
         public void BuildAuthorLine(GitBlameLine line, StringBuilder lineBuilder, int lineLength, string dateTimeFormat, string filename, bool showAuthor, bool showAuthorDate, bool showOriginalFilePath, bool displayAuthorFirst)
             => BlameControl.BuildAuthorLine(line, lineBuilder, lineLength, dateTimeFormat, filename, showAuthor, showAuthorDate, showOriginalFilePath, displayAuthorFirst);
 
-        public (string gutter, string body, List<GitBlameEntry> gitBlameDisplays) BuildBlameContents(string filename) => _control.BuildBlameContents(filename);
-
-        public Task LoadAvatarsAsync(IReadOnlyList<GitBlameEntry> entries, CancellationToken cancellationToken = default)
-            => _control.LoadAvatarsAsync(entries, ThreadHelper.JoinableTaskFactory, cancellationToken);
+        public (string gutter, string body, List<GitBlameEntry> avatars) BuildBlameContents(string filename) => _control.BuildBlameContents(filename);
 
         public List<GitBlameEntry> CalculateBlameGutterData(IReadOnlyList<GitBlameLine> blameLines)
             => _control.CalculateBlameGutterData(blameLines);
-
-        public IReadOnlyList<Color> GetAgeBucketGradientColors()
-            => _control.GetAgeBucketGradientColors();
-
-        public Color GetCommitHighlightColor()
-            => _control.GetThemeColor("GitExtensionsBlameHighlightBrush", SystemColors.ControlLight);
-
-        public void OpenContextMenu(
-            string fileName,
-            int lineIndex,
-            ObjectId blameId,
-            GitBlame blame)
-        {
-            _control._fileName = fileName;
-            _control._lineIndex = lineIndex;
-            _control._blameId = blameId;
-            _control._blame = blame;
-            _control.contextMenu_Opened(_control.contextMenu, EventArgs.Empty);
-        }
     }
 }

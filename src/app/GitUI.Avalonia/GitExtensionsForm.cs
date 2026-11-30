@@ -13,6 +13,8 @@ public class GitExtensionsForm : GitExtensionsFormBase
 {
     private IWindowPositionManager _windowPositionManager = new WindowPositionManager();
     private Func<IReadOnlyList<Rectangle>> _getScreensWorkingArea;
+
+    // parity-scaffolding: Allows the position tests to exercise both compositor paths on each test host.
     private Func<bool> _supportsProgrammaticPositioning;
     private bool _needsPositionRestore;
     private Rectangle _restoreBounds;
@@ -80,7 +82,10 @@ public class GitExtensionsForm : GitExtensionsFormBase
         base.OnLoad(e);
     }
 
-    protected override void OnClosing(WindowClosingEventArgs e)
+    // Avalonia supplies OnClosing and the ported forms retain the original OnFormClosing hook.
+    protected override void OnClosing(WindowClosingEventArgs e) => OnFormClosing(e);
+
+    protected virtual void OnFormClosing(WindowClosingEventArgs e)
     {
         if (_needsPositionSave)
         {
@@ -245,13 +250,6 @@ public class GitExtensionsForm : GitExtensionsFormBase
         {
             get => _form._getScreensWorkingArea;
             set => _form._getScreensWorkingArea = value;
-        }
-
-        // parity-scaffolding: Exercises the Wayland compositor-owned fallback on every test host.
-        public Func<bool> SupportsProgrammaticPositioning
-        {
-            get => _form._supportsProgrammaticPositioning;
-            set => _form._supportsProgrammaticPositioning = value;
         }
     }
 }

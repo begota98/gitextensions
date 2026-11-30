@@ -3,14 +3,17 @@ using System.Diagnostics;
 using System.Text;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
 using Avalonia.Input;
+using Avalonia.Input.Raw;
 using Avalonia.Interactivity;
 using Avalonia.Media;
 using Avalonia.Styling;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using CommonTestUtils;
 using GitCommands;
 using GitCommands.Git;
 using GitCommands.UserRepositoryHistory;
@@ -25,6 +28,7 @@ using GitUI.Theming;
 using GitUIPluginInterfaces;
 using Microsoft.VisualStudio.Threading;
 using NSubstitute;
+using ResourceManager;
 
 namespace GitExtensionsTests;
 
@@ -118,7 +122,6 @@ public sealed class StashTests
     {
         AvaloniaThemeResources.Apply(Application.Current!, ThemeModule.Settings);
         (IGitUICommands commands, IGitModule module) = CreateCommands();
-        module.GetStashes(false).Returns([]);
         module.GetAllChangedFiles().Returns([]);
         module.RevParse("HEAD").Returns(HeadId);
 
@@ -144,6 +147,105 @@ public sealed class StashTests
         finally
         {
             form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task FormStash_should_apply_the_source_dropdown_width_bounds(bool longEntry)
+    {
+        (IGitUICommands commands, IGitModule module) = CreateCommands();
+        string message = longEntry ? new string('W', 200) : "work";
+        module.GitExecutable.Returns(_ => CreateStashExecutable($"stash@{{0}}\0{StashId}\0{message}"));
+        using FormStash form = new(commands);
+        Popup? popup = null;
+        form.Stashes.TemplateApplied += (_, e) => popup = e.NameScope.Find<Popup>("PART_Popup");
+        try
+        {
+            form.Show();
+            await WaitUntilAsync(() => form.Stashes.ItemCount == 2 && form.Stashes.IsEnabled);
+            form.UpdateLayout();
+            form.Stashes.IsDropDownOpen = true;
+            await WaitUntilAsync(() => popup?.IsOpen == true);
+            Dispatcher.UIThread.RunJobs();
+
+            double limit = form.FindControl<Control>("splitContainer1")!.Bounds.Width
+                - (2 * form.FindControl<Label>("showToolStripLabel")!.Bounds.Width);
+            double expectedWidth = longEntry ? limit : form.Stashes.Bounds.Width;
+            popup!.Width.Should().BeApproximately(expectedWidth, 1);
+        }
+        finally
+        {
+            form.Stashes.IsDropDownOpen = false;
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task FormStash_should_let_the_selector_reach_the_new_toolbar_edge_after_the_split_moves()
+    {
+        (IGitUICommands commands, IGitModule module) = CreateCommands();
+        using FormStash form = new(commands);
+        try
+        {
+            form.Show();
+            await WaitUntilAsync(() => form.Stashes.ItemCount == 1 && form.Stashes.IsEnabled);
+            Grid split = form.FindControl<Grid>("splitContainer1")!;
+            split.ColumnDefinitions[0].Width = new GridLength(420);
+            form.UpdateLayout();
+            Dispatcher.UIThread.RunJobs();
+            form.UpdateLayout();
+
+            double toolbarWidth = form.FindControl<Grid>("toolStrip1")!.Bounds.Width;
+            double captionWidth = form.FindControl<Label>("showToolStripLabel")!.Bounds.Width;
+            form.Stashes.Bounds.Width.Should().BeApproximately(toolbarWidth - captionWidth - 5, 1);
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task FormStash_should_close_when_escape_is_released_in_the_file_viewer(bool modal)
+    {
+        (IGitUICommands commands, IGitModule module) = CreateCommands();
+        using FormStash form = new(commands);
+        Window? owner = modal ? new Window() : null;
+        try
+        {
+            Task? closed = null;
+            if (owner is not null)
+            {
+                owner.Show();
+                closed = ((Window)form).ShowDialog(owner);
+            }
+            else
+            {
+                form.Show();
+            }
+
+            await WaitUntilAsync(() => form.Stashes.ItemCount == 1 && form.Stashes.IsEnabled);
+            form.View.TextEditor.TextArea.Focus().Should().BeTrue();
+
+            form.KeyRelease(Key.Escape, RawInputModifiers.None, PhysicalKey.Escape, keySymbol: null);
+
+            form.IsVisible.Should().BeFalse();
+            form.DialogResult.Should().Be(modal
+                ? GitExtensions.Shims.WinForms.DialogResult.Cancel
+                : GitExtensions.Shims.WinForms.DialogResult.None);
+            if (closed is not null)
+            {
+                await closed;
+            }
+        }
+        finally
+        {
+            form.Close();
+            owner?.Close();
         }
     }
 
@@ -204,12 +306,57 @@ public sealed class StashTests
     }
 
     [AvaloniaTest]
+    [TestCase(9)]
+    [TestCase(12)]
+    [TestCase(24)]
+    public void FormStash_should_fit_the_buttons_at_larger_text_sizes(int fontSizeInPoints)
+    {
+        GitExtensions.Shims.WinForms.Font originalFont = AppSettings.Font;
+        FormStash? form = null;
+        try
+        {
+            AppSettings.Font = new GitExtensions.Shims.WinForms.Font(originalFont.Name, fontSizeInPoints);
+            AvaloniaFontSettings.ApplyAppSettings();
+            form = new(CreateCommands().Commands);
+            form.Show();
+            Dispatcher.UIThread.RunJobs();
+
+            FormStash.TestAccessor accessor = form.GetTestAccessor();
+            Grid buttonsAndOptions = accessor.ButtonsAndOptions;
+            Controls children = buttonsAndOptions.Children;
+            foreach (Control child in children)
+            {
+                child.Bounds.Right.Should().BeLessThanOrEqualTo(buttonsAndOptions.Bounds.Width);
+                child.Bounds.Bottom.Should().BeLessThanOrEqualTo(buttonsAndOptions.Bounds.Height);
+            }
+
+            double previousBottom = children.Where(child => Grid.GetRow(child) == 0).Max(child => child.Bounds.Bottom);
+            Button[] buttons = [accessor.StashAll, accessor.StashSelected, accessor.Drop, accessor.ApplySelected];
+            foreach (Button button in buttons)
+            {
+                button.FontSize.Should().Be(AvaloniaFontSettings.ToDeviceIndependentPixels(fontSizeInPoints));
+                button.Bounds.Top.Should().BeGreaterThanOrEqualTo(previousBottom);
+                previousBottom = button.Bounds.Bottom;
+
+                button.Measure(Size.Infinity);
+                button.Bounds.Height.Should().BeGreaterThanOrEqualTo(Math.Max(25, button.DesiredSize.Height - button.Margin.Top - button.Margin.Bottom));
+                button.Bounds.Width.Should().BeGreaterThanOrEqualTo(button.DesiredSize.Width - button.Margin.Left - button.Margin.Right);
+            }
+        }
+        finally
+        {
+            form?.Close();
+            AppSettings.Font = originalFont;
+            AvaloniaFontSettings.ApplyAppSettings();
+        }
+    }
+
+    [AvaloniaTest]
     public async Task FormStash_should_show_worktree_changes_and_stash_selected_files()
     {
         (IGitUICommands commands, IGitModule module) = CreateCommands();
         GitItemStatus staged = new("staged.txt") { IsTracked = true, Staged = StagedStatus.Index };
         GitItemStatus unstaged = new("unstaged.txt") { IsTracked = true, Staged = StagedStatus.WorkTree };
-        module.GetStashes(false).Returns([]);
         module.GetAllChangedFiles().Returns([staged, unstaged]);
         module.RevParse("HEAD").Returns(HeadId);
 
@@ -243,15 +390,57 @@ public sealed class StashTests
     }
 
     [AvaloniaTest]
+    public async Task FormStash_should_stash_only_the_selected_literal_path()
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.CloseProcessDialog = true;
+        using GitModuleTestHelper repository = new("stash-literal-path");
+        GitModule module = repository.Module;
+        const string selected = "file[1].txt";
+        const string other = "file1.txt";
+        string selectedPath = Path.Combine(module.WorkingDir, selected);
+        string otherPath = Path.Combine(module.WorkingDir, other);
+        File.WriteAllText(selectedPath, "baseline");
+        File.WriteAllText(otherPath, "baseline");
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("add", gitOptions: "--literal-pathspecs")
+        {
+            "--", selected.Quote(), other.Quote(),
+        }).Should().BeTrue();
+        module.GitExecutable.RunCommand("commit --quiet -m initial").Should().BeTrue();
+        File.WriteAllText(selectedPath, "selected change");
+        File.WriteAllText(otherPath, "other change");
+        using FormStash form = new(new GitUICommands(_serviceContainer, module));
+        try
+        {
+            form.Show();
+            await WaitUntilAsync(() => !form.Loading.IsVisible && form.Stashed.GitItemStatuses.Count == 2);
+            form.Stashed.SelectedGitItem = form.Stashed.GitItemStatuses.Single(item => item.Name == selected);
+            await WaitUntilAsync(() => form.StashSelectedFiles.IsEnabled && form.Stashed.SelectedGitItems.Select(item => item.Name).SequenceEqual([selected]));
+
+            form.StashSelectedFiles.IsEnabled.Should().BeTrue();
+            form.StashSelectedFiles.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            File.ReadAllText(selectedPath).Should().Be("baseline");
+            File.ReadAllText(otherPath).Should().Be("other change");
+            module.GitExecutable.GetOutput("stash show --name-only -z")
+                .Split('\0', StringSplitOptions.RemoveEmptyEntries).Should().Equal(selected);
+        }
+        finally
+        {
+            form.Close();
+            using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+            await ThreadHelper.JoinPendingOperationsAsync(deadline.Token);
+        }
+    }
+
+    [AvaloniaTest]
     public async Task FormStash_manage_mode_should_select_and_display_the_latest_stash()
     {
         (IGitUICommands commands, IGitModule module) = CreateCommands();
-        GitStash stash = new(0, "saved work");
         GitItemStatus item = new("saved.txt") { IsTracked = true };
-        module.GetStashes(false).Returns([stash]);
-        module.GetStashDiffFiles(stash.Name).Returns([item]);
-        module.RevParse(stash.Name + "^").Returns(StashParentId);
-        module.RevParse(stash.Name).Returns(StashId);
+        module.GitExecutable.Returns(_ => CreateStashExecutable($"stash@{{0}}\0{StashId}\0saved work"));
+        module.GetStashDiffFiles(StashId.ToString()).Returns([item]);
+        module.RevParse($"{StashId}^").Returns(StashParentId);
 
         FormStash form = new(commands) { ManageStashes = true };
         form.Show();
@@ -266,6 +455,125 @@ public sealed class StashTests
         form.Apply.IsEnabled.Should().BeTrue();
         form.View.TextEditor.Text.Should().Contain("diff --git");
         form.Close();
+    }
+
+    [AvaloniaTest]
+    [TestCase("apply after another stash is added")]
+    [TestCase("drop after another stash is added")]
+    [TestCase("drop while the selected stash is still current")]
+    [TestCase("open after another stash is added")]
+    [TestCase("open after the selected stash is removed")]
+    [TestCase("open through the current ordinal")]
+    public async Task FormStash_should_use_the_object_that_was_displayed(string action)
+    {
+        using AppSettingsTestScope settings = new();
+        using TranslationTestScope translation = new("");
+        AppSettings.CloseProcessDialog = true;
+        AppSettings.DontConfirmStashDrop.Value = false;
+        GitModule module = new(_serviceContainer.GetRequiredService<IGitExecutorProvider>(), _workingDirectory);
+        module.GitExecutable.RunCommand("init --quiet -b main").Should().BeTrue();
+        module.SetSetting("user.name", "Avalonia Test");
+        module.SetSetting("user.email", "avalonia@example.com");
+        string fileName = Path.Join(module.WorkingDir, "tracked.txt");
+        File.WriteAllText(fileName, "baseline\n");
+        module.GitExecutable.RunCommand("add -- tracked.txt").Should().BeTrue();
+        module.GitExecutable.RunCommand("commit --quiet -m initial").Should().BeTrue();
+        ObjectId selected = Push("selected change");
+        ObjectId newest = default;
+
+        bool opensSelectedStash = action.StartsWith("open", StringComparison.Ordinal);
+        bool selectedStashWasRemoved = action == "open after the selected stash is removed";
+        if (opensSelectedStash)
+        {
+            newest = Push("newer change");
+            if (selectedStashWasRemoved)
+            {
+                module.GitExecutable.RunCommand("stash drop stash@{1}").Should().BeTrue();
+            }
+        }
+
+        using UpstreamTaskDialogObserver confirmation = new(window =>
+        {
+            if (action == "drop after another stash is added")
+            {
+                newest = Push("newer change");
+            }
+
+            UpstreamTaskDialogObserver.Click(window, "Yes");
+        });
+        string? initialStash = action switch
+        {
+            "open through the current ordinal" => "refs/stash@{1}",
+            _ when opensSelectedStash => selected.ToString(),
+            _ => null,
+        };
+        using FormStash form = new(new GitUICommands(_serviceContainer, module), initialStash)
+        {
+            ManageStashes = true,
+        };
+        try
+        {
+            form.Show();
+            if (opensSelectedStash)
+            {
+                await WaitUntilAsync(() => !form.Loading.IsVisible && form.Stashes.SelectedIndex >= 0);
+                form.Stashes.SelectedIndex.Should().Be(selectedStashWasRemoved ? 0 : 2);
+                if (selectedStashWasRemoved)
+                {
+                    form.Apply.IsEnabled.Should().BeFalse();
+                    form.Clear.IsEnabled.Should().BeFalse();
+                }
+                else
+                {
+                    form.StashMessage.Text.Should().Contain("selected change");
+                }
+
+                module.RevParse("refs/stash@{0}").Should().Be(newest);
+                return;
+            }
+
+            await WaitUntilAsync(() => !form.Loading.IsVisible && form.Stashes.SelectedIndex == 1);
+            form.StashMessage.Text.Should().Contain("selected change");
+
+            if (action == "apply after another stash is added")
+            {
+                newest = Push("newer change");
+                form.Apply.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+                File.ReadAllText(fileName).TrimEnd().Should().Be("selected change");
+                confirmation.Count.Should().Be(0);
+            }
+            else
+            {
+                form.Clear.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                confirmation.Count.Should().Be(1);
+                confirmation.Failure.Should().BeNull();
+            }
+
+            if (action == "drop while the selected stash is still current")
+            {
+                module.GetStashes().Should().BeEmpty();
+            }
+            else
+            {
+                module.GetStashes().Should().HaveCount(2);
+                module.RevParse("refs/stash@{0}").Should().Be(newest);
+                module.RevParse("refs/stash@{1}").Should().Be(selected);
+            }
+        }
+        finally
+        {
+            form.Close();
+            using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+            await ThreadHelper.JoinPendingOperationsAsync(deadline.Token);
+        }
+
+        ObjectId Push(string text)
+        {
+            File.WriteAllText(fileName, text + "\n");
+            module.GitExecutable.RunCommand($"stash push -m \"{text}\"").Should().BeTrue();
+            return module.RevParse("refs/stash");
+        }
     }
 
     [AvaloniaTest]
@@ -352,6 +660,7 @@ public sealed class StashTests
         IGitModule module = Substitute.For<IGitModule>();
         module.WorkingDir.Returns(Path.GetTempPath());
         module.FilesEncoding.Returns(Encoding.UTF8);
+        module.GitExecutable.Returns(_ => CreateStashExecutable());
         module.GetSingleDiffAsync(
                 Arg.Any<ObjectId>(),
                 Arg.Any<ObjectId>(),
@@ -377,7 +686,15 @@ public sealed class StashTests
 
         IGitUICommands commands = Substitute.For<IGitUICommands>();
         commands.Module.Returns(module);
+        commands.GetService(typeof(IHotkeySettingsLoader)).Returns(Substitute.For<IHotkeySettingsLoader>());
         return (commands, module);
+    }
+
+    private static MockExecutable CreateStashExecutable(string output = "")
+    {
+        MockExecutable executable = new();
+        _ = executable.StageOutput(StashSelection.ListArguments, output);
+        return executable;
     }
 
     private static async Task WaitUntilAsync(Func<bool> condition)

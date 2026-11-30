@@ -1,5 +1,8 @@
 using System.ComponentModel.Design;
+using System.Diagnostics;
+using System.Net;
 using System.Reflection;
+using System.Text;
 using Avalonia.Controls;
 using Avalonia.Headless.NUnit;
 using Avalonia.Interactivity;
@@ -58,6 +61,23 @@ public sealed class FormUpdatesTests
     }
 
     [AvaloniaTest]
+    public void Update_dialog_should_link_only_the_exact_required_runtime_version()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Ignore("The required .NET Desktop Runtime link is Windows-only.");
+        }
+
+        FormUpdates form = CreateForm(new Version(98, 0), _ => Task.FromResult(string.Empty));
+        FormUpdates.TestAccessor accessor = form.GetTestAccessor();
+        accessor.DisplayNetRuntimeLink(accessor.linkRequiredNetRuntime.Text!, new Version(99, 2, 3));
+
+        accessor.linkRequiredNetRuntime.Text.Should().Be("Required: .NET 99.2 Desktop Runtime 99.2.3 or later 99.x");
+        HyperlinkButton link = accessor.linkRequiredNetRuntime.FindControl<HyperlinkButton>("linkLabel")!;
+        link.Content.Should().Be("99.2.3");
+    }
+
+    [AvaloniaTest]
     public void Update_dialog_should_preserve_existing_translation_keys()
     {
         ITranslation translation = Substitute.For<ITranslation>();
@@ -84,6 +104,73 @@ public sealed class FormUpdatesTests
         CanInstall(isWindows: true, isPortable: true).Should().BeFalse();
         CanInstall(isWindows: false, isPortable: false).Should().BeFalse();
         CanInstall(isWindows: false, isPortable: true).Should().BeFalse();
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Installer_handoff_should_close_the_download_and_honor_cancellation(bool cancelAfterDownload)
+    {
+        string fileName = $"GitExtensions-test-{Guid.NewGuid():N}.msi";
+        Uri updateUri = new($"https://updates.example.invalid/{fileName}");
+        string legacyPath = Path.Combine(Path.GetTempPath(), fileName);
+        const string payload = "completed test installer";
+        const string previousDownload = "an earlier download";
+        File.WriteAllText(legacyPath, previousDownload);
+
+        using CancellationTokenSource cancellation = new();
+        byte[] content = Encoding.UTF8.GetBytes(payload);
+        using MemoryStream source = cancelAfterDownload ? new CancelWhenClosedStream(content, cancellation) : new MemoryStream(content);
+        using HttpClient client = new(new InstallerResponseHandler(source));
+        string? openedPath = null;
+        try
+        {
+            Func<Task> install = () => FormUpdates.DownloadAndInstallUpdateAsync(client, updateUri, StartInstaller, cancellation.Token);
+            if (cancelAfterDownload)
+            {
+                await install.Should().ThrowAsync<OperationCanceledException>();
+                openedPath.Should().BeNull();
+            }
+            else
+            {
+                await install();
+                openedPath.Should().NotBeNull();
+            }
+
+            File.ReadAllText(legacyPath).Should().Be(previousDownload);
+            if (cancelAfterDownload)
+            {
+                Directory.EnumerateDirectories(Path.GetTempPath(), "gitextensions-open-*")
+                    .Should().NotContain(directory => File.Exists(Path.Join(directory, fileName)));
+            }
+        }
+        finally
+        {
+            File.Delete(legacyPath);
+            if (openedPath is not null)
+            {
+                File.Delete(openedPath);
+                if (Path.GetDirectoryName(openedPath) is string directory
+                    && Path.GetFileName(directory).StartsWith("gitextensions-open-", StringComparison.Ordinal))
+                {
+                    Directory.Delete(directory);
+                }
+            }
+        }
+
+        void StartInstaller(ProcessStartInfo startInfo)
+        {
+            Path.GetFileName(startInfo.FileName).Should().Be("msiexec.exe");
+            openedPath = startInfo.ArgumentList[1];
+            startInfo.ArgumentList.Should().Equal("/i", openedPath, "/qb", "LAUNCH=1");
+            Path.GetFileName(openedPath).Should().Be(fileName);
+            if (!cancelAfterDownload)
+            {
+                using FileStream installer = File.OpenRead(openedPath);
+                using StreamReader reader = new(installer);
+                reader.ReadToEnd().Should().Be(payload);
+            }
+        }
     }
 
     [AvaloniaTest]
@@ -166,5 +253,34 @@ public sealed class FormUpdatesTests
         GitCommands.ServiceContainerRegistry.RegisterServices(services);
         GitUI.ServiceContainerRegistry.RegisterServices(services);
         return services;
+    }
+
+    private sealed class InstallerResponseHandler(Stream installer) : HttpMessageHandler
+    {
+        protected override Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken cancellationToken)
+            => Task.FromResult(new HttpResponseMessage(HttpStatusCode.OK) { Content = new InstallerContent(installer) });
+    }
+
+    private sealed class InstallerContent : StreamContent
+    {
+        private readonly Stream _installer;
+
+        public InstallerContent(Stream installer)
+            : base(installer)
+        {
+            _installer = installer;
+        }
+
+        protected override Task<Stream> CreateContentReadStreamAsync(CancellationToken cancellationToken)
+            => Task.FromResult(_installer);
+    }
+
+    private sealed class CancelWhenClosedStream(byte[] content, CancellationTokenSource cancellation) : MemoryStream(content)
+    {
+        public override async ValueTask DisposeAsync()
+        {
+            await cancellation.CancelAsync();
+            await base.DisposeAsync();
+        }
     }
 }

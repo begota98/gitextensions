@@ -1,14 +1,28 @@
 using System.Drawing;
+using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text;
 using System.Xml.Serialization;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
 using Avalonia.Input;
 using Avalonia.Input.Raw;
+using Avalonia.Media;
+using Avalonia.Styling;
 using Avalonia.Threading;
+using GitExtensions.Plugins.GitImpact;
+using GitExtUtils.GitUI.Theming;
 using GitUI;
+using GitUI.CommandsDialogs;
+using GitUI.CommandsDialogs.BrowseDialog;
+using GitUI.CommandsDialogs.CommitDialog;
+using GitUI.Compat;
+using GitUI.Theming;
 using ResourceManager;
+using ColorHelper = GitExtUtils.GitUI.Theming.ColorHelper;
+using DrawingColor = System.Drawing.Color;
 
 namespace GitExtensionsTests;
 
@@ -16,6 +30,309 @@ namespace GitExtensionsTests;
 [NonParallelizable]
 public sealed class WindowAndDialogBaseTests
 {
+    [TestCase(typeof(FormBrowse), "OnFormClosed", typeof(GitExtensionsFormBase))]
+    [TestCase(typeof(FormCommit), "OnFormClosed", typeof(GitExtensionsFormBase))]
+    [TestCase(typeof(FormImpact), "OnFormClosed", typeof(GitExtensionsFormBase))]
+    [TestCase(typeof(FormBrowse), "OnFormClosing", typeof(GitExtensionsForm))]
+    [TestCase(typeof(FormSubmodules), "OnFormClosing", typeof(GitExtensionsForm))]
+    [TestCase(typeof(FormBrowse), "OnActivated", typeof(GitExtensionsFormBase))]
+    [TestCase(typeof(FormBrowse), "OnDeactivate", typeof(GitExtensionsFormBase))]
+    public void Source_form_hooks_should_override_the_original_lifecycle_names(Type formType, string hookName, Type baseType)
+    {
+        MethodInfo? hook = formType.GetMethod(hookName, BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly);
+
+        hook.Should().NotBeNull();
+        hook!.IsFamily.Should().BeTrue();
+        hook.GetBaseDefinition().DeclaringType.Should().Be(baseType);
+    }
+
+    [AvaloniaTest]
+    public async Task Dispose_should_release_an_owned_modal_even_if_closing_would_be_cancelled()
+    {
+        ShellTestWindow owner = new();
+        ShellTestWindow dialog = new();
+        try
+        {
+            int closingCalls = 0;
+            dialog.Closing += (_, e) =>
+            {
+                closingCalls++;
+                e.Cancel = true;
+            };
+            owner.Show();
+            Task<int> result = dialog.ShowDialog<int>(owner);
+
+            ((IDisposable)owner).Dispose();
+
+            owner.PlatformImpl.Should().BeNull();
+            dialog.PlatformImpl.Should().BeNull();
+            dialog.Owner.Should().BeNull();
+            dialog.IsDialog.Should().BeFalse();
+            closingCalls.Should().Be(0);
+            (await result.WaitAsync(TimeSpan.FromSeconds(5))).Should().Be(0);
+        }
+        finally
+        {
+            dialog.PlatformImpl?.Dispose();
+            owner.PlatformImpl?.Dispose();
+        }
+    }
+
+    [AvaloniaTest]
+    public void FormBrowse_preview_activation_should_not_require_repository_commands()
+    {
+        using AppSettingsTestScope settings = new();
+        using FormBrowse form = new();
+        try
+        {
+            form.Show();
+            form.Activate();
+            Dispatcher.UIThread.RunJobs();
+
+            form.IsActive.Should().BeTrue();
+            form.TryGetUICommands(out _).Should().BeFalse();
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    public void GitModuleForm_preview_constructor_should_require_preview_or_unit_test_mode(bool preview, bool unitTestMode)
+    {
+        const BindingFlags staticProperties = BindingFlags.Static | BindingFlags.Public | BindingFlags.NonPublic;
+        PropertyInfo designFlag = typeof(Design).GetProperty(nameof(Design.IsDesignMode), staticProperties)!;
+        bool previousUnitTestFlag = GitModuleForm.IsUnitTestActive;
+        bool previousDesignFlag = Design.IsDesignMode;
+        try
+        {
+            GitModuleForm.IsUnitTestActive = unitTestMode;
+            designFlag.SetValue(null, preview);
+            if (preview || unitTestMode)
+            {
+                using FormInit form = new();
+                form.FindControl<Button>("Init").Should().NotBeNull();
+            }
+            else
+            {
+                Action openPreviewConstructor = () =>
+                {
+                    using FormInit form = new();
+                };
+                openPreviewConstructor.Should().Throw<InvalidOperationException>()
+                    .WithMessage("This constructor is only to be called by the Avalonia previewer, and the translation unit tests.");
+
+                using FormUpdates updates = new(new Version(1, 0));
+                updates.FindControl<Button>("btnUpdateNow").Should().NotBeNull("an explicit runtime constructor can choose to run without a module");
+            }
+        }
+        finally
+        {
+            designFlag.SetValue(null, previousDesignFlag);
+            GitModuleForm.IsUnitTestActive = previousUnitTestFlag;
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase("", "_Create branch")]
+    [TestCase("German", "Branch _erstellen")]
+    public void TranslateItem_should_apply_the_current_catalog_to_the_requested_native_control(string language, string expected)
+    {
+        const string source = "_Create branch";
+        using TranslationTestScope translationScope = new(language);
+        using SingleItemTranslationForm form = new();
+        Button translated = new() { Content = source };
+        Button untouched = new() { Content = source };
+        form.Content = new StackPanel { Children = { translated, untouched } };
+
+        form.TranslateCreatedItem("cmdOk", translated);
+
+        translated.Content.Should().Be(expected);
+        untouched.Content.Should().Be(source);
+    }
+
+    [AvaloniaTest]
+    [TestCase("flow", false)]
+    [TestCase("grid", false)]
+    [TestCase("border", true)]
+    [TestCase("template", true)]
+    public void GitExtensionsDialog_should_draw_the_source_footer_chrome(string panelKind, bool dark)
+    {
+        using GitExtensionsDialog dialog = panelKind switch
+        {
+            "flow" => new FormInit(),
+            "grid" => new FormCreateBranch(),
+            "template" => new FormCommitTemplateSettings(),
+            _ => new FormCheckoutRevision(),
+        };
+        Control? main = dialog.FindControl<Control>("MainPanel");
+        Control footer = dialog.FindControl<Control>("ControlsPanel")!;
+        Avalonia.Application application = Avalonia.Application.Current!;
+        ThemeVariant variant = dark ? ThemeVariant.Dark : ThemeVariant.Light;
+        bool hadResources = application.Resources.ThemeDictionaries.TryGetValue(variant, out IThemeVariantProvider? previousResources);
+        ThemeSettings previousSettings = ThemeModule.Settings;
+        Theme invariant = new ThemeRepository().GetInvariantTheme();
+        DrawingColor panelColor = dark ? DrawingColor.FromArgb(22, 31, 39) : DrawingColor.FromArgb(237, 244, 249);
+        DrawingColor controlLight = dark ? DrawingColor.FromArgb(54, 68, 85) : DrawingColor.FromArgb(195, 208, 218);
+        Theme theme = new(
+            new Dictionary<AppColor, DrawingColor> { [AppColor.PanelBackground] = panelColor },
+            new Dictionary<KnownColor, DrawingColor> { [KnownColor.ControlLight] = controlLight },
+            new ThemeId("dialog-chrome-test"));
+        try
+        {
+            application.Resources.ThemeDictionaries[variant] = new ResourceDictionary();
+            dialog.RequestedThemeVariant = variant;
+            ThemeSettings settings = new(theme, invariant, ThemeVariations.None, useSystemVisualStyle: false);
+            AvaloniaThemeResources.Apply(application, settings);
+            dialog.Show();
+            Dispatcher.UIThread.RunJobs();
+
+            using AwesomeAssertions.Execution.AssertionScope assertions = new();
+            main.Should().NotBeNull("the source main panel retains its original identity");
+            GetBackground(main).Should().Be(AvaloniaThemeResources.ToMediaColor(panelColor));
+            GetBackground(footer).Should().Be(AvaloniaThemeResources.ToMediaColor(controlLight.MakeDarkerBy(-0.04)));
+            Border? divider = AdornerLayer.GetAdorner(footer) as Border;
+            divider.Should().NotBeNull("the source draws a line at the top of the footer");
+            if (divider is not null)
+            {
+                divider.IsHitTestVisible.Should().BeFalse();
+                divider.Bounds.Height.Should().Be(1);
+                divider.Bounds.Width.Should().Be(footer.Bounds.Width);
+                Avalonia.VisualExtensions.TranslatePoint(divider, default, dialog).Should()
+                    .Be(Avalonia.VisualExtensions.TranslatePoint(footer, default, dialog));
+                GetBackground(divider).Should().Be(AvaloniaThemeResources.ToMediaColor(controlLight.MakeDarkerBy(0.04)));
+
+                if (panelKind == "grid")
+                {
+                    DrawingColor changedPanel = DrawingColor.FromArgb(249, 237, 220);
+                    DrawingColor changedLight = DrawingColor.FromArgb(224, 196, 170);
+                    Theme changedTheme = new(
+                        new Dictionary<AppColor, DrawingColor> { [AppColor.PanelBackground] = changedPanel },
+                        new Dictionary<KnownColor, DrawingColor> { [KnownColor.ControlLight] = changedLight },
+                        new ThemeId("dialog-chrome-updated-test"));
+                    AvaloniaThemeResources.Apply(application, new ThemeSettings(changedTheme, invariant, ThemeVariations.None, useSystemVisualStyle: false));
+                    Dispatcher.UIThread.RunJobs();
+                    GetBackground(main).Should().Be(AvaloniaThemeResources.ToMediaColor(changedPanel));
+                    GetBackground(footer).Should().Be(AvaloniaThemeResources.ToMediaColor(changedLight.MakeDarkerBy(-0.04)));
+                    GetBackground(divider).Should().Be(AvaloniaThemeResources.ToMediaColor(changedLight.MakeDarkerBy(0.04)));
+                }
+            }
+        }
+        finally
+        {
+            dialog.Close();
+            if (hadResources)
+            {
+                application.Resources.ThemeDictionaries[variant] = previousResources!;
+            }
+            else
+            {
+                application.Resources.ThemeDictionaries.Remove(variant);
+            }
+
+            ColorHelper.ThemeSettings = previousSettings;
+        }
+
+        static Avalonia.Media.Color? GetBackground(Control? control)
+        {
+            IBrush? brush = control switch
+            {
+                Panel panel => panel.Background,
+                Border border => border.Background,
+                Decorator { Child: Panel content } => content.Background,
+                _ => null,
+            };
+            return (brush as ISolidColorBrush)?.Color;
+        }
+    }
+
+    [AvaloniaTest]
+    public void InitializeComplete_should_reject_a_second_runtime_call()
+    {
+        using InitializationProbeForm form = new(initialize: true);
+
+        Action completeAgain = form.Complete;
+
+        completeAgain.Should().Throw<InvalidOperationException>().WithMessage("InitializeComplete already called.");
+    }
+
+    [AvaloniaTest]
+    public void InitializeComplete_should_reject_a_second_control_runtime_call()
+    {
+        InitializationProbeControl control = new(initialize: true);
+        using IDisposable lifetime = control;
+        Action completeAgain = control.Complete;
+
+        completeAgain.Should().Throw<InvalidOperationException>().WithMessage("InitializeComplete already called.");
+    }
+
+    [AvaloniaTest]
+    public void GitExtensionsFormBase_should_require_initialization_before_opening()
+    {
+        using InitializationProbeForm form = new(initialize: false);
+        try
+        {
+            Action show = () => form.Show();
+
+            show.Should().Throw<Exception>().WithMessage("*InitializationProbeForm must call InitializeComplete*");
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void TranslatedControl_should_require_initialization_before_loading()
+    {
+        InitializationProbeControl control = new(initialize: false);
+        using IDisposable lifetime = control;
+        Window window = new() { Content = control };
+        try
+        {
+            Action show = () =>
+            {
+                window.Show();
+                Dispatcher.UIThread.RunJobs();
+            };
+
+            show.Should().Throw<Exception>().WithMessage("*InitializationProbeControl must call InitializeComplete*");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void TranslatedControl_should_call_runtime_load_after_loaded_on_each_attachment()
+    {
+        InitializationProbeControl control = new(initialize: true);
+        using IDisposable lifetime = control;
+        Window window = new() { Content = control };
+        control.Loaded += (_, _) => control.Events.Add("Loaded");
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            control.Events.Should().Equal("Loaded", "Runtime load");
+
+            window.Content = null;
+            Dispatcher.UIThread.RunJobs();
+            window.Content = control;
+            Dispatcher.UIThread.RunJobs();
+            control.Events.Should().Equal("Loaded", "Runtime load", "Loaded", "Runtime load");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
     [TestCase(500, 500)]
     [TestCase(50, 50)]
     public void FitWindowOnScreen_should_keep_a_window_with_the_required_screen_presence(int width, int height)
@@ -96,7 +413,7 @@ public sealed class WindowAndDialogBaseTests
         GitExtensionsForm.GitExtensionsFormTestAccessor accessor = form.GetGitExtensionsFormTestAccessor();
         accessor.WindowPositionManager = manager;
         accessor.GetScreensWorkingArea = () => [new Rectangle(0, 0, 1920, 1080)];
-        accessor.SupportsProgrammaticPositioning = () => true;
+        GetProgrammaticPositioning(form) = () => true;
 
         form.InvokeRestorePosition();
 
@@ -141,7 +458,7 @@ public sealed class WindowAndDialogBaseTests
         GitExtensionsForm.GitExtensionsFormTestAccessor accessor = form.GetGitExtensionsFormTestAccessor();
         accessor.WindowPositionManager = new RecordingPositionManager(position);
         accessor.GetScreensWorkingArea = () => [new Rectangle(0, 0, 1920, 1080)];
-        accessor.SupportsProgrammaticPositioning = () => false;
+        GetProgrammaticPositioning(form) = () => false;
 
         form.InvokeRestorePosition();
 
@@ -348,11 +665,15 @@ public sealed class WindowAndDialogBaseTests
         }
     }
 
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_supportsProgrammaticPositioning")]
+    private static extern ref Func<bool> GetProgrammaticPositioning(GitExtensionsForm form);
+
     private sealed class MockForm : GitExtensionsForm
     {
         public MockForm(bool enablePositionRestore)
             : base(enablePositionRestore)
         {
+            InitializeComplete();
         }
 
         public void InvokeRestorePosition()
@@ -372,8 +693,58 @@ public sealed class WindowAndDialogBaseTests
             => SaveCount++;
     }
 
+    private sealed class InitializationProbeForm : GitExtensionsFormBase
+    {
+        public InitializationProbeForm(bool initialize)
+        {
+            if (initialize)
+            {
+                InitializeComplete();
+            }
+        }
+
+        public void Complete() => InitializeComplete();
+    }
+
+    private sealed class InitializationProbeControl : TranslatedControl
+    {
+        public InitializationProbeControl(bool initialize)
+        {
+            if (initialize)
+            {
+                InitializeComplete();
+            }
+        }
+
+        public List<string> Events { get; } = [];
+
+        public void Complete() => InitializeComplete();
+
+        protected override void OnRuntimeLoad()
+        {
+            base.OnRuntimeLoad();
+            Events.Add("Runtime load");
+        }
+    }
+
+    private sealed class SingleItemTranslationForm : GitExtensionsFormBase
+    {
+        public SingleItemTranslationForm()
+        {
+            Name = nameof(FormCreateBranch);
+            InitializeComplete();
+        }
+
+        public void TranslateCreatedItem(string itemName, object item) => TranslateItem(itemName, item);
+    }
+
     private sealed class ModalForm : GitExtensionsFormBase
     {
+        public ModalForm()
+        {
+            InitializeComplete();
+        }
+
         public WindowBase? OwnerObservedOnOpen { get; private set; }
 
         protected override void OnOpened(EventArgs e)
@@ -385,6 +756,11 @@ public sealed class WindowAndDialogBaseTests
 
     private sealed class LifecycleForm : GitExtensionsFormBase
     {
+        public LifecycleForm()
+        {
+            InitializeComplete();
+        }
+
         public List<string> Events { get; } = [];
 
         protected override void OnLoad(EventArgs e)
@@ -399,6 +775,11 @@ public sealed class WindowAndDialogBaseTests
 
     private sealed class ConfirmingForm : GitExtensionsFormBase
     {
+        public ConfirmingForm()
+        {
+            InitializeComplete();
+        }
+
         public bool AllowClose { get; set; }
 
         protected override void OnClosing(WindowClosingEventArgs e)

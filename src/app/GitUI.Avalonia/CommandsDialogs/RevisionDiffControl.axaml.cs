@@ -35,7 +35,6 @@ public partial class RevisionDiffControl : GitModuleControl, IRevisionGridFileUp
     private int? _toBeSelectedItemLine;
     private bool _isImplicitListSelection;
     private bool _updatingDiffs;
-    private bool _nestedViewerRuntimeStateApplied;
 
     public RevisionDiffControl()
     {
@@ -54,11 +53,45 @@ public partial class RevisionDiffControl : GitModuleControl, IRevisionGridFileUp
         DiffText.TopScrollReached += FileViewer_TopScrollReached;
         DiffText.BottomScrollReached += FileViewer_BottomScrollReached;
         BlameControl.HideCommitInfo();
+        bool nestedViewerRuntimeStateApplied = false;
         AttachedToVisualTree += (_, _) => InitializeNestedViewerRuntimeState();
         LayoutUpdated += (_, _) => InitializeNestedViewerRuntimeState();
 
         InitializeComplete();
         HotkeysEnabled = true;
+
+        void InitializeNestedViewerRuntimeState()
+        {
+            if (nestedViewerRuntimeStateApplied || !IsEffectivelyVisible || !TryGetUICommandsDirect(out _))
+            {
+                return;
+            }
+
+            // WinForms loads the nested editors when this tab page loads, including its hidden
+            // blame pane. Avalonia can keep the tab detached until selected, so pass the owning
+            // commands source at that boundary rather than when the Browse form is constructed.
+            IGitUICommandsSource source = UICommandsSource;
+            if (!DiffText.TryGetUICommandsDirect(out _))
+            {
+                DiffText.UICommandsSource = source;
+            }
+
+            if (!BlameControl.TryGetUICommandsDirect(out _))
+            {
+                BlameControl.UICommandsSource = source;
+            }
+
+            DiffText.InitializeRuntimeState();
+            if (IsFileTreeMode)
+            {
+                // The file-tree page loads both hidden blame editors with its diff viewer;
+                // the ordinary Diff page leaves its blame pane in the pre-load state.
+                BlameControl.InitializeNestedViewerRuntimeState();
+            }
+
+            OnRuntimeLoad();
+            nestedViewerRuntimeStateApplied = true;
+        }
     }
 
     private void FileViewer_TopScrollReached(object? sender, EventArgs e)
@@ -71,39 +104,6 @@ public partial class RevisionDiffControl : GitModuleControl, IRevisionGridFileUp
     {
         DiffFiles.SelectNextVisibleItem();
         DiffText.ScrollToTop();
-    }
-
-    private void InitializeNestedViewerRuntimeState()
-    {
-        if (_nestedViewerRuntimeStateApplied || !IsEffectivelyVisible || !TryGetUICommandsDirect(out _))
-        {
-            return;
-        }
-
-        // WinForms loads the nested editors when this tab page loads, including its hidden
-        // blame pane. Avalonia can keep the tab detached until selected, so pass the owning
-        // commands source at that boundary rather than when the Browse form is constructed.
-        IGitUICommandsSource source = UICommandsSource;
-        if (!DiffText.TryGetUICommandsDirect(out _))
-        {
-            DiffText.UICommandsSource = source;
-        }
-
-        if (!BlameControl.TryGetUICommandsDirect(out _))
-        {
-            BlameControl.UICommandsSource = source;
-        }
-
-        DiffText.InitializeRuntimeState();
-        if (IsFileTreeMode)
-        {
-            // The file-tree page loads both hidden blame editors with its diff viewer;
-            // the ordinary Diff page leaves its blame pane in the pre-load state.
-            BlameControl.InitializeNestedViewerRuntimeState();
-        }
-
-        OnRuntimeLoad();
-        _nestedViewerRuntimeStateApplied = true;
     }
 
     public void RepositoryChanged() => DiffFiles.RepositoryChanged();
@@ -559,15 +559,30 @@ public partial class RevisionDiffControl : GitModuleControl, IRevisionGridFileUp
             BlameControl.Focus();
         }
 
-        GitRevision revision = selectedItem.SecondRevision.IsArtificial
-            ? _revisionGridInfo!.GetActualRevision(_revisionGridInfo.CurrentCheckout)!
-            : selectedItem.SecondRevision;
+        GitRevision? rev;
+        if (!selectedItem.SecondRevision.IsArtificial)
+        {
+            rev = selectedItem.SecondRevision;
+        }
+        else if (_revisionGridInfo?.CurrentCheckout.IsZero is false)
+        {
+            rev = _revisionGridInfo.GetActualRevision(_revisionGridInfo.CurrentCheckout);
+        }
+        else
+        {
+            // There is no commit to blame yet (e.g. a repository without commits), git would fail
+            await ShowSelectedFileDiffAsync(ensureNoSwitchToFilter, line);
+            return;
+        }
+
         Encoding encoding = DiffText.Encoding ?? Module.FilesEncoding;
         await BlameControl.LoadBlameAsync(
-            revision,
+            rev!,
+            children: null,
             selectedItem.Item.Name,
             _revisionGridInfo,
             this,
+            controlToMask: null,
             encoding,
             line,
             cancellationTokenSequence: _viewChangesSequence,
@@ -843,10 +858,5 @@ public partial class RevisionDiffControl : GitModuleControl, IRevisionGridFileUp
         public FileStatusList DiffFiles => _control.DiffFiles;
         public Editor.FileViewer DiffText => _control.DiffText;
         public Grid DiffSplitContainer => _control.DiffSplitContainer;
-        public Blame.BlameControl BlameControl => _control.BlameControl;
-        public TaskManager TaskManager => _control._taskManager;
-
-        public void ShowSelectedFile(bool ensureNoSwitchToFilter = false, int? line = null)
-            => _control.ShowSelectedFile(ensureNoSwitchToFilter, line);
     }
 }

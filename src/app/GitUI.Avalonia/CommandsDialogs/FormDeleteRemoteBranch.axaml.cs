@@ -3,7 +3,9 @@ using GitCommands;
 using GitCommands.Git;
 using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
+using GitExtUtils;
 using GitUI.HelperDialogs;
+using GitUI.Infrastructure;
 using GitUI.ScriptsEngine;
 using Microsoft;
 using ResourceManager;
@@ -57,16 +59,36 @@ public sealed partial class FormDeleteRemoteBranch : GitExtensionsDialog
     {
         base.OnRuntimeLoad(e);
 
-        Branches.BranchesToSelect = Module.GetRefs(RefsFilter.Remotes).ToList();
+        IReadOnlyList<string> remotes = Module.GetRemoteNames();
+        IReadOnlyList<IGitRef> remoteBranches = Module.GetRefs(RefsFilter.Remotes);
+
+        // The shared parser stops at the first slash. Resolve namespaced Git remotes before displaying tracking candidates.
+        Branches.BranchesToSelect = remotes.Any(remote => remote.Contains('/'))
+            ? [.. remoteBranches.Select(branch =>
+            {
+                string[] owners = remotes
+                    .Where(remote => branch.CompleteName.StartsWith($"{GitRefName.RefsRemotesPrefix}{remote}/", StringComparison.Ordinal))
+                    .Take(2)
+                    .ToArray();
+                return owners.Length switch
+                {
+                    1 when owners[0] != branch.Remote => new GitRef(Module, branch.ObjectId, branch.CompleteName, owners[0]),
+                    2 => new GitRef(Module, branch.ObjectId, branch.CompleteName),
+                    _ => branch,
+                };
+            })]
+            : [.. remoteBranches];
 
         if (_defaultRemoteBranch is not null)
         {
             Branches.SetSelectedText(_defaultRemoteBranch);
         }
+    }
 
-        // WinForms raised the tracking-candidate refresh and initial focus from OnShown; Avalonia
-        // folds them into the load event.
+    protected override void OnShown(EventArgs e)
+    {
         CheckDeleteTrackingAllowed();
+        base.OnShown(e);
         Branches.Focus();
     }
 
@@ -124,6 +146,17 @@ public sealed partial class FormDeleteRemoteBranch : GitExtensionsDialog
 
         List<IGitRef> selectedBranches = GetSelectedRemotRefs();
 
+        // Overlapping configured namespaces can name two different branches with the same local ref.
+        if (selectedBranches.FirstOrDefault(branch => string.IsNullOrEmpty(branch.Remote)) is { } ambiguousBranch)
+        {
+            MessageBoxes.Show(this,
+                              $"Git cannot identify a single remote for '{ambiguousBranch.Name}'.",
+                              _deleteRemoteBranchesCaption.Text,
+                              WinFormsShims.MessageBoxButtons.OK,
+                              WinFormsShims.MessageBoxIcon.Error);
+            return;
+        }
+
         // wait for _mergedBranches to be filled
         _taskManager.JoinPendingOperations();
 
@@ -145,27 +178,46 @@ public sealed partial class FormDeleteRemoteBranch : GitExtensionsDialog
 
         foreach ((string remote, IEnumerable<IGitRef> branches) in selectedBranches.GroupBy(b => b.Remote))
         {
-            // Cross-platform constraint: PuTTY/Pageant key loading is Windows-only; OpenSSH owns
-            // portable authentication through FormRemoteProcess (see the platform matrix).
+            EnsurePageant(remote);
+
             bool success = ScriptsRunner.RunEventScripts(ScriptEvent.BeforePush, this);
             if (!success)
             {
                 return;
             }
 
-            IGitCommand cmd = Commands.DeleteRemoteBranches(remote, branches.Select(x => x.LocalName));
-            using FormRemoteProcess form = new(UICommands, cmd.Arguments)
+            // The selected tracking tip remains the expected remote tip even after a fetch.
+            GitArgumentBuilder args = new("push")
             {
-                Remote = remote
+                branches.Select(branch => $"--force-with-lease={GitRefName.RefsHeadsPrefix}{branch.LocalName}:{branch.ObjectId}"),
+                remote.Quote(),
+                branches.Select(branch => $":{GitRefName.RefsHeadsPrefix}{branch.LocalName}"),
+            };
+            bool remoteDeletionSucceeded = false;
+            using FormRemoteProcess form = new(UICommands, args)
+            {
+                Remote = remote,
+
+                // The Avalonia progress dialog can close before the command reports its exit status.
+                HandleOnExitCallback = (ref bool isError, FormProcess _) =>
+                {
+                    remoteDeletionSucceeded = !isError;
+                    return false;
+                }
             };
             form.ShowDialog(this);
 
-            if (!form.ErrorOccurred() && !Module.InTheMiddleOfAction())
+            if (remoteDeletionSucceeded && !form.ErrorOccurred() && !Module.InTheMiddleOfAction())
             {
                 ScriptsRunner.RunEventScripts(ScriptEvent.AfterPush, this);
                 if (DeleteLocalTrackingBranch.IsChecked == true)
                 {
-                    UICommands.StartDeleteBranchDialog(this, GetTrackingReferenceOfRemoteRefs(selectedBranches));
+                    // Only offer branches tracking the remote that this command successfully changed.
+                    string[] trackingBranches = GetTrackingReferenceOfRemoteRefs([.. branches]);
+                    if (trackingBranches.Length > 0)
+                    {
+                        UICommands.StartDeleteBranchDialog(this, trackingBranches);
+                    }
                 }
             }
         }
@@ -179,16 +231,12 @@ public sealed partial class FormDeleteRemoteBranch : GitExtensionsDialog
         Delete.IsEnabled = DeleteRemote.IsChecked == true;
     }
 
-    internal TestAccessor GetTestAccessor() => new(this);
-
-    internal readonly struct TestAccessor(FormDeleteRemoteBranch form)
+    private void EnsurePageant(string remote)
     {
-        public Avalonia.Controls.Button Delete => form.Delete;
-        public Avalonia.Controls.CheckBox DeleteRemote => form.DeleteRemote;
-        public Avalonia.Controls.CheckBox DeleteLocalTrackingBranch => form.DeleteLocalTrackingBranch;
-        public BranchComboBox Branches => form.Branches;
-        public string TrackingCandidateText => form._NO_TRANSLATE_labelLocalTrackingBranches.Text ?? string.Empty;
-
-        public void Load() => form.OnRuntimeLoad(EventArgs.Empty);
+        // Pageant is Windows-only. OpenSSH uses the native credential route on other platforms.
+        if (OperatingSystem.IsWindows() && GitSshHelpers.IsPlink)
+        {
+            PuttyHelpers.StartPageantIfConfigured(() => Module.GetPuttyKeyFileForRemote(remote));
+        }
     }
 }

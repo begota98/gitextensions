@@ -1,7 +1,8 @@
-﻿using System.Text;
+using System.Text;
 using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Platform.Storage;
+using Avalonia.Threading;
 using GitCommands;
 using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
@@ -13,7 +14,9 @@ using GitUI.Compat;
 using GitUI.UserControls;
 using GitUIPluginInterfaces;
 using Microsoft;
+using Microsoft.VisualStudio.Threading;
 using ResourceManager;
+using WinFormsShims = GitExtensions.Shims.WinForms;
 
 namespace GitUI.CommandsDialogs;
 
@@ -71,10 +74,18 @@ public sealed partial class FormFileHistory : GitModuleForm, IRevisionGridFileUp
         // browse dialog.
         FileName = fileName.RemoveQuotes().ToPosixPath();
         bool isSubmodule = GitModule.IsValidGitWorkingDir(_fullPathResolver.Resolve(FileName));
-        BlameTab.IsVisible = !isSubmodule;
-        toolStripBlameOptions.IsVisible = !isSubmodule;
-        loadBlameOnShowToolStripMenuItem.IsEnabled = !isSubmodule;
-        saveAsToolStripMenuItem.IsVisible = !isSubmodule;
+        if (isSubmodule)
+        {
+            tabControl1.RemoveIfExists(BlameTab);
+
+            // The generated Avalonia field retains the detached item for later visibility checks.
+            BlameTab.IsVisible = false;
+        }
+
+        bool blameTabExists = tabControl1.Items.Contains(BlameTab);
+        toolStripBlameOptions.IsVisible = blameTabExists;
+        loadBlameOnShowToolStripMenuItem.IsEnabled = blameTabExists;
+        saveAsToolStripMenuItem.IsVisible = blameTabExists;
         UpdateLoadMenuItems();
 
         if (filterByRevision && revision is not null)
@@ -82,7 +93,7 @@ public sealed partial class FormFileHistory : GitModuleForm, IRevisionGridFileUp
             ToolStripFilters.SetRevisionFilter(revision.Guid);
         }
 
-        tabControl1.SelectedItem = !isSubmodule && showBlame ? BlameTab : DiffTab;
+        tabControl1.SelectedItem = blameTabExists && showBlame ? BlameTab : DiffTab;
         InitializeComplete();
         Blame.ConfigureRepositoryHostPlugin(
             PluginRegistry.TryGetGitHosterForModule(Module));
@@ -198,7 +209,6 @@ public sealed partial class FormFileHistory : GitModuleForm, IRevisionGridFileUp
             Module,
             menus,
             isDiff: true,
-            delay: CustomDiffMergeToolProvider.FormBrowseToolDelay,
             _taskManager.JoinableTaskFactory,
             cancellationToken));
     }
@@ -219,6 +229,12 @@ public sealed partial class FormFileHistory : GitModuleForm, IRevisionGridFileUp
 
     private string? GetFileNameForRevision(GitRevision rev)
     {
+        // Git's name-only history lists files inside a directory. Keep the requested directory as the history target.
+        if (FileName.EndsWith('/'))
+        {
+            return null;
+        }
+
         ObjectId objectId = rev.IsArtificial ? RevisionGrid.CurrentCheckout : rev.ObjectId;
         return RevisionGrid.GetRevisionFileName(FileName, objectId);
     }
@@ -250,9 +266,12 @@ public sealed partial class FormFileHistory : GitModuleForm, IRevisionGridFileUp
         }
 
         GitRevision revision = selectedRevisions[0];
+        IReadOnlyList<ObjectId> children = RevisionGrid.GetRevisionChildren(revision.ObjectId);
         string fileName = GetFileNameForRevision(revision) ?? FileName;
         bool isFolder = fileName.EndsWith('/');
-        bool fileAvailable = !isFolder && (revision.IsArtificial
+
+        // The working-tree row reads disk. An index revision can still contain a file deleted from the working tree.
+        bool fileAvailable = !isFolder && (revision.ObjectId == ObjectId.WorkTreeId
             ? File.Exists(_fullPathResolver.Resolve(fileName))
             : !Module.GetFileBlobHash(fileName, revision.ObjectId).IsZero);
 
@@ -261,17 +280,54 @@ public sealed partial class FormFileHistory : GitModuleForm, IRevisionGridFileUp
         CommitInfoTabPage.Header = _commitInfoTabPageText
             + (isFolder || fileAvailable ? string.Empty : string.Format(_fileNotFound.Text, fileName.Quote()));
 
-        CommitInfoTabPage.IsVisible = !revision.IsArtificial;
+        object? selectedTab = tabControl1.SelectedItem;
 
-        // Note that artificial commits for object type tree (folder) will be handled here too,
-        // i.e. no tab at all is visible
-        DiffTab.IsVisible = fileAvailable;
-        ViewTab.IsVisible = !revision.IsArtificial && fileAvailable;
-        BlameTab.IsVisible = !revision.IsArtificial && fileAvailable && toolStripBlameOptions.IsVisible;
-
-        if (tabControl1.SelectedItem is TabItem selectedTab && !selectedTab.IsVisible)
+        // Avalonia updates selection as each tab is detached or inserted. Refresh the viewer for the final selection.
+        tabControl1.SelectionChanged -= TabControl1SelectedIndexChanged;
+        try
         {
-            tabControl1.SelectedItem = DiffTab.IsVisible ? DiffTab : CommitInfoTabPage;
+            if (revision.IsArtificial)
+            {
+                tabControl1.RemoveIfExists(CommitInfoTabPage);
+            }
+            else
+            {
+                tabControl1.InsertIfNotExists(0, CommitInfoTabPage);
+            }
+
+            if (!fileAvailable)
+            {
+                // Note that artificial commits for object type tree (folder) will be handled here too,
+                // i.e. no tab at all is visible
+                tabControl1.RemoveIfExists(DiffTab);
+            }
+            else
+            {
+                tabControl1.InsertIfNotExists(tabControl1.Items.IndexOf(CommitInfoTabPage) + 1, DiffTab);
+            }
+
+            if (revision.IsArtificial || !fileAvailable)
+            {
+                tabControl1.RemoveIfExists(ViewTab);
+                tabControl1.RemoveIfExists(BlameTab);
+            }
+            else
+            {
+                tabControl1.InsertIfNotExists(tabControl1.Items.IndexOf(DiffTab) + 1, ViewTab);
+                if (toolStripBlameOptions.IsVisible)
+                {
+                    tabControl1.InsertIfNotExists(tabControl1.Items.IndexOf(ViewTab) + 1, BlameTab);
+                }
+            }
+
+            TabItem? preferredTab = revision.IsArtificial
+                ? (fileAvailable ? DiffTab : null)
+                : CommitInfoTabPage;
+            tabControl1.SelectedItem = selectedTab is not null && tabControl1.Items.Contains(selectedTab) ? selectedTab : preferredTab;
+        }
+        finally
+        {
+            tabControl1.SelectionChanged += TabControl1SelectedIndexChanged;
         }
 
         Encoding encoding = Diff.Encoding ?? Module.FilesEncoding;
@@ -279,9 +335,11 @@ public sealed partial class FormFileHistory : GitModuleForm, IRevisionGridFileUp
         {
             TrackViewTask(Blame.LoadBlameAsync(
                 revision,
+                children,
                 fileName,
                 RevisionGrid,
                 this,
+                controlToMask: BlameTab,
                 encoding,
                 force: force,
                 cancellationTokenSequence: _viewChangesSequence,
@@ -302,7 +360,7 @@ public sealed partial class FormFileHistory : GitModuleForm, IRevisionGridFileUp
                 firstRev: selectedRevisions.Count > 1 ? selectedRevisions[^1] : null,
                 secondRev: revision,
                 file);
-            TrackViewTask(Diff.ViewChangesAsync(item, _viewChangesSequence.Next()));
+            TrackViewTask(Diff.ViewChangesAsync(item, _viewChangesSequence.Next(), defaultText: TranslatedStrings.NoChanges));
         }
         else if (ReferenceEquals(tabControl1.SelectedItem, CommitInfoTabPage))
         {
@@ -320,7 +378,16 @@ public sealed partial class FormFileHistory : GitModuleForm, IRevisionGridFileUp
     {
         if (ReferenceEquals(e.Source, tabControl1))
         {
-            UpdateSelectedFileViewers();
+            object? selectedTab = tabControl1.SelectedItem;
+
+            // Apply dynamic tab membership after Avalonia finishes changing the selected item.
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (IsVisible && ReferenceEquals(selectedTab, tabControl1.SelectedItem))
+                {
+                    UpdateSelectedFileViewers();
+                }
+            });
         }
     }
 
@@ -353,20 +420,30 @@ public sealed partial class FormFileHistory : GitModuleForm, IRevisionGridFileUp
         }
 
         string historicalFileName = GetFileNameForRevision(selectedRevision) ?? FileName;
+
         string? fullName = _fullPathResolver.Resolve(historicalFileName)?.ToNativePath();
         if (string.IsNullOrWhiteSpace(fullName))
         {
             return;
         }
 
-        string? initialDirectory = Path.GetDirectoryName(fullName);
-        string extension = Path.GetExtension(fullName);
-        if (!await PortalPickerGuard.IsAvailableAsync())
+        // Artificial workspace rows refer to disk. The shared blob reader can return an empty stream for a missing Git object.
+        bool isWorkTree = selectedRevision.ObjectId == ObjectId.WorkTreeId;
+        ObjectId blob = isWorkTree ? default : Module.GetFileBlobHash(historicalFileName, selectedRevision.ObjectId);
+        if (isWorkTree ? !File.Exists(fullName) : blob.IsZero)
         {
             return;
         }
 
-        IStorageFile? file = await PortalPickerGuard.SaveFilePickerAsync(StorageProvider, new FilePickerSaveOptions
+        string? initialDirectory = Path.GetDirectoryName(fullName);
+        string extension = Path.GetExtension(fullName);
+        IXdgDesktopPortal portal = UICommands.GetService(typeof(IXdgDesktopPortal)) as IXdgDesktopPortal ?? new XdgDesktopPortal();
+        if (!await PortalPickerGuard.IsAvailableAsync(portal) || !IsVisible)
+        {
+            return;
+        }
+
+        string? targetPath = await PortalPickerGuard.SaveFilePathAsync(StorageProvider, new FilePickerSaveOptions
         {
             SuggestedFileName = Path.GetFileName(fullName),
             SuggestedStartLocation = initialDirectory is null ? null : await StorageProvider.TryGetFolderFromPathAsync(initialDirectory),
@@ -376,11 +453,31 @@ public sealed partial class FormFileHistory : GitModuleForm, IRevisionGridFileUp
                 new FilePickerFileType($"Current format (*{extension})") { Patterns = [$"*{extension}"] },
                 new FilePickerFileType("All files (*.*)") { Patterns = ["*.*"] },
             ],
-        });
-        string? targetPath = file?.TryGetLocalPath();
-        if (targetPath is not null)
+        }, portal, OperatingSystem.IsLinux);
+
+        // The asynchronous chooser can report a path after this history window closes.
+        if (!IsVisible || targetPath is null)
         {
-            await Module.SaveBlobAsAsync(targetPath, $"{selectedRevision.Guid}:\"{historicalFileName}\"");
+            return;
+        }
+
+        if (!isWorkTree)
+        {
+            await Module.SaveBlobAsAsync(targetPath, blob.ToString());
+            return;
+        }
+
+        using StagedFile stagedFile = new(targetPath);
+        try
+        {
+            await TaskScheduler.Default;
+            File.Copy(fullName, stagedFile.FileName);
+            stagedFile.Publish();
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            await ThreadHelper.JoinableTaskFactory.SwitchToMainThreadAsync();
+            MessageBoxes.Show(this, ex.Message, TranslatedStrings.Error, WinFormsShims.MessageBoxButtons.OK, WinFormsShims.MessageBoxIcon.Error);
         }
     }
 
@@ -454,7 +551,17 @@ public sealed partial class FormFileHistory : GitModuleForm, IRevisionGridFileUp
             && File.Exists(_fullPathResolver.Resolve(FileName));
         manipulateCommitToolStripMenuItem.IsEnabled =
             selectedRevisions.Count == 1 && !selectedRevisions[0].IsArtificial;
-        saveAsToolStripMenuItem.IsEnabled = selectedRevisions.Count == 1;
+        bool canSaveFile = false;
+        if (selectedRevisions is [GitRevision selectedRevision])
+        {
+            // Avalonia can open the menu before the file viewers publish the current selection.
+            string fileName = GetFileNameForRevision(selectedRevision) ?? FileName;
+            canSaveFile = selectedRevision.ObjectId == ObjectId.WorkTreeId
+                ? File.Exists(_fullPathResolver.Resolve(fileName))
+                : !Module.GetFileBlobHash(fileName, selectedRevision.ObjectId).IsZero;
+        }
+
+        saveAsToolStripMenuItem.IsEnabled = canSaveFile;
         copyToClipboardToolStripMenuItem.IsEnabled =
             selectedRevisions.Count >= 1 && !selectedRevisions[0].IsArtificial;
     }
@@ -675,8 +782,6 @@ public sealed partial class FormFileHistory : GitModuleForm, IRevisionGridFileUp
         public RevisionGridControl RevisionGrid => _form.RevisionGrid;
 
         public Editor.FileViewer FileViewer => _form.View;
-
-        public MenuItem ManipulateCommitMenuItem => _form.manipulateCommitToolStripMenuItem;
 
         public void SelectViewTab() => _form.tabControl1.SelectedItem = _form.ViewTab;
     }

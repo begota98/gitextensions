@@ -1,4 +1,4 @@
-﻿using Avalonia.Controls;
+using Avalonia.Controls;
 using Avalonia.Controls.Templates;
 using Avalonia.Input;
 using Avalonia.Media;
@@ -22,23 +22,46 @@ using Microsoft;
 using ResourceManager;
 using ColumnHeader = GitUI.Compat.WinFormsControls.ColumnHeader;
 using MediaColor = Avalonia.Media.Color;
+using TableLayoutPanel = GitUI.Compat.WinFormsControls.TableLayoutPanel;
 using WinFormsShims = GitExtensions.Shims.WinForms;
 
 namespace GitUI.CommandsDialogs;
 
 public sealed partial class FormRemotes : GitModuleForm
 {
-    private const string BtnRemoteColorText = "Set &color";
+    private sealed class SortableGitRefList : List<IGitRef>
+    {
+        private static readonly Dictionary<string, Comparison<IGitRef>> _comparisons;
 
-    private sealed record RemoteListItem(string? Header, ConfigFileRemote? Remote);
+        static SortableGitRefList()
+        {
+            _comparisons = new(StringComparer.Ordinal)
+            {
+                [nameof(IGitRef.LocalName)] = (x, y) => string.Compare(x.LocalName, y.LocalName, StringComparison.Ordinal),
+                [nameof(IGitRef.TrackingRemote)] = (x, y) => string.Compare(x.TrackingRemote, y.TrackingRemote, StringComparison.Ordinal),
+                [nameof(IGitRef.MergeWith)] = (x, y) => string.Compare(x.MergeWith, y.MergeWith, StringComparison.Ordinal),
+            };
+        }
+
+        public void SortBy(string property, bool ascending)
+        {
+            Comparison<IGitRef> compare = _comparisons[property];
+            Sort(ascending ? compare : (x, y) => compare(y, x));
+        }
+    }
+
+    private const string BtnRemoteColorText = "Set &color";
 
     private readonly FormRemotesController _formRemotesController = new();
     private IConfigFileRemoteSettingsManager? _remotesManager;
+    private string? _remoteBranchSortProperty;
+    private bool _remoteBranchSortAscending;
     private IGitBranchNameNormaliser _branchNameNormaliser = null!;
     private ConfigFileRemote? _selectedRemote;
     private IGitRef? _selectedPullBehaviorHead;
+    private string _displayedTrackingRemote = string.Empty;
+    private string _displayedMergeWith = string.Empty;
     private IList<Repository>? _repositoryHistory;
-    private object? _btnRemoteColorText;
     private MediaColor? _remoteColor;
     private bool _settingRemoteColor;
     private bool _updatingPullBehaviorControls;
@@ -108,7 +131,7 @@ Inactive remote is completely invisible to git.");
         ApplySourceAutoSize();
         WireControls();
         InitializeComplete();
-        _btnRemoteColorText = btnRemoteColor.Content;
+        btnRemoteColor.Tag = btnRemoteColor.Content;
     }
 
     public FormRemotes(IGitUICommands commands)
@@ -120,7 +143,7 @@ Inactive remote is completely invisible to git.");
         InitializeComplete();
 
         // Persist the text of the buttons to be able to restore it whenever the color is reset
-        _btnRemoteColorText = btnRemoteColor.Content;
+        btnRemoteColor.Tag = btnRemoteColor.Content;
 
         _branchNameNormaliser = commands.GetRequiredService<IGitBranchNameNormaliser>();
         GitBranchNameOptions options = new(replacementToken: AppSettings.AutoNormaliseSymbol, allowTrailingSlash: true);
@@ -172,6 +195,9 @@ Inactive remote is completely invisible to git.");
             supportsRecycling: false);
         Remotes.AddColumns(columnHeader1);
         RemoteBranches.AddColumns(BranchName, RemoteCombo, MergeWith);
+        BranchName.PointerReleased += RemoteBranches_ColumnHeaderPointerReleased;
+        RemoteCombo.PointerReleased += RemoteBranches_ColumnHeaderPointerReleased;
+        MergeWith.PointerReleased += RemoteBranches_ColumnHeaderPointerReleased;
 
         Remotes.SelectionChanged += Remotes_SelectedIndexChanged;
         Remotes.ContainerPrepared += Remotes_ContainerPrepared;
@@ -298,7 +324,15 @@ Inactive remote is completely invisible to git.");
             items.AddRange(disabled.Select(remote => new RemoteListItem(Header: null, Remote: remote)));
         }
 
-        Remotes.ItemsSource = items;
+        Remotes.SelectionChanged -= Remotes_SelectedIndexChanged;
+        try
+        {
+            Remotes.ItemsSource = items;
+        }
+        finally
+        {
+            Remotes.SelectionChanged += Remotes_SelectedIndexChanged;
+        }
 
         if (UserGitRemotes.Count != 0)
         {
@@ -308,11 +342,13 @@ Inactive remote is completely invisible to git.");
 
             // default fallback - if the preselection didn't work select the first available one
             Remotes.SelectedItem = preselected ?? items.First(item => item.Remote is not null);
+            Remotes.ScrollIntoView(Remotes.SelectedItem);
             Remotes.Focus();
             AutoResizeRemotesColumn();
         }
         else
         {
+            Remotes_SelectedIndexChanged(Remotes, EventArgs.Empty);
             Delete.IsEnabled = false;
             btnToggleState.IsEnabled = false;
             RemoteName.Focus();
@@ -373,6 +409,10 @@ Inactive remote is completely invisible to git.");
         // and changes in one of the bound control automatically get reflected
         // in the other control, which causes rather frustrating UX.
         // to address that, re-create binding lists for each individual control
+
+        // to stop the flicker binding the lists and
+        // when the selected remote is getting reset and then selected again
+        // Avalonia batches the resulting layout while this dispatcher callback binds the controls.
         _repositoryHistory = repositoryHistory;
         Url.ItemsSource = repositoryHistory.Select(repository => repository.Path).ToList();
         Url.SelectedItem = null;
@@ -385,7 +425,8 @@ Inactive remote is completely invisible to git.");
 
     private void InitialiseTabDefaultPullBehaviors(string? preselectLocal = null)
     {
-        List<IGitRef> heads = [.. Module.GetRefs(RefsFilter.Heads).OrderBy(r => r.LocalName)];
+        SortableGitRefList heads = [.. Module.GetRefs(RefsFilter.Heads).OrderBy(r => r.LocalName)];
+        _remoteBranchSortProperty = null;
 
         RemoteRepositoryCombo.ItemsSource = new[] { string.Empty }.Concat(UserGitRemotes!.Select(remote => remote.Name ?? string.Empty)).ToList();
 
@@ -406,6 +447,36 @@ Inactive remote is completely invisible to git.");
         }
     }
 
+    private void RemoteBranches_ColumnHeaderPointerReleased(object? sender, PointerReleasedEventArgs e)
+    {
+        if (e.InitialPressMouseButton != MouseButton.Left || RemoteBranches.ItemsSource is null)
+        {
+            return;
+        }
+
+        string property = ReferenceEquals(sender, BranchName)
+            ? nameof(IGitRef.LocalName)
+            : ReferenceEquals(sender, RemoteCombo) ? nameof(IGitRef.TrackingRemote) : nameof(IGitRef.MergeWith);
+        _remoteBranchSortAscending = _remoteBranchSortProperty != property || !_remoteBranchSortAscending;
+        _remoteBranchSortProperty = property;
+
+        IGitRef? selectedHead = GetHeadForSelectedRemoteBranch();
+        SortableGitRefList heads = [.. RemoteBranches.Items.OfType<IGitRef>()];
+        heads.SortBy(property, _remoteBranchSortAscending);
+        RemoteBranches.SelectionChanged -= RemoteBranchesSelectionChanged;
+        try
+        {
+            RemoteBranches.ItemsSource = heads;
+            RemoteBranches.SelectedItem = selectedHead;
+        }
+        finally
+        {
+            RemoteBranches.SelectionChanged += RemoteBranchesSelectionChanged;
+        }
+
+        e.Handled = true;
+    }
+
     private void SetRemoteColor(MediaColor? color)
     {
         _settingRemoteColor = true;
@@ -415,7 +486,7 @@ Inactive remote is completely invisible to git.");
             MediaColor pickerColor = color ?? GetDefaultRemoteColor();
             btnRemoteColor.Color = pickerColor;
             btnRemoteColor.Content = color is null
-                ? _btnRemoteColorText
+                ? btnRemoteColor.Tag
                 : new Border
                 {
                     Width = 32,
@@ -462,6 +533,19 @@ Inactive remote is completely invisible to git.");
             lblRemotePrefix.IsVisible = false;
             txtRemotePrefix.IsVisible = false;
         }
+
+        // adjust width of the labels if required
+        // this may be necessary if the translated labels require more space than English versions
+        // the longest label is likely to be label3 (Private key file), so use it as a guide
+        tableLayoutPanel1.AdjustWidthToSize(0, label3);
+        double labelWidth = Math.Max(tblpnlMgtDetails.ColumnDefinitions[0].Width.Value,
+            tableLayoutPanel1.ColumnDefinitions[0].Width.Value);
+        GridLength sharedLabelWidth = new(labelWidth);
+        tblpnlMgtDetails.ColumnDefinitions[0].Width = sharedLabelWidth;
+        tableLayoutPanel1.ColumnDefinitions[0].Width = sharedLabelWidth;
+        label1.MinWidth = label1.MaxWidth = labelWidth;        // Name
+        label2.MinWidth = label2.MaxWidth = labelWidth;        // Url
+        labelPushUrl.MinWidth = labelPushUrl.MaxWidth = labelWidth;  // Push URL
 
         _remotesManager = new ConfigFileRemoteSettingsManager(() => Module);
 
@@ -537,7 +621,10 @@ Inactive remote is completely invisible to git.");
         string remoteUrl = (Url.Text ?? string.Empty).Trim();
         string remotePushUrl = (comboBoxPushUrl.Text ?? string.Empty).Trim();
         bool creatingNew = _selectedRemote is null;
+        string? selectedRemoteName = _selectedRemote?.Name;
+        bool renaming = selectedRemoteName is not null && selectedRemoteName != remote;
         string remotePrefix = txtRemotePrefix.Text ?? string.Empty;
+        string preselectRemote = selectedRemoteName ?? remote;
 
         string? color = _remoteColor is MediaColor remoteColor
             ? $"#{remoteColor.R:X2}{remoteColor.G:X2}{remoteColor.B:X2}"
@@ -553,7 +640,7 @@ Inactive remote is completely invisible to git.");
                 checkBoxSepPushUrl.IsChecked = false;
             }
 
-            if (creatingNew && !ValidateRemoteDoesNotExist(remote))
+            if ((creatingNew || renaming) && !ValidateRemoteDoesNotExist(remote))
             {
                 return;
             }
@@ -561,13 +648,22 @@ Inactive remote is completely invisible to git.");
             Validates.NotNull(_remotesManager);
 
             // update all other remote properties
-            ConfigFileRemoteSaveResult result = _remotesManager.SaveRemote(_selectedRemote,
-                                                   remote,
-                                                   remoteUrl,
-                                                   checkBoxSepPushUrl.IsChecked == true ? remotePushUrl : null,
-                                                   PuttySshKey.Text ?? string.Empty,
-                                                   color,
-                                                   remotePrefix);
+            ConfigFileRemoteSaveResult result;
+            try
+            {
+                result = _remotesManager.SaveRemote(_selectedRemote,
+                    remote,
+                    remoteUrl,
+                    checkBoxSepPushUrl.IsChecked == true ? remotePushUrl : null,
+                    PuttySshKey.Text ?? string.Empty,
+                    color,
+                    remotePrefix);
+            }
+            catch (ExternalOperationException exception) when (renaming)
+            {
+                // Git command failures throw from the shared save path. Show the error in the original dialog and retain its selected remote.
+                result = new ConfigFileRemoteSaveResult(exception.Message, false);
+            }
 
             if (!string.IsNullOrEmpty(result.UserMessage))
             {
@@ -576,6 +672,8 @@ Inactive remote is completely invisible to git.");
             }
             else
             {
+                preselectRemote = remote;
+
                 // This will cause the module's remotes colors to reload
                 Module.ResetRemoteColors();
 
@@ -605,14 +703,15 @@ Inactive remote is completely invisible to git.");
         {
             // re-enable the control and re-initialize
             tabControl1.IsEnabled = true;
-            Initialize(remote);
+            Initialize(preselectRemote);
         }
     }
 
+    // Repository paths can differ by case, including when the client runs on Windows.
     private bool ShouldUseFetchUrlForPush(string remoteUrl, string remotePushUrl)
         => (string.IsNullOrEmpty(remotePushUrl) && checkBoxSepPushUrl.IsChecked == true)
             || (!string.IsNullOrEmpty(remotePushUrl)
-                && remotePushUrl.Equals(remoteUrl, StringComparison.OrdinalIgnoreCase));
+                && remotePushUrl.Equals(remoteUrl, StringComparison.Ordinal));
 
     private void NewClick(object sender, EventArgs e)
     {
@@ -622,7 +721,8 @@ Inactive remote is completely invisible to git.");
 
     private void DeleteClick(object sender, EventArgs e)
     {
-        if (_selectedRemote is null)
+        // The native modal confirmation can process queued selection changes.
+        if (_selectedRemote is not { } selectedRemote)
         {
             return;
         }
@@ -636,7 +736,26 @@ Inactive remote is completely invisible to git.");
         {
             Validates.NotNull(_remotesManager);
 
-            string output = _remotesManager.RemoveRemote(_selectedRemote);
+            // Git may remove tracking refs before it discovers an existing config lock.
+            string configLock = Path.Combine(Module.GitCommonDirectory, "config.lock");
+            if (Path.Exists(configLock))
+            {
+                MessageBoxes.ShowError(this, $"Git configuration is locked: {configLock}", TranslatedStrings.Error);
+                return;
+            }
+
+            string output;
+            try
+            {
+                output = _remotesManager.RemoveRemote(selectedRemote);
+            }
+            catch (ExternalOperationException exception)
+            {
+                // Report a rejected Git operation within its owning dialog.
+                MessageBoxes.ShowError(this, exception.Message, TranslatedStrings.Error);
+                return;
+            }
+
             if (!string.IsNullOrEmpty(output))
             {
                 MessageBoxes.Show(this, output, _gitMessage.Text, WinFormsShims.MessageBoxButtons.OK, WinFormsShims.MessageBoxIcon.Information);
@@ -708,13 +827,17 @@ Inactive remote is completely invisible to git.");
         try
         {
             LocalBranchNameEdit.Text = head.Name;
-            RemoteRepositoryCombo.SelectedItem = UserGitRemotes!.FirstOrDefault(x => StringComparer.OrdinalIgnoreCase.Equals(x.Name, head.TrackingRemote))?.Name;
+
+            // Git config can contain remotes that differ only in case.
+            RemoteRepositoryCombo.SelectedItem = UserGitRemotes!.FirstOrDefault(x => string.Equals(x.Name, head.TrackingRemote, StringComparison.Ordinal))?.Name;
             if (RemoteRepositoryCombo.SelectedItem is null)
             {
                 RemoteRepositoryCombo.SelectedIndex = 0;
             }
 
             DefaultMergeWithCombo.Text = head.MergeWith;
+            _displayedTrackingRemote = RemoteRepositoryCombo.SelectedItem as string ?? string.Empty;
+            _displayedMergeWith = DefaultMergeWithCombo.Text ?? string.Empty;
         }
         finally
         {
@@ -739,11 +862,13 @@ Inactive remote is completely invisible to git.");
             string remoteUrl = Module.GetSetting(string.Format(SettingKeyString.RemoteUrl, currentSelectedRemote));
             if (!string.IsNullOrEmpty(remoteUrl))
             {
+                // A remote name can contain slashes, so use its full configured ref prefix.
+                string remoteRefPrefix = $"{GitRefName.RefsRemotesPrefix}{currentSelectedRemote}/";
                 foreach (IGitRef remoteHead in Module.GetRefs(RefsFilter.Remotes))
                 {
-                    if (remoteHead.Name.ToLower().Contains(currentSelectedRemote.ToLower()))
+                    if (remoteHead.CompleteName.StartsWith(remoteRefPrefix, StringComparison.Ordinal))
                     {
-                        items.Add(remoteHead.LocalName);
+                        items.Add(remoteHead.CompleteName[remoteRefPrefix.Length..]);
                     }
                 }
             }
@@ -765,8 +890,20 @@ Inactive remote is completely invisible to git.");
             return;
         }
 
-        _selectedPullBehaviorHead.TrackingRemote = RemoteRepositoryCombo.SelectedItem as string ?? string.Empty;
-        _selectedPullBehaviorHead.MergeWith = DefaultMergeWithCombo.Text ?? string.Empty;
+        // Avalonia flushes the editors on row changes. Preserve configuration when the displayed fallback was untouched.
+        string trackingRemote = RemoteRepositoryCombo.SelectedItem as string ?? string.Empty;
+        if (!string.Equals(trackingRemote, _displayedTrackingRemote, StringComparison.Ordinal))
+        {
+            _selectedPullBehaviorHead.TrackingRemote = trackingRemote;
+            _displayedTrackingRemote = trackingRemote;
+        }
+
+        string mergeWith = DefaultMergeWithCombo.Text ?? string.Empty;
+        if (!string.Equals(mergeWith, _displayedMergeWith, StringComparison.Ordinal))
+        {
+            _selectedPullBehaviorHead.MergeWith = mergeWith;
+            _displayedMergeWith = mergeWith;
+        }
     }
 
     private void SaveDefaultPushPullClick(object sender, EventArgs e)
@@ -964,10 +1101,10 @@ Inactive remote is completely invisible to git.");
             () => BtnRemoteColorText);
         if (!string.IsNullOrEmpty(remoteColorText))
         {
-            _btnRemoteColorText = AvaloniaTranslationUtils.ToAvaloniaMnemonics(remoteColorText);
+            btnRemoteColor.Tag = AvaloniaTranslationUtils.ToAvaloniaMnemonics(remoteColorText);
             if (_remoteColor is null)
             {
-                btnRemoteColor.Content = _btnRemoteColorText;
+                btnRemoteColor.Content = btnRemoteColor.Tag;
             }
         }
 
@@ -997,15 +1134,8 @@ Inactive remote is completely invisible to git.");
         }
 
         public Button Delete => _form.Delete;
-        public ColorPicker RemoteColor => _form.btnRemoteColor;
-        public Button RemoteColorReset => _form.btnRemoteColorReset;
-        public Grid PullBehaviourDetails => _form.panelDetails;
+        public TableLayoutPanel PullBehaviourDetails => _form.panelDetails;
         public Button SaveDefaultPushPull => _form.SaveDefaultPushPull;
-        public int RemoteCount => _form.Remotes.Items.OfType<RemoteListItem>().Count(item => item.Remote is not null);
-        public IReadOnlyList<string> RemoteGroupHeaders => [.. _form.Remotes.Items
-            .OfType<RemoteListItem>()
-            .Where(item => item.Header is not null)
-            .Select(item => item.Header!)];
         public TextBox RemoteName => _form.RemoteName;
         public TextBox RemotePrefix => _form.txtRemotePrefix;
         public Button Save => _form.Save;

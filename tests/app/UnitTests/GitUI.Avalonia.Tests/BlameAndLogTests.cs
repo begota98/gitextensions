@@ -1,9 +1,14 @@
-﻿using Avalonia;
+using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Platform;
+using Avalonia.Controls.Templates;
 using Avalonia.Headless.NUnit;
 using Avalonia.Input;
+using Avalonia.Interactivity;
 using Avalonia.Media;
+using Avalonia.Platform.Storage;
 using Avalonia.Threading;
+using CommonTestUtils;
 using GitCommands;
 using GitCommands.Logging;
 using GitExtensions.Extensibility;
@@ -14,6 +19,7 @@ using GitUI.Blame;
 using GitUI.CommandsDialogs;
 using GitUI.CommandsDialogs.BrowseDialog;
 using GitUI.CommandsDialogs.Menus;
+using GitUI.Compat;
 using GitUIPluginInterfaces;
 using Microsoft.VisualStudio.Threading;
 using NSubstitute;
@@ -35,7 +41,7 @@ public sealed class BlameAndLogTests
     {
         FormBlame form = new();
 
-        form.GetTestAccessor().BlameControl.Should().NotBeNull();
+        form.FindControl<BlameControl>("blameControl1")!.Should().NotBeNull();
     }
 
     [AvaloniaTest]
@@ -56,7 +62,7 @@ public sealed class BlameAndLogTests
         form.Show();
         Dispatcher.UIThread.RunJobs();
 
-        BlameControl blame = form.GetTestAccessor().BlameControl;
+        BlameControl blame = form.FindControl<BlameControl>("blameControl1")!;
         blame.Bounds.Should().Be(new Rect(0, 0, 784, 762));
         blame.TabIndex.Should().Be(0);
 
@@ -67,7 +73,7 @@ public sealed class BlameAndLogTests
     public void FormLog_should_construct_and_host_the_grid_files_and_viewer()
     {
         FormLog form = new();
-        FormLog.TestAccessor accessor = form.GetTestAccessor();
+        DialogTestSupport.LogAccessor accessor = form.GetTestAccessor();
 
         accessor.RevisionGrid.Should().NotBeNull();
         accessor.DiffFiles.Should().NotBeNull();
@@ -116,7 +122,7 @@ public sealed class BlameAndLogTests
     {
         FormLog form = new() { Width = 750, Height = 529 };
 
-        FormLog.TestAccessor accessor = form.GetTestAccessor();
+        DialogTestSupport.LogAccessor accessor = form.GetTestAccessor();
         Grid root = (Grid)form.Content!;
         root.RowDefinitions[0].Height.Should().Be(new GridLength(205));
         root.RowDefinitions[1].Height.Should().Be(new GridLength(6));
@@ -300,6 +306,130 @@ public sealed class BlameAndLogTests
     }
 
     [AvaloniaTest]
+    [TestCase(true)]
+    [TestCase(false)]
+    public void FormGitCommandLog_should_render_a_running_UI_thread_command_before_it_finishes(bool logTabSelected)
+    {
+        using AppSettingsTestScope settings = new();
+        using GitModuleTestHelper repository = new();
+        using FormGitCommandLog form = new();
+        CommandLog.Clear();
+        const string arguments = "rev-parse --show-toplevel";
+        bool runningCommandRendered = false;
+        form.LogItems.ItemTemplate = new FuncDataTemplate<CommandLogEntry>(
+            (entry, _) => new CommandLogRenderObserver(() =>
+            {
+                runningCommandRendered |= entry is not null && entry.Arguments == arguments && entry.Duration is null;
+            }) { Child = new TextBlock { Text = entry?.ColumnLine ?? string.Empty } });
+        try
+        {
+            form.Show();
+            form.TabControl.SelectedIndex = logTabSelected ? 0 : 1;
+            Dispatcher.UIThread.RunJobs();
+
+            bool unrelatedWorkRan = false;
+            Dispatcher.UIThread.Post(() => unrelatedWorkRan = true, DispatcherPriority.Normal);
+            repository.Module.GitExecutable.GetOutput(arguments).Trim().Should().NotBeEmpty();
+
+            CommandLog.Commands.Single(entry => entry.Arguments == arguments).Duration.Should().NotBeNull();
+            runningCommandRendered.Should().Be(logTabSelected, "the compositor must show the running command in its selected tab before Git exits");
+            unrelatedWorkRan.Should().BeFalse("painting the command list must leave unrelated dispatcher work queued");
+        }
+        finally
+        {
+            form.Close();
+            CommandLog.Clear();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase("git-log.CSV", true, false, false)]
+    [TestCase("git-log-csv", false, false, false)]
+    [TestCase("git-log.csv", true, false, false)]
+    [TestCase("git-log.txt", false, true, false)]
+    [TestCase("existing-log.txt", false, true, true)]
+    public async Task Save_to_file_should_export_the_selected_path_and_format(string fileName, bool csv, bool portalPathOnly, bool dismissed)
+    {
+        using AppSettingsTestScope settings = new();
+        using GitModuleTestHelper repository = new("command-log-export");
+        string destination = Path.Combine(repository.TemporaryPath, fileName);
+        Uri destinationUri = new(destination);
+        const string previousExport = "earlier log output";
+        if (dismissed)
+        {
+            File.WriteAllText(destination, previousExport);
+        }
+
+        FormGitCommandLog? choosingForm = null;
+        IStorageFile file = Substitute.For<IStorageFile>();
+        file.Path.Returns(destinationUri);
+        IStorageProvider storage = Substitute.For<IStorageProvider>();
+        storage.SaveFilePickerAsync(Arg.Any<FilePickerSaveOptions>()).Returns(_ =>
+        {
+            DismissIfRequested();
+            return file;
+        });
+        storage.TryGetFileFromPathAsync(destinationUri).Returns(portalPathOnly ? null : file);
+        IStorageProviderFactory factory = Substitute.For<IStorageProviderFactory>();
+        factory.CreateProvider(Arg.Any<TopLevel>()).Returns(storage);
+        using IDisposable locator = FileRevealTests.InstallStorageFactory(factory);
+        IXdgDesktopPortal portal = Substitute.For<IXdgDesktopPortal>();
+        portal.IsInterfaceAvailableAsync(XdgDesktopPortal.FileChooserInterface).Returns(true);
+        portal.ShowFileChooserAsync(Arg.Any<XdgFileChooserRequest>()).Returns(_ =>
+        {
+            DismissIfRequested();
+            return new XdgFileChooserResult(0, [destinationUri]);
+        });
+        using FormGitCommandLog form = new() { DesktopPortal = portal };
+        choosingForm = form;
+        CommandLog.Clear();
+        try
+        {
+            const string arguments = "status --short";
+            repository.Module.GitExecutable.RunCommand(arguments).Should().BeTrue();
+            CommandLogEntry entry = CommandLog.Commands.Single(item => item.Arguments == arguments);
+            form.Show();
+            TabItem logTab = (TabItem)form.TabControl.Items[0]!;
+            MenuItem save = logTab.ContextMenu!.Items.OfType<MenuItem>().Single(item => item.Name == "mnuSaveToFile");
+            save.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+
+            using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(6));
+            if (dismissed)
+            {
+                await ThreadHelper.JoinPendingOperationsAsync(timeout.Token);
+                File.ReadAllText(destination).Should().Be(previousExport);
+                form.IsVisible.Should().BeFalse();
+                return;
+            }
+
+            while (!File.Exists(destination))
+            {
+                await Task.Delay(20, timeout.Token);
+            }
+
+            string separator = csv ? System.Globalization.CultureInfo.CurrentCulture.TextInfo.ListSeparator : "\t";
+            File.ReadAllLines(destination).Should().Contain(entry.FullLine(separator));
+        }
+        finally
+        {
+            if (form.IsVisible)
+            {
+                form.Close();
+            }
+
+            CommandLog.Clear();
+        }
+
+        void DismissIfRequested()
+        {
+            if (dismissed)
+            {
+                choosingForm!.Close();
+            }
+        }
+    }
+
+    [AvaloniaTest]
     public void FormGitCommandLog_should_emit_its_original_translation_keys()
     {
         FormGitCommandLog form = new();
@@ -348,5 +478,14 @@ public sealed class BlameAndLogTests
         // parity-scaffolding: Exercise the original private refresh boundary without a production accessor.
         typeof(FormGitCommandLog).GetMethod("RefreshListBox", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!
             .Invoke(null, [log, dataSource]);
+    }
+
+    private sealed class CommandLogRenderObserver(Action onRender) : Decorator
+    {
+        public override void Render(DrawingContext context)
+        {
+            base.Render(context);
+            onRender();
+        }
     }
 }

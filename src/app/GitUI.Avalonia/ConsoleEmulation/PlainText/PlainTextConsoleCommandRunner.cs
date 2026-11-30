@@ -1,9 +1,11 @@
 ﻿using System.Diagnostics;
 using System.Text;
 using Avalonia.Controls;
+using Avalonia.Interactivity;
 using Avalonia.Media;
 using Avalonia.Threading;
 using AvaloniaEdit;
+using AvaloniaEdit.Rendering;
 using GitCommands;
 using GitCommands.Git.Extensions;
 using GitCommands.Logging;
@@ -11,11 +13,12 @@ using GitExtensions.Extensibility;
 using GitExtUtils;
 using GitUI.Compat;
 using Microsoft;
+using WinFormsShims = GitExtensions.Shims.WinForms;
 
 namespace GitUI.ConsoleEmulation.PlainText;
 
 // The RichTextBox becomes a read-only AvaloniaEdit control and the WinForms timer a
-// DispatcherTimer. Process handling is unchanged.
+// DispatcherTimer.
 
 /// <summary>
 ///  Displays redirected process output in an edit box when no embedded terminal is being used.
@@ -24,7 +27,7 @@ public sealed class PlainTextConsoleCommandRunner : UserControl, IPlainTextConso
 {
     private readonly TextEditor _editbox;
 
-    private Process? _process;
+    private volatile Process? _process;
 
     private Action? _logProcessKilled;
 
@@ -41,24 +44,24 @@ public sealed class PlainTextConsoleCommandRunner : UserControl, IPlainTextConso
 
     internal PlainTextConsoleCommandRunner(ConsoleEmulatorSettings settings)
     {
+        WinFormsShims.Font font = settings.Font ?? AppSettings.MonospaceFont;
         _editbox = new ThemeAwareTextEditor
         {
             Name = "ConsoleOutput",
-            FontFamily = new FontFamily(settings.Font?.Name ?? "monospace"),
+            FontFamily = settings.Font is null ? AvaloniaFontSettings.GetMonospaceFontFamily(font.Name) : new FontFamily(font.Name),
+            FontSize = AvaloniaFontSettings.ToDeviceIndependentPixels(font.Size),
+            FontStyle = font.Italic ? FontStyle.Italic : FontStyle.Normal,
+            FontWeight = font.Bold ? FontWeight.Bold : FontWeight.Normal,
             IsReadOnly = true,
             ShowLineNumbers = false,
             WordWrap = false,
         };
-        if (settings.Font is not null)
-        {
-            _editbox.FontSize = AvaloniaFontSettings.ToDeviceIndependentPixels(settings.Font.Size);
-            _editbox.FontStyle = settings.Font.Italic ? FontStyle.Italic : FontStyle.Normal;
-            _editbox.FontWeight = settings.Font.Bold ? FontWeight.Bold : FontWeight.Normal;
-        }
-
         _editbox.Options.EnableHyperlinks = true;
         _editbox.Options.EnableEmailHyperlinks = true;
         _editbox.Options.RequireControlModifierForHyperlinkClick = false;
+
+        // AvaloniaEdit raises link activation from the text view and otherwise launches the shell on the window.
+        _editbox.TextArea.TextView.AddHandler(VisualLineLinkText.OpenUriEvent, editbox_LinkClicked, RoutingStrategies.Bubble);
         Content = _editbox;
 
         _outputThrottle = new ProcessOutputThrottle(AppendMessage);
@@ -110,26 +113,30 @@ public sealed class PlainTextConsoleCommandRunner : UserControl, IPlainTextConso
             throw new InvalidOperationException("This operation is to be executed on the home thread.");
         }
 
-        if (_process is null)
+        if (_process is not { } process)
         {
             return;
         }
 
-        _logProcessKilled?.Invoke();
+        // Invalidate this command before its terminating process or readers can report output.
+        _process = null;
+        StreamWriter? input = _input;
+        _input = null;
+        Action? logProcessKilled = _logProcessKilled;
+        _logProcessKilled = null;
+        logProcessKilled?.Invoke();
 
         try
         {
-            _process.TerminateTree();
+            process.TerminateTree();
         }
         catch (Exception ex)
         {
             Trace.WriteLine(ex);
         }
 
-        _process.Dispose();
-        _process = null;
-        _input?.Dispose();
-        _input = null;
+        process.Dispose();
+        input?.Dispose();
         CommandProcessExited?.Invoke(this, new ConsoleProcessExitEventArgs(-1));
     }
 
@@ -177,19 +184,28 @@ public sealed class PlainTextConsoleCommandRunner : UserControl, IPlainTextConso
                 startInfo.EnvironmentVariables[name] = value;
             }
 
-            _process = new() { StartInfo = startInfo, EnableRaisingEvents = true };
+            Process process = new() { StartInfo = startInfo };
+            _process = process;
 
-            AsyncStreamReader? outputReader = null;
-            AsyncStreamReader? errorReader = null;
+            process.StartInOwnProcessGroup();
+            operation.SetProcessId(process.Id);
+            _input = process.StandardInput;
+            AsyncStreamReader outputReader = new(process.StandardOutput, output => ForwardOutput(process, output));
+            AsyncStreamReader errorReader = new(process.StandardError, output => ForwardOutput(process, output));
 
+            // Install the readers before allowing a short-lived process to dispatch its exit.
             _process.Exited += delegate
             {
                 ThreadHelper.FileAndForget(async () =>
+                {
+                    using (outputReader)
+                    using (errorReader)
                     {
-                        if (_process is null)
+                        await this.SwitchToMainThreadAsync();
+                        if (!ReferenceEquals(_process, process))
                         {
-                            await this.SwitchToMainThreadAsync();
-                            operation.LogProcessEnd(new Exception("Process instance is null in Exited event"));
+                            outputReader.CancelOperation();
+                            errorReader.CancelOperation();
                             return;
                         }
 
@@ -200,58 +216,61 @@ public sealed class PlainTextConsoleCommandRunner : UserControl, IPlainTextConso
                         try
                         {
                             // WaitForExit[Async] blocks here for unknown reason if the process has already exited
-                            if (!_process.HasExited)
+                            if (!process.HasExited)
                             {
-                                await _process.WaitForExitAsync();
-                            }
-
-                            _logProcessKilled = null;
-
-                            if (_process is null)
-                            {
-                                // The process has been killed meanwhile.
-                                return;
+                                await process.WaitForExitAsync();
                             }
                         }
                         catch (Exception ex)
                         {
-                            await this.SwitchToMainThreadAsync();
                             operation.LogProcessEnd(ex);
                         }
 
-                        int exitCode = _process.ExitCode;
-
-                        using CancellationTokenSource eofTimeoutTokenSource = new(millisecondsDelay: 5000);
-
-                        if (outputReader is not null)
+                        if (!ReferenceEquals(_process, process))
                         {
-                            await outputReader.WaitUntilEofAsync(eofTimeoutTokenSource.Token);
-                            outputReader.Dispose();
+                            // The process has been killed meanwhile.
+                            outputReader.CancelOperation();
+                            errorReader.CancelOperation();
+                            return;
                         }
 
-                        if (errorReader is not null)
+                        int exitCode = process.ExitCode;
+                        using CancellationTokenSource eofTimeoutTokenSource = new(millisecondsDelay: 5000);
+                        await outputReader.WaitUntilEofAsync(eofTimeoutTokenSource.Token);
+                        await errorReader.WaitUntilEofAsync(eofTimeoutTokenSource.Token);
+
+                        await this.SwitchToMainThreadAsync();
+                        if (!ReferenceEquals(_process, process))
                         {
-                            await errorReader.WaitUntilEofAsync(eofTimeoutTokenSource.Token);
-                            errorReader.Dispose();
+                            return;
+                        }
+
+                        // Detach this writer before yielding so a replacement cannot dispose it again.
+                        StreamWriter? input = _input;
+                        _input = null;
+                        if (input is not null)
+                        {
+                            await input.DisposeAsync();
                         }
 
                         await this.SwitchToMainThreadAsync();
+                        if (!ReferenceEquals(_process, process))
+                        {
+                            return;
+                        }
+
+                        _logProcessKilled = null;
                         operation.LogProcessEnd(exitCode);
                         WriteOutputText("Done");
-                        _process.Dispose();
+                        process.Dispose();
                         _process = null;
-                        await _input!.DisposeAsync();
-                        _input = null;
                         _outputThrottle?.Stop(flush: true);
                         CommandProcessExited?.Invoke(this, new ConsoleProcessExitEventArgs(exitCode));
-                    });
+                    }
+                });
             };
 
-            _process.StartInOwnProcessGroup();
-            operation.SetProcessId(_process.Id);
-            _input = _process.StandardInput;
-            outputReader = new AsyncStreamReader(_process.StandardOutput, ForwardOutput);
-            errorReader = new AsyncStreamReader(_process.StandardError, ForwardOutput);
+            process.EnableRaisingEvents = true;
         }
         catch (Exception ex)
         {
@@ -263,12 +282,17 @@ public sealed class PlainTextConsoleCommandRunner : UserControl, IPlainTextConso
 
         return;
 
-        void ForwardOutput(string output)
+        void ForwardOutput(Process process, string output)
         {
             output = output.Replace("\r\n", "\n");
 
             for (int startIndex = 0; startIndex < output.Length;)
             {
+                if (!ReferenceEquals(_process, process))
+                {
+                    return;
+                }
+
                 int nextLineStart = output.IndexOfAny(Delimiters.LineFeedAndCarriageReturnSearchValues, startIndex) + 1;
                 if (nextLineStart == 0)
                 {
@@ -293,6 +317,19 @@ public sealed class PlainTextConsoleCommandRunner : UserControl, IPlainTextConso
         _process = null;
         _input?.Dispose();
         _input = null;
+    }
+
+    private void editbox_LinkClicked(object? sender, OpenUriRoutedEventArgs e)
+    {
+        e.Handled = true;
+        try
+        {
+            OsShellUtil.OpenUrlInDefaultBrowser(e.Uri.ToString());
+        }
+        catch (Exception ex)
+        {
+            MessageBoxes.ShowError(TopLevel.GetTopLevel(this) as WinFormsShims.IWin32Window, ex.Message);
+        }
     }
 
     #region ProcessOutputThrottle

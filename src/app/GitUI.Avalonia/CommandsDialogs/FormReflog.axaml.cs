@@ -24,10 +24,22 @@ public sealed partial class FormReflog : GitModuleForm
 {
     private sealed class SortableRefLineList : List<RefLine>
     {
-        public SortableRefLineList(IEnumerable<RefLine> refLines)
-            : base(refLines)
+        private static readonly Dictionary<string, Comparer<RefLine>> _comparers;
+
+        static SortableRefLineList()
         {
+            _comparers = new(StringComparer.Ordinal)
+            {
+                [nameof(RefLine.Sha)] = Comparer<RefLine>.Create((x, y) => x.Sha.CompareTo(y.Sha)),
+                [nameof(RefLine.Ref)] = Comparer<RefLine>.Create((x, y) => string.Compare(x.Ref, y.Ref, StringComparison.Ordinal)),
+                [nameof(RefLine.Action)] = Comparer<RefLine>.Create((x, y) => string.Compare(x.Action, y.Action, StringComparison.CurrentCulture)),
+            };
         }
+
+        public static IReadOnlyList<RefLine> Sort(IEnumerable<RefLine> refLines, string column, bool ascending)
+            => ascending
+                ? refLines.OrderBy(refLine => refLine, _comparers[column]).ToArray()
+                : refLines.OrderByDescending(refLine => refLine, _comparers[column]).ToArray();
     }
 
     private readonly TranslationString _continueResetCurrentBranchEvenWithChangesText = new("You have changes in your working directory that could be lost.\n\nDo you want to continue?");
@@ -38,8 +50,9 @@ public sealed partial class FormReflog : GitModuleForm
     private readonly TaskManager _loadOperations = GitUI.Compat.DesignTimeTaskManager.Create();
 
     private IReadOnlyList<RefLine> _refLines = [];
+    private List<string> _branchRefs = [];
 
-    [GeneratedRegex(@"^(?<sha>[^ ]+) (?<ref>[^:]+): (?<action>.+)$", RegexOptions.ExplicitCapture)]
+    [GeneratedRegex(@"^(?<sha>[^ ]+) (?<ref>[^:]+): (?<action>[^\r\n]*)\r?$", RegexOptions.ExplicitCapture)]
     private static partial Regex ReflogRegex { get; }
     private string? _currentBranch;
     private bool _isBranchCheckedOut;
@@ -67,7 +80,7 @@ public sealed partial class FormReflog : GitModuleForm
     {
         gridReflog.ItemTemplate = new FuncDataTemplate<RefLine>(CreateRefLineRow, supportsRecycling: false);
         gridReflog.SelectionChanged += (_, _) => UpdateActionState();
-        gridReflog.AddHandler(PointerPressedEvent, gridReflog_MouseClick, Avalonia.Interactivity.RoutingStrategies.Tunnel);
+        gridReflog.AddHandler(PointerReleasedEvent, gridReflog_MouseClick, Avalonia.Interactivity.RoutingStrategies.Tunnel);
         gridReflog.PointerMoved += gridReflog_MouseMove;
         Branches.SelectionChanged += Branches_SelectedIndexChanged;
         linkCurrentBranch.Click += linkCurrentBranch_LinkClicked;
@@ -98,12 +111,19 @@ public sealed partial class FormReflog : GitModuleForm
         SetRepositoryState(Module.IsDirtyDir(), Module.GetSelectedBranch());
         _lastHitRowIndex = 0;
 
+        List<IGitRef> refs =
+        [
+            .. Module.GetRefs(RefsFilter.Heads).OrderBy(gitRef => gitRef.Name),
+            .. Module.GetRemoteBranches().OrderBy(gitRef => gitRef.Name),
+        ];
+        HashSet<string> ambiguousNames = refs.GroupBy(gitRef => gitRef.Name, StringComparer.Ordinal)
+            .Where(group => group.Skip(1).Any()).Select(group => group.Key).ToHashSet(StringComparer.Ordinal);
         List<string> branches =
         [
             "HEAD",
-            .. Module.GetRefs(RefsFilter.Heads).Select(gitRef => gitRef.Name).OrderBy(name => name),
-            .. Module.GetRemoteBranches().Select(gitRef => gitRef.Name).OrderBy(name => name),
+            .. refs.Select(gitRef => ambiguousNames.Contains(gitRef.Name) ? gitRef.CompleteName : gitRef.Name),
         ];
+        _branchRefs = ["HEAD", .. refs.Select(gitRef => gitRef.CompleteName)];
         Branches.ItemsSource = branches;
         Branches.SelectedIndex = 0;
     }
@@ -161,12 +181,13 @@ public sealed partial class FormReflog : GitModuleForm
 
     private void Branches_SelectedIndexChanged(object? sender, EventArgs e)
     {
-        if (Branches.SelectedItem is not string item || !TryGetUICommands(out _))
+        int index = Branches.SelectedIndex;
+        if (index < 0 || index >= _branchRefs.Count || !TryGetUICommands(out _))
         {
             return;
         }
 
-        DisplayRefLog(item);
+        DisplayRefLog(_branchRefs[index]);
     }
 
     private void DisplayRefLog(string item)
@@ -179,16 +200,20 @@ public sealed partial class FormReflog : GitModuleForm
         {
             try
             {
-                IReadOnlyList<RefLine> refLines = await Task.Run(() =>
+                (IReadOnlyList<RefLine> refLines, string? error) = await Task.Run(() =>
                 {
+                    // Git reads the complete ref and supplies the short name for the visible rows.
                     GitArgumentBuilder arguments = new("reflog")
                     {
                         "--no-abbrev",
+                        "--format=%H %gd: %gs".Quote(),
                         item,
+                        "--",
                     };
-                    string output = Module.GitExecutable.GetOutput(arguments);
+                    ExecutionResult result = Module.GitExecutable.Execute(arguments, throwOnErrorExit: false, cancellationToken: cancellationToken);
                     cancellationToken.ThrowIfCancellationRequested();
-                    return ParseReflogOutput(output);
+                    IReadOnlyList<RefLine> rows = result.ExitedSuccessfully ? ParseReflogOutput(result.StandardOutput) : [];
+                    return (rows, result.ExitedSuccessfully ? null : result.AllOutput.Trim());
                 }, cancellationToken);
 
                 await _loadOperations.JoinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);
@@ -201,7 +226,15 @@ public sealed partial class FormReflog : GitModuleForm
                 Branches.IsEnabled = true;
                 _sortColumn = null;
                 _sortAscending = true;
-                SetRefLines(new SortableRefLineList(refLines), selectedRefLine: null);
+                SortableRefLineList refLinesList = new();
+                refLinesList.AddRange(refLines);
+                SetRefLines(refLinesList, selectedRefLine: null);
+                if (error is not null)
+                {
+                    MessageBoxes.Show(this, $"{item}{Environment.NewLine}{error}".TrimEnd(), TranslatedStrings.Error,
+                        WinFormsShims.MessageBoxButtons.OK,
+                        WinFormsShims.MessageBoxIcon.Error);
+                }
             }
             catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
             {
@@ -226,6 +259,11 @@ public sealed partial class FormReflog : GitModuleForm
 
     private void Header_PointerReleased(object? sender, PointerReleasedEventArgs e)
     {
+        if (e.InitialPressMouseButton != MouseButton.Left)
+        {
+            return;
+        }
+
         string column = ReferenceEquals(sender, Sha)
             ? nameof(RefLine.Sha)
             : ReferenceEquals(sender, Ref)
@@ -241,22 +279,8 @@ public sealed partial class FormReflog : GitModuleForm
         _sortColumn = column;
 
         RefLine? selectedRefLine = gridReflog.SelectedItem as RefLine;
-        IEnumerable<RefLine> ordered = column switch
-        {
-            nameof(RefLine.Sha) => OrderBy(_refLines, refLine => refLine.Sha.ToString(), StringComparer.Ordinal),
-            nameof(RefLine.Ref) => OrderBy(_refLines, refLine => refLine.Ref, StringComparer.Ordinal),
-            _ => OrderBy(_refLines, refLine => refLine.Action, StringComparer.CurrentCulture),
-        };
-        SetRefLines(ordered.ToArray(), selectedRefLine);
+        SetRefLines(SortableRefLineList.Sort(_refLines, column, _sortAscending), selectedRefLine);
     }
-
-    private IEnumerable<RefLine> OrderBy(
-        IEnumerable<RefLine> refLines,
-        Func<RefLine, string> selector,
-        StringComparer comparer)
-        => _sortAscending
-            ? refLines.OrderBy(selector, comparer)
-            : refLines.OrderByDescending(selector, comparer);
 
     private void SetRefLines(IReadOnlyList<RefLine> refLines, RefLine? selectedRefLine)
     {
@@ -271,10 +295,19 @@ public sealed partial class FormReflog : GitModuleForm
     private void createABranchOnThisCommitToolStripMenuItem_Click(object? sender, EventArgs e)
     {
         ObjectId objectId = GetShaOfRefLine();
-        if (!objectId.IsZero)
+        if (objectId.IsZero)
         {
-            UICommands.StartCreateBranchDialog(this, objectId);
+            return;
         }
+
+        UICommands.DoActionOnRepo(() =>
+        {
+            using FormCreateBranch form = new(UICommands, objectId);
+            form.CheckoutAfterCreation = false;
+            form.UserAbleToChangeRevision = false;
+            form.CouldBeOrphan = false;
+            return form.ShowDialog(this) == WinFormsShims.DialogResult.OK;
+        });
     }
 
     private ObjectId GetShaOfRefLine()
@@ -285,6 +318,18 @@ public sealed partial class FormReflog : GitModuleForm
 
     private void resetCurrentBranchOnThisCommitToolStripMenuItem_Click(object? sender, EventArgs e)
     {
+        if (GetSelectedRefLine() is not RefLine refLine)
+        {
+            return;
+        }
+
+        // Another Git process can change the working directory or checkout while this dialog is open.
+        SetRepositoryState(Module.IsDirtyDir(), Module.GetSelectedBranch());
+        if (!_isBranchCheckedOut)
+        {
+            return;
+        }
+
         if (_isDirtyDir
             && MessageBoxes.Show(
                 this,
@@ -293,11 +338,6 @@ public sealed partial class FormReflog : GitModuleForm
                 WinFormsShims.MessageBoxButtons.YesNo,
                 WinFormsShims.MessageBoxIcon.Warning,
                 WinFormsShims.MessageBoxDefaultButton.Button2) == WinFormsShims.DialogResult.No)
-        {
-            return;
-        }
-
-        if (GetSelectedRefLine() is not RefLine refLine)
         {
             return;
         }
@@ -322,7 +362,7 @@ public sealed partial class FormReflog : GitModuleForm
 
     private void linkCurrentBranch_LinkClicked(object? sender, EventArgs e)
     {
-        Branches.SelectedItem = _currentBranch;
+        Branches.SelectedIndex = _branchRefs.IndexOf(GitRefName.RefsHeadsPrefix + _currentBranch);
     }
 
     private void linkHead_Click(object? sender, EventArgs e)
@@ -357,18 +397,27 @@ public sealed partial class FormReflog : GitModuleForm
 
     private RefLine? GetSelectedRefLine() => gridReflog.SelectedItem as RefLine;
 
-    private void gridReflog_MouseClick(object? sender, PointerPressedEventArgs e)
+    private void gridReflog_MouseClick(object? sender, PointerReleasedEventArgs e)
     {
-        PointerPoint point = e.GetCurrentPoint(gridReflog);
-        if (!point.Properties.IsRightButtonPressed)
+        if (e.Pointer.Type != PointerType.Mouse
+            || e.Source is not Avalonia.Visual source
+            || !new Avalonia.Rect(gridReflog.Bounds.Size).Contains(e.GetPosition(gridReflog))
+            || source.FindAncestorOfType<Avalonia.Controls.Primitives.ScrollBar>(includeSelf: true) is not null)
         {
             return;
         }
 
-        ListBoxItem? item = (e.Source as Avalonia.Visual)?.FindAncestorOfType<ListBoxItem>(includeSelf: true);
+        // Select the row before Avalonia raises the native right-click ContextRequested event.
+        ListBoxItem? item = source.FindAncestorOfType<ListBoxItem>(includeSelf: true);
         if (item?.DataContext is RefLine refLine)
         {
             gridReflog.SelectedItem = refLine;
+        }
+
+        // WinForms opens the same menu for the rest of the grid's mouse clicks.
+        if (e.InitialPressMouseButton != MouseButton.Right)
+        {
+            contextMenuStripReflog.Open(gridReflog);
         }
     }
 
@@ -408,31 +457,6 @@ public sealed partial class FormReflog : GitModuleForm
         {
             textBlock.Text = text;
         }
-    }
-
-    internal TestAccessor GetTestAccessor() => new(this);
-
-    internal readonly struct TestAccessor(FormReflog form)
-    {
-        public ComboBox Branches => form.Branches;
-        public MenuItem Copy => form.copySha1ToolStripMenuItem;
-        public MenuItem CreateBranch => form.createABranchOnThisCommitToolStripMenuItem;
-        public ListBox Reflog => form.gridReflog;
-        public MenuItem Reset => form.resetCurrentBranchOnThisCommitToolStripMenuItem;
-        public IReadOnlyList<RefLine> RefLines => form._refLines;
-        public HyperlinkButton CurrentBranch => form.linkCurrentBranch;
-        public TextBlock DirtyWorkingDirectory => form.lblDirtyWorkingDirectory;
-        public FormResetCurrentBranch.ResetType ResetType => form.GetResetType();
-
-        public static IReadOnlyList<RefLine> Parse(string output) => ParseReflogOutput(output);
-
-        public void SetRefLines(IReadOnlyList<RefLine> refLines, RefLine? selectedRefLine = null)
-            => form.SetRefLines(refLines, selectedRefLine);
-
-        public void SetRepositoryState(bool isDirtyDir, string currentBranch)
-            => form.SetRepositoryState(isDirtyDir, currentBranch);
-
-        public void SortByRef() => form.SortBy(nameof(RefLine.Ref));
     }
 }
 

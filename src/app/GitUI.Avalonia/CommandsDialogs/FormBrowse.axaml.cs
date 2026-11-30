@@ -327,8 +327,6 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
         fileTree.UICommandsSource = this;
         notificationBarBisectInProgress.UICommandsSource = this;
         notificationBarGitActionInProgress.UICommandsSource = this;
-        Activated += (_, e) => OnActivated(e);
-        Deactivated += (_, e) => OnDeactivate(e);
         _consoleEmulatorsRegistry = UICommands.GetService(typeof(IConsoleEmulatorsRegistry)) as IConsoleEmulatorsRegistry;
         _controller = new GpgInfoProvider(new GitGpgController(() => Module));
         _aheadBehindDataProvider = new AheadBehindDataProvider(() => Module.GitExecutable);
@@ -435,12 +433,6 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
         _gitStatusMonitor = new GitStatusMonitor(this, () => WindowState == WindowState.Minimized);
         _gitStatusMonitor.GitStatusMonitorStateChanged += GitStatusMonitorStateChanged;
         _gitStatusMonitor.GitWorkingDirectoryStatusChanged += GitWorkingDirectoryStatusChanged;
-
-        if (_isFileHistoryMode && leftPanel.IsVisible)
-        {
-            _fileBlameHistoryLeftPanelStartupState = true;
-            toggleLeftPanel_Click(this, EventArgs.Empty);
-        }
 
         InitializeComplete();
         _NO_TRANSLATE_WorkingDir.Initialize(() => UICommands,
@@ -586,7 +578,9 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
         _splitterManager?.RestoreSplitters();
         if (_isFileHistoryMode)
         {
+            _fileBlameHistoryLeftPanelStartupState = !leftPanel.IsVisible;
             SetMainPanelCollapsed(panel1: true, collapsed: true);
+            RefreshLayoutToggleButtonStates();
         }
 
         // All app init is done, make all repo related similar to switching repos
@@ -643,8 +637,15 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
         }
     }
 
-    private void OnActivated(EventArgs e)
+    protected override void OnActivated(EventArgs e)
     {
+        // The Avalonia preview constructor has no repository to refresh.
+        if (!_hasRuntimeCommands)
+        {
+            base.OnActivated(e);
+            return;
+        }
+
         // wait for windows to really be displayed, which isn't necessarily the case in OnLoad()
         if (_windowsJumpListManager?.NeedsJumpListCreation is true)
         {
@@ -660,31 +661,35 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
         _windowsJumpListManager?.EnableThumbnailToolbar(_dashboard?.IsVisible is not true && Module.IsValidGitWorkingDir());
 
         Dispatcher.UIThread.Post(OnActivate);
+        base.OnActivated(e);
     }
 
-    private void OnDeactivate(EventArgs e)
+    protected override void OnDeactivate(EventArgs e)
     {
-        bool formDeactivatedByOwnModalDialog = ApplicationForms.ActiveForm is not null;
-        _windowsJumpListManager?.EnableThumbnailToolbar(!formDeactivatedByOwnModalDialog && _dashboard?.IsVisible is not true && Module.IsValidGitWorkingDir());
+        if (_hasRuntimeCommands)
+        {
+            bool formDeactivatedByOwnModalDialog = ApplicationForms.ActiveForm is not null;
+            _windowsJumpListManager?.EnableThumbnailToolbar(!formDeactivatedByOwnModalDialog && _dashboard?.IsVisible is not true && Module.IsValidGitWorkingDir());
+        }
+
+        base.OnDeactivate(e);
     }
 
-    private void OnFormClosing(WindowClosingEventArgs e)
+    protected override void OnFormClosing(WindowClosingEventArgs e)
     {
         // Restore state at startup if file history mode, ignore the forced setting
-        if (_isFileHistoryMode && _fileBlameHistoryLeftPanelStartupState && !leftPanel.IsVisible)
+        if (_isFileHistoryMode)
         {
-            SetMainPanelCollapsed(panel1: true, collapsed: false);
+            SetMainPanelCollapsed(panel1: true, collapsed: _fileBlameHistoryLeftPanelStartupState);
         }
 
         _splitterManager?.SaveSplitters();
         SaveApplicationSettings();
+        base.OnFormClosing(e);
     }
 
-    private void OnFormClosed(EventArgs e)
+    protected override void OnFormClosed(EventArgs e)
     {
-        ToolStripMain.Dispose();
-        ToolStripFilters.Strip.Dispose();
-        ToolStripScripts.Dispose();
         if (_hasRuntimeCommands)
         {
             PluginRegistry.Unregister(UICommands);
@@ -722,6 +727,7 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
         DragDrop.RemoveDragEnterHandler(this, FormBrowse_DragEnter);
         DragDrop.RemoveDragOverHandler(this, FormBrowse_DragEnter);
         DragDrop.RemoveDropHandler(this, FormBrowse_DragDrop);
+        base.OnFormClosed(e);
     }
 
     protected override void OnUICommandsChanged(GitUICommandsChangedEventArgs e)
@@ -744,7 +750,10 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
     // Framework constraint: Avalonia routes this native callback instead of overriding WinForms WndProc.
     private nint WndProc(nint windowHandle, uint message, nint wordParameter, nint longParameter, ref bool handled)
     {
-        if (message == _closeAllMessage || (message == WindowsCloseRequests.SystemCommand && wordParameter == WindowsCloseRequests.CloseCommand))
+        // A failed native registration returns zero, which denotes WM_NULL in a received message.
+        if ((_closeAllMessage != 0 && message == _closeAllMessage)
+            || (message == WindowsCloseRequests.SystemCommand
+                && (wordParameter & WindowsCloseRequests.SystemCommandMask) == WindowsCloseRequests.CloseCommand))
         {
             // Application close is requested, e.g. using the Taskbar context menu.
             // This request is directed to the main form also if a modal form like FormCommit is on top.
@@ -935,7 +944,7 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
         // Pre-warm the ahead/behind cache in the background so the revision grid can pick it up synchronously. GetData checks the AppSetting itself.
         ThreadHelper.FileAndForget(() => _ = _aheadBehindDataProvider?.GetData());
 
-        RevisionGrid.PerformRefreshRevisions(getRefs, forceRefresh: true);
+        RevisionGrid.PerformRefreshRevisions(getRefs, forceRefreshRefs: true);
 
         InternalInitialize();
         ToolStripFilters.RefreshRevisionFunction(getRefs);
@@ -1607,6 +1616,7 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
 
         if (below)
         {
+            CommitInfoTabControl.InsertIfNotExists(0, CommitInfoTabPage);
             if (selectCommitInfoTab)
             {
                 CommitInfoTabControl.SelectedItem = CommitInfoTabPage;
@@ -1618,6 +1628,8 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
             {
                 CommitInfoTabControl.SelectedItem = DiffTabPage;
             }
+
+            CommitInfoTabControl.RemoveIfExists(CommitInfoTabPage);
         }
 
         RefreshLayoutToggleButtonStates();
@@ -1920,17 +1932,23 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
 
         // Don't show the "GPG" tab for artificial commits
         bool showGpgInfoTab = revision?.IsArtificial is false && AppSettings.ShowGpgInformation;
-        GpgInfoTabPage.IsVisible = showGpgInfoTab;
         if (!showGpgInfoTab)
         {
             if (CommitInfoTabControl.SelectedItem == GpgInfoTabPage)
             {
-                CommitInfoTabControl.SelectedItem = TreeTabPage;
-                GpgInfoTabPage.IsVisible = false;
+                // WinForms selects the first tab when its selected page is removed.
+                CommitInfoTabControl.SelectedIndex = 0;
             }
 
+            CommitInfoTabControl.RemoveIfExists(GpgInfoTabPage);
+            GpgInfoTabPage.IsVisible = false;
             return;
         }
+
+        GpgInfoTabPage.IsVisible = true;
+        int index = CommitInfoTabControl.Items.IndexOf(TreeTabPage);
+        Debug.Assert(index != -1, "TabControl should contain file tree tab page");
+        CommitInfoTabControl.InsertIfNotExists(index + 1, GpgInfoTabPage);
 
         if (CommitInfoTabControl.SelectedItem == GpgInfoTabPage)
         {
@@ -2155,10 +2173,19 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
             return;
         }
 
-        bool selectingGpgInfo = CommitInfoTabControl.SelectedItem == GpgInfoTabPage;
+        object? selectedTab = CommitInfoTabControl.SelectedItem;
+        bool selectingGpgInfo = selectedTab == GpgInfoTabPage;
         if (!selectingGpgInfo)
         {
-            RefreshSelection();
+            // Avalonia is still updating the selection indices, so refresh dynamic tabs after this event.
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (!_loadOperationsCancellationTokenSource.IsCancellationRequested
+                    && ReferenceEquals(selectedTab, CommitInfoTabControl.SelectedItem))
+                {
+                    RefreshSelection();
+                }
+            });
         }
 
         if (CommitInfoTabControl.SelectedItem == TreeTabPage)
@@ -2301,33 +2328,70 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
 
         UICommands = UICommands.WithGitModule(module);
         RevisionGrid.OnRepositoryChanged();
-        if (Module.IsValidGitWorkingDir())
+
+        // The native dashboard also clears the old repository's filters when its working directory changes.
+        bool isValidGitWorkingDir = Module.IsValidGitWorkingDir();
+        RevisionGrid.SuspendRefreshRevisions();
+        try
         {
-            AppSettings.RecentWorkingDir = Module.WorkingDir;
-            HideDashboard();
+            if (isValidGitWorkingDir)
+            {
+                string path = Module.WorkingDir;
+                AppSettings.RecentWorkingDir = path;
+
+                HideDashboard();
+            }
+
+            StringComparison pathComparison = OperatingSystem.IsWindows()
+                ? StringComparison.OrdinalIgnoreCase
+                : StringComparison.Ordinal;
+            if (!string.Equals(originalWorkingDir, Module.WorkingDir, pathComparison))
+            {
+                ChangeTerminalActiveFolder(Module.WorkingDir);
+
+#if DEBUG
+                if (isValidGitWorkingDir)
+                {
+                    // Current encodings
+                    Debug.WriteLine($"Encodings for {Module.WorkingDir}");
+                    Debug.WriteLine($"Files content encoding: {Module.FilesEncoding.EncodingName}");
+                    Debug.WriteLine($"Commit encoding: {Module.CommitEncoding.EncodingName}");
+                    if (Module.LogOutputEncoding.CodePage != Module.CommitEncoding.CodePage)
+                    {
+                        Debug.WriteLine($"Log output encoding: {Module.LogOutputEncoding.EncodingName}");
+                    }
+                }
+#endif
+
+                // Reset the filter when switching repos
+
+                // If we're applying custom branch or revision filters - reset them
+                RevisionGrid.ResetAllFilters();
+                ToolStripFilters.ClearQuickFilters();
+                revisionDiff.RepositoryChanged();
+
+                _selectedRevisionUpdatedTargets = UpdateTargets.None;
+            }
+
+            if (isValidGitWorkingDir)
+            {
+                RevisionInfo.SetRevisionWithChildren(revision: null, children: []);
+            }
+        }
+        finally
+        {
+            // The refresh must not be skipped if anything above failed, the grid would keep displaying
+            // the revisions of the previous repository, and the suspend counter would stay unbalanced.
+            RevisionGrid.ResumeRefreshRevisions();
+
+            if (isValidGitWorkingDir)
+            {
+                RefreshRevisions();
+                SetShortcutKeyDisplayStringsFromHotkeySettings();
+            }
         }
 
-        StringComparison pathComparison = OperatingSystem.IsWindows()
-            ? StringComparison.OrdinalIgnoreCase
-            : StringComparison.Ordinal;
-        if (!string.Equals(originalWorkingDir, Module.WorkingDir, pathComparison))
-        {
-            ChangeTerminalActiveFolder(Module.WorkingDir);
-
-            // Reset the filter when switching repos
-            // If we're applying custom branch or revision filters - reset them
-            RevisionGrid.ResetAllFilters();
-            ToolStripFilters.ClearQuickFilters();
-            revisionDiff.RepositoryChanged();
-
-            _selectedRevisionUpdatedTargets = UpdateTargets.None;
-        }
-
-        if (Module.IsValidGitWorkingDir())
-        {
-            RefreshRevisions();
-        }
-        else
+        if (!isValidGitWorkingDir)
         {
             InternalInitialize();
         }
@@ -2590,7 +2654,7 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
 
         CommitInfoTabControl.SelectedItem = TreeTabPage;
 
-        AppSettings.ShowSplitViewLayout = true;
+        AppSettings.ShowSplitViewLayout.Value = true;
         RefreshSplitViewLayout();
 
         fileTree.ExecuteCommand(RevisionDiffControl.Command.FindFile);
@@ -3478,7 +3542,8 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
 
     public void ChangeTerminalActiveFolder(string path)
     {
-        if (_terminal?.IsShellRunning is true)
+        // The PTY runner can receive the latest repository before its asynchronous start completes.
+        if (_terminal is not null)
         {
             _terminal.ChangeWorkingDirectory(path);
         }
@@ -3498,7 +3563,7 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
     private void toggleSplitViewLayout_Click(object? sender, EventArgs e)
     {
         RememberWorkspaceDimensions();
-        AppSettings.ShowSplitViewLayout = !AppSettings.ShowSplitViewLayout;
+        AppSettings.ShowSplitViewLayout.Value = !AppSettings.ShowSplitViewLayout;
         RefreshSplitViewLayout();
     }
 
@@ -3525,7 +3590,7 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
     private void CommitInfoPositionClick(object sender, EventArgs e)
     {
         CommitInfoPosition[] positions = Enum.GetValues<CommitInfoPosition>();
-        int next = ((int)AppSettings.CommitInfoPosition + 1) % positions.Length;
+        int next = ((int)AppSettings.CommitInfoPosition.Value + 1) % positions.Length;
         SetCommitInfoPosition((CommitInfoPosition)next);
     }
 
@@ -3541,7 +3606,7 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
     private void SetCommitInfoPosition(CommitInfoPosition position)
     {
         RememberWorkspaceDimensions();
-        AppSettings.CommitInfoPosition = position;
+        AppSettings.CommitInfoPosition.Value = position;
         ApplyRevisionInfoLayout(refreshCommitInfoPositionToolTip: true);
     }
 
@@ -3669,7 +3734,7 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
 
     private void RefreshCommitInfoPositionToolTip()
     {
-        MenuItem selectedItem = AppSettings.CommitInfoPosition switch
+        MenuItem selectedItem = AppSettings.CommitInfoPosition.Value switch
         {
             CommitInfoPosition.BelowList => commitInfoBelowMenuItem,
             CommitInfoPosition.LeftwardFromList => commitInfoLeftwardMenuItem,
@@ -3721,7 +3786,7 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
     {
         // Avalonia does not execute a closed submenu item's InputGesture, so route the
         // original static F12 accelerator through the owning form.
-        MenuItem gitCommandLog = toolsToolStripMenuItem.GetTestAccessor().GitCommandLogMenuItem;
+        MenuItem gitCommandLog = toolsToolStripMenuItem.GitCommandLogMenuItem;
         if (gitCommandLog.InputGesture?.Matches(e) == true)
         {
             gitCommandLog.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent, gitCommandLog));
@@ -3749,15 +3814,12 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
         }
     }
 
-    protected override void OnClosing(WindowClosingEventArgs e)
-    {
-        OnFormClosing(e);
-        base.OnClosing(e);
-    }
-
     protected override void OnClosed(EventArgs e)
     {
-        OnFormClosed(e);
+        ((IDisposable)fileToolStripMenuItem).Dispose();
+        ToolStripMain.Dispose();
+        ToolStripFilters.Strip.Dispose();
+        ToolStripScripts.Dispose();
         base.OnClosed(e);
     }
 

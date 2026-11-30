@@ -97,21 +97,28 @@ public partial class FormRevertCommit : GitExtensionsDialog
         _isMerge = Module.IsMerge(Revision.ObjectId);
 
         // We need to hide these optional components first to get a correct base value of PreferredMinimumHeight
-        parentsPanel.IsVisible = _isMerge;
+        parentsPanel.IsVisible = false;
         lvParentsList.ItemsSource = null;
+        double preferredMinimumHeight = Math.Max(MinHeight, PreferredMinimumHeight);
 
-        if (!_isMerge)
+        if (_isMerge)
         {
-            return;
+            IReadOnlyList<GitRevision> parents = Module.GetParentRevisions(Revision.ObjectId);
+            RevertParentRow[] rows = parents
+                .Select((parent, index) => new RevertParentRow(index + 1, parent))
+                .ToArray();
+            lvParentsList.Height = _lvParentsListControlHeight + (_parentsListItemHeight * rows.Length);
+            lvParentsList.ItemsSource = rows;
+            lvParentsList.SelectedIndex = rows.Length == 0 ? -1 : 0;
+            parentsPanel.IsVisible = true;
+
+            // Avalonia measures the updated content including the native list header and rows.
+            tlPnlMain.InvalidateMeasure();
+            MainPanel.InvalidateMeasure();
+            preferredMinimumHeight = Math.Max(preferredMinimumHeight, PreferredMinimumHeight);
         }
 
-        IReadOnlyList<GitRevision> parents = Module.GetParentRevisions(Revision.ObjectId);
-        RevertParentRow[] rows = parents
-            .Select((parent, index) => new RevertParentRow(index + 1, parent))
-            .ToArray();
-        lvParentsList.Height = _lvParentsListControlHeight + (_parentsListItemHeight * rows.Length);
-        lvParentsList.ItemsSource = rows;
-        lvParentsList.SelectedIndex = rows.Length == 0 ? -1 : 0;
+        MinHeight = preferredMinimumHeight;
     }
 
     private Control CreateParentRow(RevertParentRow? parentRow, INameScope? nameScope)
@@ -169,9 +176,16 @@ public partial class FormRevertCommit : GitExtensionsDialog
         string existingCommitMessage = ThreadHelper.JoinableTaskFactory.Run(
             () => commitMessageManager.GetMergeOrCommitMessageAsync());
 
-        // Don't verify whether the command is successful.
+        const string operationHead = "REVERT_HEAD";
+        bool wasPending = IsOperationPending();
+
+        // Don't require the command to succeed.
         // If it fails, likely there is a conflict that needs to be resolved.
-        FormProcess.ShowDialog(this, UICommands, arguments: command.Value, Module.WorkingDir, input: null, useDialogSettings: true);
+        bool succeeded = FormProcess.ShowDialog(this, UICommands, arguments: command.Value, Module.WorkingDir, input: null, useDialogSettings: true);
+        if (!succeeded && (wasPending || !IsOperationPending()))
+        {
+            return;
+        }
 
         if (!string.IsNullOrWhiteSpace(existingCommitMessage))
         {
@@ -198,6 +212,12 @@ public partial class FormRevertCommit : GitExtensionsDialog
         MergeConflictHandler.HandleMergeConflicts(UICommands, this, AutoCommit.IsChecked == true);
         DialogResult = WinFormsShims.DialogResult.OK;
         Close();
+
+        bool IsOperationPending()
+            => Module.InTheMiddleOfConflictedMerge(throwOnErrorExit: false)
+                || Module.GitExecutable.Execute(
+                    $"-c core.warnAmbiguousRefs=false rev-parse --symbolic-full-name --verify {operationHead}",
+                    throwOnErrorExit: false).StandardOutput.Trim() == operationHead;
     }
 
     private ArgumentString? BuildRevertCommand()
@@ -227,20 +247,6 @@ public partial class FormRevertCommit : GitExtensionsDialog
     private void btnAbort_Click(object? sender, EventArgs e)
     {
         DialogResult = WinFormsShims.DialogResult.Cancel;
-    }
-
-    internal TestAccessor GetTestAccessor() => new(this);
-
-    internal readonly struct TestAccessor(FormRevertCommit form)
-    {
-        public Button Abort => form.btnAbort;
-        public CheckBox AutoCommit => form.AutoCommit;
-        public ListBox Parents => form.lvParentsList;
-        public bool ParentsVisible => form.parentsPanel.IsVisible;
-        public Button Revert => form.Revert;
-
-        public ArgumentString? BuildRevertCommand() => form.BuildRevertCommand();
-        public void Load() => form.LoadRevisionInfo();
     }
 }
 

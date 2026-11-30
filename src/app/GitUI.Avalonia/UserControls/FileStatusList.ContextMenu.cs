@@ -1,12 +1,16 @@
+using System.Text;
 using Avalonia.Controls;
+using Avalonia.Input.Platform;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using GitCommands;
 using GitCommands.Git;
 using GitCommands.Git.Extended;
+using GitCommands.Settings;
 using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
+using GitExtensions.Extensibility.Settings;
 using GitExtUtils;
 using GitUI.CommandsDialogs;
 using GitUI.CommandsDialogs.BrowseDialog;
@@ -16,6 +20,7 @@ using GitUI.ScriptsEngine;
 using GitUI.UserControls;
 using GitUI.UserControls.RevisionGrid;
 using GitUIPluginInterfaces;
+using Microsoft.VisualStudio.Threading;
 using ResourceManager;
 using WinFormsShims = GitExtensions.Shims.WinForms;
 
@@ -76,6 +81,9 @@ partial class FileStatusList
     private readonly IFileStatusListContextMenuController _itemContextMenuController = new FileStatusListContextMenuController();
     private readonly CancellationTokenSequence _interactiveAddResetChunkSequence = new();
     private readonly RememberFileContextMenuController _rememberFileContextMenuController = RememberFileContextMenuController.Default;
+    private readonly TranslationString _aiCaption = new("AI prompt");
+    private readonly TranslationString _aiNoChanges = new("No changes found for the selected files.");
+    private readonly TranslationString _aiPromptCopied = new("AI prompt with {0} chars copied to clipboard.");
     private readonly TranslationString _deleteSelectedFilesCaption = new("Delete");
     private readonly TranslationString _deleteSelectedFiles = new("Are you sure you want to delete the selected file(s)?");
     private readonly TranslationString _deleteFailed = new("Delete file failed");
@@ -105,20 +113,46 @@ partial class FileStatusList
 
     private void AddFileToIgnoreFile(bool localExclude)
     {
-        string[] fileNames = SelectedFolder is { Length: > 0 } selectedFolder
-            ? [$"/{selectedFolder}/"]
-            : [.. SelectedItems.Select(item => "/" + item.Item.Name)];
+        string[] paths = SelectedFolder is { Length: > 0 } selectedFolder
+            ? [selectedFolder + "/"]
+            : [.. SelectedItems.Select(item => item.Item.Name)];
+        if (paths.Any(path => path.Contains('\r') || path.Contains('\n')))
+        {
+            MessageBoxes.ShowError(GetOwner(), "Git ignore rules cannot represent filenames containing line breaks.", TranslatedStrings.Error);
+            return;
+        }
+
+        // Status names are literal even though the dialog also accepts manually entered Git patterns.
+        string[] fileNames = [.. paths.Select(EscapeGitIgnorePath)];
         if (fileNames.Length > 0
             && TryGetUICommandsDirect(out IGitUICommands? commands)
             && commands.StartAddToGitIgnoreDialog(GetOwner(), localExclude, fileNames))
         {
             RequestRefresh();
         }
+
+        return;
+
+        static string EscapeGitIgnorePath(string path)
+        {
+            StringBuilder pattern = new("/");
+            foreach (char character in path)
+            {
+                if (character is '\\' or '*' or '?' or '[' or ']' or ' ')
+                {
+                    pattern.Append('\\');
+                }
+
+                pattern.Append(character);
+            }
+
+            return pattern.ToString();
+        }
     }
 
     private void AssumeUnchanged_Click(object sender, EventArgs e)
     {
-        Module.AssumeUnchangedFiles([.. SelectedItems.Items()], tsmiAssumeUnchanged.IsChecked, out _);
+        GitIndexPaths.AssumeUnchangedFiles(Module, SelectedItems.Items(), tsmiAssumeUnchanged.IsChecked);
         RequestRefresh();
     }
 
@@ -207,6 +241,41 @@ partial class FileStatusList
         _cherryPickChanges?.Invoke();
     }
 
+    private void CopyAiPromptToClipboard_Click(object sender, EventArgs e)
+    {
+        List<FileStatusItem> selectedItems = [.. SelectedItems];
+        IGitModule module = Module;
+
+        // Avalonia requires a live top level to resolve the clipboard before the asynchronous diff read.
+        IClipboard? clipboard = TopLevel.GetTopLevel(this)?.Clipboard;
+        ThreadHelper.FileAndForget(async () =>
+            {
+                StringBuilder prompt = new();
+                SettingsSource effectiveSettings = module.GetEffectiveSettings();
+                prompt.AppendLine(DetailedSettings.AiDiffPromptPrefix.ValueOrDefault(effectiveSettings));
+                int lengthBeforeDiffs = prompt.Length;
+
+                const int contextLinesForAi = 10;
+                await DiffProvider.AppendDiffsAsync(prompt, selectedItems, module, contextLinesForAi);
+
+                await this.SwitchToMainThreadAsync();
+
+                if (prompt.Length == lengthBeforeDiffs)
+                {
+                    MessageBoxes.Show(GetOwner(), _aiNoChanges.Text, _aiCaption.Text, WinFormsShims.MessageBoxButtons.OK);
+                    return;
+                }
+
+                prompt.Append(DetailedSettings.AiDiffPromptSuffix.ValueOrDefault(effectiveSettings));
+
+                if (clipboard is not null)
+                {
+                    await clipboard.SetTextAsync(prompt.ToString());
+                    MessageBoxes.Show(GetOwner(), string.Format(_aiPromptCopied.Text, prompt.Length), _aiCaption.Text, WinFormsShims.MessageBoxButtons.OK);
+                }
+            });
+    }
+
     private void CommitSubmoduleChanges_Click(object sender, EventArgs e)
     {
         if (!TryGetUICommandsDirect(out IGitUICommands? commands))
@@ -226,35 +295,62 @@ partial class FileStatusList
     private void DeleteFile_Click(object sender, EventArgs e)
     {
         FileStatusItem[] selected = [.. SelectedItems];
-        if (selected.Length == 0
-            || MessageBoxes.Show(
+        if (selected.Length == 0)
+        {
+            return;
+        }
+
+        try
+        {
+            IGitModule module = Module;
+            (string? Path, bool? IsDirectory)[] targets = [.. selected.Where(item => !item.Item.IsSubmodule)
+                .Select(item =>
+                {
+                    string? path = _fullPathResolver.Resolve(item.Item.Name);
+                    return (path, GetDirectoryState(path));
+                })];
+            if (MessageBoxes.Show(
                 GetOwner(),
                 _deleteSelectedFiles.Text,
                 _deleteSelectedFilesCaption.Text,
                 WinFormsShims.MessageBoxButtons.YesNo,
                 WinFormsShims.MessageBoxIcon.Warning) != WinFormsShims.DialogResult.Yes)
-        {
-            return;
-        }
-
-        StoreNextItemToSelect();
-        try
-        {
-            // If any file is staged, it must be unstaged
-            Module.BatchUnstageFiles(selected
-                .Where(item => item.Item.Staged == StagedStatus.Index)
-                .Select(item => item.Item));
-            foreach (FileStatusItem item in selected.Where(item => !item.Item.IsSubmodule))
             {
-                string? path = _fullPathResolver.Resolve(item.Item.Name);
-                if (Directory.Exists(path))
+                return;
+            }
+
+            try
+            {
+                // The native confirmation can dispatch file changes before it returns.
+                foreach ((string? path, bool? isDirectory) in targets)
                 {
-                    Directory.Delete(path, recursive: true);
+                    if (GetDirectoryState(path) != isDirectory)
+                    {
+                        throw new IOException($"The selected path changed while the delete confirmation was open.{Environment.NewLine}{path}");
+                    }
                 }
-                else if (File.Exists(path))
+
+                StoreNextItemToSelect();
+
+                // If any file is staged, it must be unstaged
+                GitIndexPaths.BatchUnstageFiles(module, selected
+                    .Where(item => item.Item.Staged == StagedStatus.Index)
+                    .Select(item => item.Item));
+                foreach ((string? path, bool? isDirectory) in targets)
                 {
-                    File.Delete(path);
+                    if (isDirectory is true && Directory.Exists(path))
+                    {
+                        Directory.Delete(path, recursive: true);
+                    }
+                    else if (isDirectory is false && File.Exists(path))
+                    {
+                        File.Delete(path);
+                    }
                 }
+            }
+            finally
+            {
+                RequestRefresh();
             }
         }
         catch (Exception exception)
@@ -266,9 +362,17 @@ partial class FileStatusList
                 WinFormsShims.MessageBoxButtons.OK,
                 WinFormsShims.MessageBoxIcon.Error);
         }
-        finally
+
+        return;
+
+        static bool? GetDirectoryState(string? path)
         {
-            RequestRefresh();
+            if (Directory.Exists(path))
+            {
+                return true;
+            }
+
+            return File.Exists(path) ? false : null;
         }
     }
 
@@ -347,8 +451,7 @@ partial class FileStatusList
 
     protected override bool ExecuteCommand(int cmd)
     {
-        WinFormsShims.Keys shortcutKeys = Hotkeys.FirstOrDefault(hotkey => hotkey.CommandCode == cmd)?.KeyData ?? WinFormsShims.Keys.None;
-        if ((FilterFilesByNameRegexFocused || FindInCommitFilesGitGrepFocused) && IsTextEditKey(shortcutKeys))
+        if ((FilterFilesByNameRegexFocused || FindInCommitFilesGitGrepFocused) && IsTextEditKey(GetShortcutKeys(cmd)))
         {
             return false;
         }
@@ -656,32 +759,40 @@ partial class FileStatusList
 
     private void Move_Click(object sender, EventArgs e)
     {
-        string? oldName = SelectedItem?.Item.Name ?? SelectedFolder?.Value;
-        if (oldName is null || !TryGetUICommandsDirect(out IGitUICommands? commands))
+        string? oldName = SelectedItem?.Item.Name;
+        bool isFolder = oldName is null;
+        oldName ??= SelectedFolder?.Value;
+        if (oldName is null || !TryGetUICommandsDirect(out IGitUICommands? commands)
+            || GetOwner() is not WinFormsShims.IWin32Window owner)
         {
             return;
         }
 
-        using IUserInputPrompt prompt = commands.GetRequiredService<ISimplePromptCreator>()
-            .Create(tsmiMove.Header?.ToString(), _newName.Text, oldName);
-        if (GetOwner() is not WinFormsShims.IWin32Window owner)
-        {
-            return;
-        }
+        string? title = tsmiMove.Header?.ToString();
+        ISimplePromptCreator promptCreator = commands.GetRequiredService<ISimplePromptCreator>();
+        MoveCommand moveCommand = new(commands.Module.GitExecutable);
+        string newName = oldName;
 
         // Repeat if name not different or if failed, let the user cancel explicitly
-        while (prompt.ShowDialog(owner) == WinFormsShims.DialogResult.OK)
+        while (true)
         {
-            MoveCommand.Arguments arguments = new(SelectedItem is null, oldName, prompt.UserInput);
-            MoveCommand command = new(Module.GitExecutable);
-            if (!command.Validate(arguments))
+            // A closed Avalonia window cannot be shown again, so keep the input in a new prompt.
+            using IUserInputPrompt prompt = promptCreator.Create(title, _newName.Text, newName);
+            if (prompt.ShowDialog(owner) != WinFormsShims.DialogResult.OK)
+            {
+                return;
+            }
+
+            newName = prompt.UserInput;
+            MoveCommand.Arguments arguments = new(isFolder, GetGitPath(oldName), GetGitPath(newName));
+            if (!moveCommand.Validate(arguments))
             {
                 continue;
             }
 
             try
             {
-                command.Execute(arguments);
+                moveCommand.Execute(arguments);
                 return;
             }
             catch (Exception exception)
@@ -689,7 +800,7 @@ partial class FileStatusList
                 MessageBoxes.Show(
                     GetOwner(),
                     exception.Message,
-                    tsmiMove.Header?.ToString() ?? _newName.Text,
+                    title ?? _newName.Text,
                     WinFormsShims.MessageBoxButtons.OK,
                     WinFormsShims.MessageBoxIcon.Error);
             }
@@ -698,6 +809,9 @@ partial class FileStatusList
                 RequestRefresh();
             }
         }
+
+        // The shared command accepts paths as operands, so make a leading dash relative explicitly.
+        static string GetGitPath(string path) => path.StartsWith('-') ? $"./{path}" : path;
     }
 
     private void OpenFilesWithDiffTool(RevisionDiffKind diffKind, object? sender)
@@ -950,9 +1064,12 @@ partial class FileStatusList
             return;
         }
 
+        IGitModule module = Module;
+        FullPathResolver fullPathResolver = new(() => module.WorkingDir);
+
         // The "new" state could change when resetting, allow user to tick the checkbox.
         // If there are only changed files, it is safe to disable the checkboc (also for restting to selected).
-        bool hasNewFiles = HasFilesWhichMayBeDeleted(items, _fullPathResolver);
+        bool hasNewFiles = HasFilesWhichMayBeDeleted(items, fullPathResolver);
         bool hasExistingFiles = items.Any(item => !(item.Item.IsUncommittedAdded || IsRenamedIndexItem(item)));
         string description = resetToParent
             ? $"{_firstRevision.Text}{DescribeRevisions([.. items.FirstRevs()])}"
@@ -976,30 +1093,28 @@ partial class FileStatusList
 
         void ResetSelectedItemsTo(bool resetToParent, bool resetAndDelete)
         {
-            FileStatusItem[] selectedItems = [.. SelectedItems];
-            if (selectedItems.Length == 0)
-            {
-                return;
-            }
-
+            // The native modal can dispatch a repository or selection refresh while the user reads it.
             try
             {
-                foreach (ObjectId id in resetToParent ? selectedItems.FirstIds() : selectedItems.SecondIds())
+                foreach (ObjectId id in resetToParent ? items.FirstIds() : items.SecondIds())
                 {
-                    if (resetToParent ? !CanResetToFirst(id, selectedItems) : !CanResetToSecond(id))
+                    FileStatusItem[] group = [.. items.Where(item =>
+                        (resetToParent ? item.FirstRevision?.ObjectId : item.SecondRevision.ObjectId) == id)];
+                    if (resetToParent ? !CanResetToFirst(id, group) : !CanResetToSecond(id))
                     {
                         // Cannot reset to artificial commit, may be included in multi selections
                         continue;
                     }
 
                     GitItemStatus[] resetItems = resetToParent
-                        ? [.. selectedItems.Items()]
-                        : [.. selectedItems.Items().Select(item => item.InvertStatus())];
-                    Module.ResetChanges(
+                        ? [.. group.Items()]
+                        : [.. group.Items().Select(item => item.InvertStatus())];
+                    GitResetChanges.ResetChanges(
+                        module,
                         id,
                         resetItems,
                         resetAndDelete,
-                        _fullPathResolver,
+                        fullPathResolver,
                         out System.Text.StringBuilder output,
                         progressAction: null);
                     if (output.Length > 0)
@@ -1049,17 +1164,22 @@ partial class FileStatusList
             return;
         }
 
+        IGitModule module = Module;
         ThreadHelper.FileAndForget(async () =>
         {
-            ObjectId blob = Module.GetFileBlobHash(item.Item.Name, item.SecondRevision.ObjectId);
+            ObjectId blob = module.GetFileBlobHash(item.Item.Name, item.SecondRevision.ObjectId);
             if (blob.IsZero)
             {
                 return;
             }
 
-            string fileName = Path.Combine(Path.GetTempPath(), PathUtil.GetFileName(item.Item.Name)).ToNativePath();
-            await Module.SaveBlobAsAsync(fileName, blob.ToString());
-            onSaved(fileName);
+            // External applications can reopen the original snapshot after a later command opens the same basename.
+            using TemporaryFileExport export = new(PathUtil.GetFileName(item.Item.Name));
+            await module.SaveBlobAsAsync(export.FileName, blob.ToString());
+            if (File.Exists(export.FileName))
+            {
+                onSaved(export.Retain());
+            }
         });
     }
 
@@ -1087,8 +1207,14 @@ partial class FileStatusList
 
     private void SkipWorktree_Click(object sender, EventArgs e)
     {
-        Module.SkipWorktreeFiles([.. SelectedItems.Items()], tsmiSkipWorktree.IsChecked, out _);
-        RequestRefresh();
+        IGitModule module = Module;
+        GitItemStatus[] files = [.. SelectedItems.Items()];
+        bool skipWorktree = tsmiSkipWorktree.IsChecked;
+        this.InvokeAndForget(async () =>
+        {
+            await GitIndexPaths.SkipWorktreeFilesAsync(module, files, skipWorktree);
+            RequestRefresh();
+        });
     }
 
     private void StageFile_Click(object sender, EventArgs e)
@@ -1102,7 +1228,7 @@ partial class FileStatusList
         GitItemStatus[] files = [.. SelectedItems
             .Where(item => item.Item.Staged == StagedStatus.WorkTree)
             .Select(item => item.Item)];
-        Module.StageFiles(files, out _);
+        GitIndexPaths.StageFiles(Module, files, out _);
         RequestRefresh();
     }
 
@@ -1147,7 +1273,7 @@ partial class FileStatusList
             return;
         }
 
-        if (Module.StopTrackingFile(fileName))
+        if (GitIndexPaths.StopTrackingFile(Module, fileName))
         {
             RequestRefresh();
             return;
@@ -1172,7 +1298,7 @@ partial class FileStatusList
         GitItemStatus[] files = [.. SelectedItems
             .Where(item => item.Item.Staged == StagedStatus.Index)
             .Select(item => item.Item)];
-        Module.BatchUnstageFiles(files);
+        GitIndexPaths.BatchUnstageFiles(Module, files);
         RequestRefresh();
     }
 
@@ -1280,6 +1406,8 @@ partial class FileStatusList
 
         ToolTip.SetTip(tsmiSkipWorktree, _skipWorktreeToolTip.Text);
         ToolTip.SetTip(tsmiAssumeUnchanged, _assumeUnchangedToolTip.Text);
+
+        tsmiCopyAiPromptToClipboard.IsEnabled = selectionInfo.SelectedGitItemCount > 0;
     }
 
     private void UpdateSubmodule_Click(object sender, EventArgs e)
@@ -1340,6 +1468,7 @@ partial class FileStatusList
         tsmiSaveAs.Click += SaveAs_Click;
         tsmiMove.Click += Move_Click;
         tsmiDeleteFile.Click += DeleteFile_Click;
+        tsmiCopyAiPromptToClipboard.Click += CopyAiPromptToClipboard_Click;
         tsmiAddFileToGitIgnore.Click += AddFileToGitIgnore_Click;
         tsmiAddFileToGitInfoExclude.Click += AddFileToGitInfoExclude_Click;
         tsmiSkipWorktree.Click += SkipWorktree_Click;
@@ -1381,7 +1510,18 @@ partial class FileStatusList
             return;
         }
 
-        if (!await PortalPickerGuard.IsAvailableAsync())
+        IGitModule module = Module;
+        string commonDirectory = StatusSorter.GetCommonDirectory(selected.Select(item => item.Item.Path)).Value;
+        string? sourceDirectory = _fullPathResolver.Resolve(commonDirectory.Length == 0 ? "." : commonDirectory);
+        IXdgDesktopPortal portal = UICommands.GetService(typeof(IXdgDesktopPortal)) as IXdgDesktopPortal ?? new XdgDesktopPortal();
+        if (!await PortalPickerGuard.IsAvailableAsync(portal) || !IsPickerOwnerCurrent())
+        {
+            return;
+        }
+
+        IStorageProvider storageProvider = topLevel.StorageProvider;
+        IStorageFolder? startLocation = sourceDirectory is null ? null : await storageProvider.TryGetFolderFromPathAsync(sourceDirectory);
+        if (!IsPickerOwnerCurrent())
         {
             return;
         }
@@ -1390,9 +1530,11 @@ partial class FileStatusList
         {
             FileStatusItem item = selected[0];
             string extension = Path.GetExtension(item.Item.Name);
-            IStorageFile? target = await PortalPickerGuard.SaveFilePickerAsync(topLevel.StorageProvider, new FilePickerSaveOptions
+            string? target = await PortalPickerGuard.SaveFilePathAsync(storageProvider, new FilePickerSaveOptions
             {
+                SuggestedStartLocation = startLocation,
                 SuggestedFileName = Path.GetFileName(item.Item.Name),
+                DefaultExtension = extension.Length == 0 ? null : extension[1..],
                 FileTypeChoices =
                 [
                     new FilePickerFileType(_saveFileFilterCurrentFormat.Text)
@@ -1404,29 +1546,55 @@ partial class FileStatusList
                         Patterns = ["*"]
                     }
                 ]
-            });
-            if (target is not null)
+            }, portal, OperatingSystem.IsLinux);
+            if (target is not null && IsPickerOwnerCurrent())
             {
-                await Module.SaveBlobAsAsync(target.Path.LocalPath, $"{item.SecondRevision.Guid}:\"{item.Item.Name}\"");
+                await SaveFileAsync(item, target, createDirectory: false);
             }
 
             return;
         }
 
-        IReadOnlyList<IStorageFolder> folders = await PortalPickerGuard.OpenFolderPickerAsync(topLevel.StorageProvider, new FolderPickerOpenOptions
+        IReadOnlyList<IStorageFolder> folders = await PortalPickerGuard.OpenFolderPickerAsync(storageProvider, new FolderPickerOpenOptions
         {
             AllowMultiple = false,
-        });
-        if (folders is not [IStorageFolder folder])
+            SuggestedStartLocation = startLocation,
+        }, portal, OperatingSystem.IsLinux);
+        if (folders is not [IStorageFolder folder] || !IsPickerOwnerCurrent())
         {
             return;
         }
 
+        // Retain filesystem path segments so spaces in a source directory stay spaces.
+        int relativeStart = commonDirectory.Length == 0 ? 0 : commonDirectory.Length + 1;
         foreach (FileStatusItem item in selected)
         {
-            string target = Path.Combine(folder.Path.LocalPath, item.Item.Name.ToNativePath());
-            Directory.CreateDirectory(Path.GetDirectoryName(target)!);
-            await Module.SaveBlobAsAsync(target, $"{item.SecondRevision.Guid}:\"{item.Item.Name}\"");
+            string target = Path.Combine(folder.Path.LocalPath, item.Item.Name[relativeStart..].ToNativePath());
+            await SaveFileAsync(item, target, createDirectory: true);
+        }
+
+        // A native picker can reply after this control detaches or its repository changes.
+        bool IsPickerOwnerCurrent()
+            => topLevel is { IsVisible: true } && ReferenceEquals(topLevel, TopLevel.GetTopLevel(this))
+                && TryGetUICommandsDirect(out IGitUICommands? commands) && ReferenceEquals(module, commands.Module);
+
+        async Task SaveFileAsync(FileStatusItem item, string target, bool createDirectory)
+        {
+            await TaskScheduler.Default;
+
+            // A diff can include a deletion. The shared writer receives an empty stream for a missing blob.
+            ObjectId blob = module.GetFileBlobHash(item.Item.Name, item.SecondRevision.ObjectId);
+            if (blob.IsZero)
+            {
+                return;
+            }
+
+            if (createDirectory)
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(target)!);
+            }
+
+            await module.SaveBlobAsAsync(target, blob.ToString());
         }
     }
 }

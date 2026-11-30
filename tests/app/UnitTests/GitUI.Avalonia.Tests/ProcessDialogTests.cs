@@ -1,3 +1,4 @@
+using System.Collections.Concurrent;
 using System.ComponentModel.Design;
 using System.Diagnostics;
 using System.Reflection;
@@ -7,7 +8,10 @@ using Avalonia.Headless.NUnit;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
+using AvaloniaEdit;
 using GitCommands;
+using GitCommands.Logging;
 using GitCommands.Settings;
 using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
@@ -15,12 +19,17 @@ using GitExtensions.Extensibility.Settings;
 using GitExtensions.Extensibility.Translations;
 using GitExtUtils;
 using GitUI;
+using GitUI.CommandsDialogs;
 using GitUI.Compat;
 using GitUI.ConsoleEmulation;
+using GitUI.ConsoleEmulation.Embedded;
+using GitUI.ConsoleEmulation.PlainText;
 using GitUI.HelperDialogs;
 using GitUI.UserControls;
+using Iciclecreek.Terminal;
 using Microsoft.VisualStudio.Threading;
 using NSubstitute;
+using Porta.Pty;
 
 namespace GitExtensionsTests;
 
@@ -71,11 +80,58 @@ public sealed class ProcessDialogTests
     }
 
     [AvaloniaTest]
+    [TestCase("added", DragDropEffects.Copy, "seedadded")]
+    [TestCase(null, DragDropEffects.None, "seed")]
+    public void PasswordInput_should_only_insert_dropped_text_at_the_pointer(string? text, DragDropEffects effect, string expected)
+    {
+        PasswordInput input = new();
+        TextBox password = input.Password;
+        password.Text = "seed";
+        Window window = new() { Content = input, Width = 350, Height = 95 };
+        window.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            password.CaretIndex = 0;
+            using DataTransfer data = new();
+            if (text is not null)
+            {
+                data.Add(DataTransferItem.CreateText(text));
+            }
+            else
+            {
+                Avalonia.Platform.Storage.IStorageFile file = Substitute.For<Avalonia.Platform.Storage.IStorageFile>();
+                data.Add(DataTransferItem.CreateFile(file));
+            }
+
+            Avalonia.Point point = new(password.Bounds.Width - 2, password.Bounds.Height / 2);
+            DragEventArgs enter = new(DragDrop.DragEnterEvent, data, password, point, KeyModifiers.None)
+            {
+                DragEffects = DragDropEffects.Move,
+            };
+            password.RaiseEvent(enter);
+            enter.DragEffects.Should().Be(effect);
+
+            DragEventArgs over = new(DragDrop.DragOverEvent, data, password, point, KeyModifiers.None);
+            password.RaiseEvent(over);
+            over.DragEffects.Should().Be(effect);
+
+            password.RaiseEvent(new DragEventArgs(DragDrop.DropEvent, data, password, point, KeyModifiers.None));
+            password.Text.Should().Be(expected);
+            DragDrop.GetAllowDrop(password).Should().BeTrue();
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
     public void FormStatus_should_construct()
     {
         using FormStatus form = new(CreateCommands(Path.GetTempPath()), GitUI.ConsoleEmulation.PlainText.PlainTextConsoleEmulatorsRegistry.Instance, useDialogSettings: false);
         form.ErrorOccurred().Should().BeFalse();
-        form.KeepDialogOpen.IsVisible.Should().BeFalse();
+        form.GetKeepDialogOpen().IsVisible.Should().BeFalse();
     }
 
     [AvaloniaTest]
@@ -103,8 +159,8 @@ public sealed class ProcessDialogTests
         // run-time one does — console included — so the designer shows the real thing.
         using FormStatus form = new();
 
-        form.pnlOutput.Children.Should().NotBeEmpty("the console control belongs to the dialog");
-        form.KeepDialogOpen.IsVisible.Should().BeFalse();
+        form.GetOutputPanel().Children.Should().NotBeEmpty("the console control belongs to the dialog");
+        form.GetKeepDialogOpen().IsVisible.Should().BeFalse();
 
         // Only the commands are absent, and asking for them says so.
         form.Invoking(f => _ = f.UICommands).Should().Throw<InvalidOperationException>()
@@ -121,7 +177,7 @@ public sealed class ProcessDialogTests
             AppSettings.CurrentTranslation = "German";
             using FormStatus form = new();
 
-            form.Abort.Content.Should().Be("_Abbrechen", "InitializeComplete must translate the dialog the loader built");
+            form.GetAbortButton().Content.Should().Be("_Abbrechen", "InitializeComplete must translate the dialog the loader built");
         }
         finally
         {
@@ -187,13 +243,13 @@ public sealed class ProcessDialogTests
         {
             form.Show();
             Dispatcher.UIThread.RunJobs();
-            form.Abort.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            form.GetAbortButton().RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
 
             aborts.Should().Be(1);
             form.ErrorOccurred().Should().BeTrue();
             form.GetOutputString().Should().Contain("Aborted");
             form.DialogResult.Should().Be(GitExtensions.Shims.WinForms.DialogResult.Abort);
-            form.Ok.IsEnabled.Should().BeTrue();
+            form.GetOkButton().IsEnabled.Should().BeTrue();
         }
         finally
         {
@@ -293,7 +349,7 @@ public sealed class ProcessDialogTests
     [TestCase("definitely-not-a-git-command", false)]
     public void FormProcess_ShowDialog_should_return_the_completed_command_output_without_changing_success(string arguments, bool expectedSuccess)
     {
-        using GitExtensionsForm owner = new();
+        using InitializedTestForm owner = new();
         FormProcess? openedProcess = null;
         DispatcherTimer timer = new() { Interval = TimeSpan.FromMilliseconds(20) };
         Stopwatch elapsed = Stopwatch.StartNew();
@@ -307,7 +363,7 @@ public sealed class ProcessDialogTests
         });
         timer.Tick += (_, _) =>
         {
-            if (openedProcess is { } process && (process.Ok.IsEnabled || elapsed.Elapsed > TimeSpan.FromSeconds(30)))
+            if (openedProcess is { } process && (process.GetOkButton().IsEnabled || elapsed.Elapsed > TimeSpan.FromSeconds(30)))
             {
                 timer.Stop();
                 process.Close();
@@ -320,7 +376,7 @@ public sealed class ProcessDialogTests
 
             success.Should().Be(expectedSuccess);
             openedProcess.Should().NotBeNull();
-            openedProcess!.Ok.IsEnabled.Should().BeTrue("the process must complete rather than time out");
+            openedProcess!.GetOkButton().IsEnabled.Should().BeTrue("the process must complete rather than time out");
             output.Should().Be(openedProcess.GetOutputString()).And.NotBeNullOrWhiteSpace();
             if (expectedSuccess)
             {
@@ -340,9 +396,165 @@ public sealed class ProcessDialogTests
     }
 
     [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task FormProcess_ShowDialog_should_not_report_a_running_terminal_command_as_successful_after_Escape(bool remote)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.UseConsoleEmulatorForCommands.Value = true;
+        AppSettings.ConsoleEmulatorName.Value = "ConEmu";
+        DirectoryInfo directory = Directory.CreateTempSubdirectory("gitextensions-process-result-");
+        using InitializedTestForm owner = new();
+        FormProcess? openedProcess = null;
+        int? commandPid = null;
+        try
+        {
+            string executable;
+            ArgumentString arguments;
+            if (remote)
+            {
+                executable = AppSettings.GitCommand;
+                const string script = "printf 'modal-close-ready\\n'\nread -r pending\n";
+                File.WriteAllText(Path.Join(directory.FullName, "wait-for-input.sh"), script);
+                arguments = $"-c {"alias.ge-modal-wait=!sh wait-for-input.sh".Quote()} ge-modal-wait";
+            }
+            else if (OperatingSystem.IsWindows())
+            {
+                executable = Path.Join(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+                const string script = "[Console]::WriteLine('modal-close-ready'); Start-Sleep -Seconds 90";
+                string encoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script));
+                arguments = $"-NoLogo -NoProfile -NonInteractive -EncodedCommand {encoded}";
+            }
+            else
+            {
+                executable = "/bin/sh";
+                arguments = """-c "echo modal-close-ready; exec sleep 90" """;
+            }
+
+            using IDisposable opened = Window.WindowOpenedEvent.AddClassHandler<Window>((window, _) =>
+            {
+                if (window is FormProcess process)
+                {
+                    openedProcess = process;
+                }
+            });
+            DateTime timeout = DateTime.UtcNow.AddSeconds(15);
+            using IDisposable closeProcess = DispatcherTimer.Run(() =>
+            {
+                if (openedProcess is { IsVisible: true } process)
+                {
+                    if (process.GetOutputString().Contains("modal-close-ready", StringComparison.Ordinal))
+                    {
+                        commandPid = process.GetOutputPanel().GetVisualDescendants().OfType<TerminalControl>().SingleOrDefault()?.Pid;
+                        process.KeyPress(Key.Escape, RawInputModifiers.None, PhysicalKey.Escape, keySymbol: null);
+                    }
+                    else if (DateTime.UtcNow >= timeout)
+                    {
+                        process.Close();
+                    }
+                }
+
+                return true;
+            }, TimeSpan.FromMilliseconds(20));
+            owner.Show();
+            GitUICommands commands = CreateCommands(directory.FullName);
+            string? output;
+            bool success;
+            if (remote)
+            {
+                success = FormRemoteProcess.ShowDialog(owner, commands, arguments);
+                output = openedProcess?.GetOutputString();
+            }
+            else
+            {
+                success = FormProcess.ShowDialog(
+                    owner, commands, arguments, directory.FullName,
+                    input: null, useDialogSettings: false, out output, process: executable);
+            }
+
+            commandPid.Should().BeGreaterThan(0);
+            await WaitForCommandDialogAsync(() => ProcessTestHelper.HasExited(commandPid!.Value));
+            output.Should().Contain("modal-close-ready");
+            success.Should().BeFalse();
+        }
+        finally
+        {
+            openedProcess?.Close();
+            owner.Close();
+            TestDirectory.Delete(directory.FullName);
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Clean_working_directory_should_only_continue_to_submodules_after_a_successful_repository_preview(bool failRepositoryCommand)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.UseConsoleEmulatorForCommands.Value = false;
+        AppSettings.CloseProcessDialog = false;
+        DirectoryInfo directory = Directory.CreateTempSubdirectory("gitextensions-cleanup-preview-");
+        try
+        {
+            GitUICommands commands = CreateCommands(directory.FullName);
+            commands.Module.GitExecutable.RunCommand("init --quiet").Should().BeTrue();
+            string untrackedFile = Path.Combine(directory.FullName, "untracked.txt");
+            File.WriteAllText(untrackedFile, "preserve this file");
+
+            using FormCleanupRepository form = new(commands);
+            form.FindControl<CheckBox>("CleanSubmodules")!.IsChecked = true;
+            form.FindControl<CheckBox>("checkBoxIncludePathFilter")!.IsChecked = true;
+            form.FindControl<TextBox>("textBoxIncludePaths")!.Text = failRepositoryCommand ? ":(invalid)untracked.txt" : "untracked.txt";
+            FormProcess? openedProcess = null;
+            int openedCount = 0;
+            int completedCount = 0;
+            using IDisposable opened = Window.WindowOpenedEvent.AddClassHandler<Window>((window, _) =>
+            {
+                if (window is FormProcess process)
+                {
+                    openedProcess = process;
+                    openedCount++;
+                }
+            });
+            Stopwatch elapsed = Stopwatch.StartNew();
+            using IDisposable closeProcess = DispatcherTimer.Run(() =>
+            {
+                if (openedProcess is { IsVisible: true } process)
+                {
+                    if (process.GetOkButton().IsEnabled)
+                    {
+                        completedCount++;
+                        process.Close();
+                    }
+                    else if (elapsed.Elapsed > TimeSpan.FromSeconds(15))
+                    {
+                        process.KeyPress(Key.Escape, RawInputModifiers.None, PhysicalKey.Escape, keySymbol: null);
+                    }
+                }
+
+                return true;
+            }, TimeSpan.FromMilliseconds(20));
+            form.Show();
+
+            form.FindControl<Button>("Preview")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            int expectedCount = failRepositoryCommand ? 1 : 2;
+            openedCount.Should().Be(expectedCount);
+            completedCount.Should().Be(expectedCount);
+            form.FindControl<TextBox>("PreviewOutput")!.Text.Should().Contain(failRepositoryCommand ? "pathspec magic" : "Would remove untracked.txt");
+            File.ReadAllText(untrackedFile).Should().Be("preserve this file");
+            form.Close();
+        }
+        finally
+        {
+            TestDirectory.Delete(directory.FullName);
+        }
+    }
+
+    [AvaloniaTest]
     public void FormRemoteProcess_should_construct_with_the_existing_translation_boundary()
     {
-        using FormRemoteProcess form = new(CreateCommands(Path.GetTempPath()), arguments: "version", useDialogSettings: false);
+        using FormRemoteProcess form = new(CreateCommands(Path.GetTempPath()), arguments: "version");
         ITranslation translation = Substitute.For<ITranslation>();
 
         form.AddTranslationItems(translation);
@@ -362,8 +574,7 @@ public sealed class ProcessDialogTests
     {
         using FormRemoteProcess form = new(
             CreateCommands(Path.GetTempPath()),
-            arguments: "definitely-not-a-git-command",
-            useDialogSettings: false);
+            arguments: "definitely-not-a-git-command");
         int exitCallbacks = 0;
         form.HandleOnExitCallback = (ref bool isError, FormProcess process) =>
         {
@@ -378,17 +589,19 @@ public sealed class ProcessDialogTests
             return false;
         };
 
-        form.Show();
+        bool originalCloseProcessDialog = AppSettings.CloseProcessDialog;
         try
         {
+            AppSettings.CloseProcessDialog = false;
+            form.Show();
             Stopwatch stopwatch = Stopwatch.StartNew();
-            while (!form.Ok.IsEnabled && stopwatch.ElapsedMilliseconds < 30_000)
+            while (!form.GetOkButton().IsEnabled && stopwatch.ElapsedMilliseconds < 30_000)
             {
                 Dispatcher.UIThread.RunJobs();
                 Thread.Sleep(25);
             }
 
-            form.Ok.IsEnabled.Should().BeTrue("the retried git command should finish");
+            form.GetOkButton().IsEnabled.Should().BeTrue("the retried git command should finish");
             exitCallbacks.Should().Be(2);
             form.ErrorOccurred().Should().BeFalse();
             form.GetOutputString().Should().Contain("git version");
@@ -396,6 +609,7 @@ public sealed class ProcessDialogTests
         finally
         {
             form.Close();
+            AppSettings.CloseProcessDialog = originalCloseProcessDialog;
         }
     }
 
@@ -433,20 +647,22 @@ public sealed class ProcessDialogTests
                     .RaiseEvent(new RoutedEventArgs(Button.ClickEvent)));
             }
         });
-        using FormRemoteProcess form = new(CreateCommands(Path.GetTempPath()), "version", useDialogSettings: false);
+        using FormRemoteProcess form = new(CreateCommands(Path.GetTempPath()), "version");
+        bool originalCloseProcessDialog = AppSettings.CloseProcessDialog;
         try
         {
+            AppSettings.CloseProcessDialog = false;
             form.Show();
             runner.CommandOutputReceived += Raise.EventWith(runner, new ConsoleOutputEventArgs("FATAL ERROR: authentication failed\n"));
             runner.CommandProcessExited += Raise.EventWith(runner, new ConsoleProcessExitEventArgs(1));
             Stopwatch stopwatch = Stopwatch.StartNew();
-            while (!form.Ok.IsEnabled && stopwatch.ElapsedMilliseconds < 5_000)
+            while (!form.GetOkButton().IsEnabled && stopwatch.ElapsedMilliseconds < 5_000)
             {
                 Dispatcher.UIThread.RunJobs();
                 Thread.Sleep(10);
             }
 
-            form.Ok.IsEnabled.Should().BeTrue();
+            form.GetOkButton().IsEnabled.Should().BeTrue();
             prompts.Should().Be(OperatingSystem.IsWindows() ? 1 : 0);
             starts.Should().Be(OperatingSystem.IsWindows() && retry ? 2 : 1);
             form.ErrorOccurred().Should().Be(!OperatingSystem.IsWindows() || !retry);
@@ -454,12 +670,48 @@ public sealed class ProcessDialogTests
         finally
         {
             form.Close();
+            AppSettings.CloseProcessDialog = originalCloseProcessDialog;
             AppSettings.SshPath = originalSshPath;
         }
     }
 
     [AvaloniaTest]
-    public void FormProcess_Escape_should_close_through_the_shared_dialog_handler()
+    [TestCase(false)]
+    [TestCase(true)]
+    public void FormProcess_should_not_start_after_the_dialog_closes_during_startup(bool closeDuringConsoleReset)
+    {
+        IConsoleCommandRunner runner = Substitute.For<IConsoleCommandRunner, IDisposable>();
+        runner.Control.Returns(new Border());
+        IConsoleEmulatorsRegistry registry = Substitute.For<IConsoleEmulatorsRegistry>();
+        registry.CreateCommandController().Returns(runner);
+        _serviceContainer.RemoveService(typeof(IConsoleEmulatorsRegistry));
+        _serviceContainer.AddService(registry);
+        using FormProcess form = new(
+            CreateCommands(Path.GetTempPath()),
+            arguments: "version",
+            Path.GetTempPath(),
+            input: null,
+            useDialogSettings: false);
+        if (closeDuringConsoleReset)
+        {
+            runner.When(value => value.ResetConsole()).Do(_ => form.Close());
+        }
+        else
+        {
+            form.Opened += (_, _) => form.Close();
+        }
+
+        form.Show();
+
+        form.IsVisible.Should().BeFalse();
+        form.Retry();
+        ((IDisposable)runner).Received(1).Dispose();
+        runner.Received(closeDuringConsoleReset ? 1 : 0).ResetConsole();
+        runner.DidNotReceiveWithAnyArgs().StartCommand(default!, default!, default!, default!);
+    }
+
+    [AvaloniaTest]
+    public void FormProcess_Escape_should_close_through_the_process_command_handler()
     {
         using FormProcess form = new(
             CreateCommands(Path.GetTempPath()),
@@ -467,11 +719,18 @@ public sealed class ProcessDialogTests
             Path.GetTempPath(),
             input: null,
             useDialogSettings: false);
-        form.Show();
+        try
+        {
+            form.Show();
 
-        form.KeyPress(Key.Escape, RawInputModifiers.None, PhysicalKey.Escape, keySymbol: null);
+            form.KeyPress(Key.Escape, RawInputModifiers.None, PhysicalKey.Escape, keySymbol: null);
 
-        form.IsVisible.Should().BeFalse();
+            form.IsVisible.Should().BeFalse();
+        }
+        finally
+        {
+            form.Close();
+        }
     }
 
     [AvaloniaTest]
@@ -527,13 +786,13 @@ public sealed class ProcessDialogTests
             form = new FormProcess(CreateCommands(Path.GetTempPath()), arguments: "version", Path.GetTempPath(), input: null, useDialogSettings: false);
             form.Show();
             Stopwatch stopwatch = Stopwatch.StartNew();
-            while (!form.Ok.IsEnabled && stopwatch.ElapsedMilliseconds < 30_000)
+            while (!form.GetOkButton().IsEnabled && stopwatch.ElapsedMilliseconds < 30_000)
             {
                 Dispatcher.UIThread.RunJobs();
                 Thread.Sleep(25);
             }
 
-            form.Ok.IsEnabled.Should().BeTrue();
+            form.GetOkButton().IsEnabled.Should().BeTrue();
 
             // Git reports transfer progress as text; the dialog parses the percentage.
             MethodInfo setProgress = typeof(FormStatus).GetMethod("SetProgressAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
@@ -599,6 +858,310 @@ public sealed class ProcessDialogTests
     }
 
     [AvaloniaTest]
+    [NonParallelizable]
+    public async Task FormProcess_should_exchange_terminal_input_and_report_all_output_before_the_exit()
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.UseConsoleEmulatorForCommands.Value = true;
+        AppSettings.ConsoleEmulatorName.Value = "ConEmu";
+
+        DirectoryInfo directory = Directory.CreateTempSubdirectory("gitextensions-command-dialog-");
+        string executable;
+        ArgumentString arguments;
+        try
+        {
+            if (OperatingSystem.IsWindows())
+            {
+                executable = Path.Join(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+                const string script = """
+                    if ([Console]::IsInputRedirected -or [Console]::IsOutputRedirected) { exit 19 }
+                    [Console]::WriteLine("process-dialog-ready")
+                    $reply = [Console]::ReadLine()
+                    [Console]::WriteLine("received=$reply")
+                    [Console]::Write("final-process-output")
+                    exit 7
+                    """;
+                string encoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script));
+                arguments = $"-NoLogo -NoProfile -NonInteractive -EncodedCommand {encoded}";
+            }
+            else
+            {
+                executable = "/bin/sh";
+                string scriptFile = Path.Join(directory.FullName, "dialog test.sh");
+                File.WriteAllText(scriptFile, """
+                    test -t 0 && test -t 1 || exit 19
+                    printf 'process-dialog-ready\n'
+                    IFS= read -r reply
+                    printf 'received=%s\n' "$reply"
+                    printf 'final-process-output'
+                    exit 7
+                    """.ReplaceLineEndings("\n"));
+                arguments = scriptFile.Quote();
+            }
+
+            using FormProcess form = new(CreateCommands(directory.FullName), arguments, directory.FullName, input: null, useDialogSettings: false, process: executable);
+            Window owner = new();
+            owner.Show();
+            try
+            {
+                Task<GitExtensions.Shims.WinForms.DialogResult> dialog = form.ShowDialog<GitExtensions.Shims.WinForms.DialogResult>(owner);
+                Dispatcher.UIThread.RunJobs();
+                TerminalControl terminal = form.GetOutputPanel().GetVisualDescendants().OfType<TerminalControl>().Should().ContainSingle().Subject;
+                ProcessExitedEventArgs? exit = null;
+                terminal.ProcessExited += (_, args) => exit = args;
+                terminal.Process.Should().BeEmpty("the process dialog owns its terminal connection");
+                await WaitForCommandDialogAsync(() => terminal.IsLive && form.GetOutputString().Contains("process-dialog-ready", StringComparison.Ordinal));
+                terminal.SessionId.Should().Be(1);
+                terminal.IsKeyboardFocusWithin.Should().BeTrue();
+                form.KeyTextInput("dialog reply");
+                form.KeyPress(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, keySymbol: null);
+
+                await WaitForCommandDialogAsync(() => form.GetOkButton().IsEnabled && exit is not null);
+                exit.Should().BeEquivalentTo(new { ExitCodeKnown = true, ExitCode = 7 });
+                form.ErrorOccurred().Should().BeTrue();
+                form.GetOutputString().Should().Contain($"received=dialog reply{Environment.NewLine}final-process-output");
+                terminal.Terminal.GetVisibleLines().Should().Contain(line => line.Contains("final-process-output", StringComparison.Ordinal));
+                form.Close();
+                await dialog;
+            }
+            finally
+            {
+                form.Close();
+                owner.Close();
+            }
+        }
+        finally
+        {
+            TestDirectory.Delete(directory.FullName);
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase("disabled")]
+    [TestCase("plain text")]
+    [TestCase("no PTY")]
+    [NonParallelizable]
+    public async Task FormProcess_should_use_redirected_output_for_the_plain_text_routes(string mode)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.UseConsoleEmulatorForCommands.Value = mode != "disabled";
+        AppSettings.ConsoleEmulatorName.Value = mode == "plain text" ? "PlainText" : "ConEmu";
+        if (mode == "no PTY")
+        {
+            IConsoleEmulatorsRegistry registry = Substitute.For<IConsoleEmulatorsRegistry>();
+            registry.CreateCommandController().Returns(new EmbeddedConsoleCommandRunner(
+                new ConsoleEmulatorSettings(Theme: null, Font: null),
+                (_, _) => Task.FromException<IPtyConnection>(new PlatformNotSupportedException("The test PTY is unavailable."))));
+            _serviceContainer.RemoveService(typeof(IConsoleEmulatorsRegistry));
+            _serviceContainer.AddService(registry);
+        }
+
+        string workDir = Path.GetTempPath();
+        using FormProcess form = new(CreateCommands(workDir), "version", workDir, input: null, useDialogSettings: false);
+        try
+        {
+            form.Show();
+            await WaitForCommandDialogAsync(() => form.GetOkButton().IsEnabled);
+            form.ErrorOccurred().Should().BeFalse();
+            form.GetOutputString().Should().Contain("git version");
+            form.GetOutputPanel().GetVisualDescendants().OfType<TerminalControl>().Should().BeEmpty();
+            TextEditor output = form.GetOutputPanel().GetVisualDescendants().OfType<TextEditor>()
+                .Should().ContainSingle(control => control.Name == "ConsoleOutput").Subject;
+            output.Text.Should().Contain("git version").And.Contain("Done");
+            form.GetOutputPanel().GetVisualDescendants().OfType<TextBlock>()
+                .Any(text => text.IsVisible && text.Text == "A pseudoterminal is not available. Using the plain-text console.")
+                .Should().Be(mode == "no PTY");
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [Platform("Linux")]
+    [TestCase(false)]
+    [TestCase(true)]
+    [NonParallelizable]
+    public async Task FormProcess_should_honor_the_Flatpak_terminal_setting(bool useHost)
+    {
+        string? fixture = Environment.GetEnvironmentVariable("GITEXTENSIONS_FLATPAK_PTY_TEST_ROOT");
+        if (!FlatpakEnvironment.IsFlatpak() || string.IsNullOrEmpty(fixture))
+        {
+            Assert.Ignore("The installed Flatpak PTY fixture supplies an isolated host bus and PATH.");
+        }
+
+        bool denied = Environment.GetEnvironmentVariable("GITEXTENSIONS_FLATPAK_PTY_DENIED") == "1";
+        using AppSettingsTestScope settings = new();
+        AppSettings.UseConsoleEmulatorForCommands.Value = true;
+        AppSettings.ConsoleEmulatorName.Value = "ConEmu";
+        FlatpakShellSettings.UseHostShell.Value = useHost;
+
+        string script = Path.Combine(fixture, "command dialog test.sh");
+        await File.WriteAllTextAsync(script, """
+            test -t 0 && test -t 1 && test -t 2 || exit 20
+            if test -e /.flatpak-info; then echo sandbox-pty; else echo host-pty; fi
+            printf '%s\n' "$GITEXTENSIONS_COMMAND_DIALOG_TEST"
+            printf 'argv=<%s><%s><%s>\n' "$1" "$2" "$3"
+            exit 6
+            """.ReplaceLineEndings("\n"));
+        ArgumentString arguments = $$"""
+            {{script.Quote()}} "quote \"inside\"" "" "backslash\\"
+            """;
+        using FormProcess form = new(CreateCommands(fixture), arguments, fixture, input: null, useDialogSettings: false, process: "/bin/sh");
+        const string environment = "dialog value with spaces, \"quotes\" and é";
+        form.ProcessEnvVariables.Add("GITEXTENSIONS_COMMAND_DIALOG_TEST", environment);
+        try
+        {
+            form.Show();
+            await WaitForCommandDialogAsync(() => form.GetOkButton().IsEnabled);
+            form.ErrorOccurred().Should().BeTrue();
+            form.GetOutputString().Should().Contain(useHost && !denied ? "host-pty\n" : "sandbox-pty\n");
+            form.GetOutputString().Should().Contain(environment);
+            form.GetOutputString().Should().Contain("argv=<quote \"inside\"><><backslash\\>");
+            form.GetOutputPanel().GetVisualDescendants().OfType<TerminalControl>().Should().ContainSingle();
+            form.GetOutputPanel().GetVisualDescendants().OfType<TextBlock>()
+                .Any(text => text.IsVisible && text.Text == "The host terminal is unavailable. Running the command inside Flatpak.")
+                .Should().Be(useHost && denied);
+        }
+        finally
+        {
+            form.Close();
+            File.Delete(script);
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    public async Task FormProcess_should_abort_a_running_terminal_command()
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.UseConsoleEmulatorForCommands.Value = true;
+        AppSettings.ConsoleEmulatorName.Value = "ConEmu";
+        DirectoryInfo directory = Directory.CreateTempSubdirectory("gitextensions-command-abort-");
+        try
+        {
+            string executable = OperatingSystem.IsWindows()
+                ? Path.Join(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe")
+                : "/bin/sh";
+            ArgumentString arguments;
+            if (OperatingSystem.IsWindows())
+            {
+                const string script = "[Console]::WriteLine('terminal-live'); Start-Sleep -Seconds 90";
+                string encoded = Convert.ToBase64String(System.Text.Encoding.Unicode.GetBytes(script));
+                arguments = $"-NoLogo -NoProfile -NonInteractive -EncodedCommand {encoded}";
+            }
+            else
+            {
+                arguments = """-c "echo terminal-live; exec sleep 90" """;
+            }
+
+            using FormProcess form = new(CreateCommands(directory.FullName), arguments, directory.FullName, input: null, useDialogSettings: false, process: executable);
+            try
+            {
+                form.Show();
+                await WaitForCommandDialogAsync(() => form.GetOutputString().Contains("terminal-live", StringComparison.Ordinal));
+                TerminalControl terminal = form.GetOutputPanel().GetVisualDescendants().OfType<TerminalControl>().Should().ContainSingle().Subject;
+                terminal.IsLive.Should().BeTrue();
+                int pid = terminal.Pid;
+
+                Button abort = form.GetAbortButton();
+                abort.Focus().Should().BeTrue();
+                form.KeyPress(Key.Space, RawInputModifiers.None, PhysicalKey.Space, keySymbol: null);
+                form.KeyRelease(Key.Space, RawInputModifiers.None, PhysicalKey.Space, keySymbol: null);
+
+                await WaitForCommandDialogAsync(() => ProcessTestHelper.HasExited(pid));
+                form.DialogResult.Should().Be(GitExtensions.Shims.WinForms.DialogResult.Abort);
+                form.ErrorOccurred().Should().BeTrue();
+                form.GetOutputString().Should().StartWith("terminal-live").And.EndWith("Aborted");
+            }
+            finally
+            {
+                form.Close();
+            }
+        }
+        finally
+        {
+            TestDirectory.Delete(directory.FullName);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Redirected_runner_should_keep_a_replacement_command_after_an_earlier_process_exits()
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.ShowGitCommandLine = false;
+        DirectoryInfo directory = Directory.CreateTempSubdirectory("gitextensions-redirected-replace-");
+        using PlainTextConsoleCommandRunner runner = new();
+        ConcurrentQueue<int> exits = new();
+        ConcurrentQueue<string> output = new();
+        runner.CommandProcessExited += (_, args) => exits.Enqueue(args.ExitCode);
+        runner.CommandOutputReceived += (_, args) => output.Enqueue(args.Text);
+        const string script = """
+            wait_for_file () {
+                attempts=0
+                until test -f "$1" || test "$attempts" -ge 300; do
+                    attempts=$((attempts + 1))
+                    sleep 0.02
+                done
+            }
+            if test "$1" = first; then
+                (
+                    : > first-ready
+                    wait_for_file first-release
+                    printf 'old-output-after-replace\n'
+                    : > first-done
+                ) &
+                exit 7
+            fi
+            : > second-ready
+            wait_for_file second-release
+            printf 'replacement-output\n'
+            exit 19
+            """;
+        File.WriteAllText(Path.Join(directory.FullName, "retained-output.sh"), script.ReplaceLineEndings("\n"));
+        string firstArguments = $"-c {"alias.geprocess=!sh retained-output.sh first".Quote()} geprocess";
+        string secondArguments = $"-c {"alias.geprocess=!sh retained-output.sh second".Quote()} geprocess";
+        try
+        {
+            runner.StartCommand(AppSettings.GitCommand, firstArguments, directory.FullName, []);
+            int firstPid = CommandLog.Commands.Single(entry => entry.Arguments == firstArguments).ProcessId!.Value;
+            await WaitForCommandDialogAsync(() => MarkerExists("first-ready") && ProcessTestHelper.HasExited(firstPid));
+            runner.StartCommand(AppSettings.GitCommand, secondArguments, directory.FullName, []);
+            int secondPid = CommandLog.Commands.Single(entry => entry.Arguments == secondArguments).ProcessId!.Value;
+            await WaitForCommandDialogAsync(() => MarkerExists("second-ready"));
+            Release("first-release");
+            await WaitForCommandDialogAsync(() => MarkerExists("first-done"));
+            Release("second-release");
+            await WaitForCommandDialogAsync(() => ProcessTestHelper.HasExited(secondPid) && exits.Count >= 2);
+
+            using AwesomeAssertions.Execution.AssertionScope assertions = new();
+            exits.Should().Equal(-1, 19);
+            output.Should().Contain(line => line.Contains("replacement-output", StringComparison.Ordinal));
+            output.Should().NotContain(line => line.Contains("old-output-after-replace", StringComparison.Ordinal));
+        }
+        finally
+        {
+            Release("first-release");
+            Release("second-release");
+            runner.KillCommandProcess();
+            TestDirectory.Delete(directory.FullName);
+        }
+
+        bool MarkerExists(string name) => File.Exists(Path.Join(directory.FullName, name));
+        void Release(string name) => File.WriteAllText(Path.Join(directory.FullName, name), string.Empty);
+    }
+
+    private static async Task WaitForCommandDialogAsync(Func<bool> condition)
+    {
+        using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(15));
+        while (!condition())
+        {
+            await Task.Delay(20, timeout.Token);
+        }
+    }
+
+    [AvaloniaTest]
     public void FormProcess_should_run_a_git_command_and_report_success()
     {
         FormProcess form = new(CreateCommands(Path.GetTempPath()), arguments: "version", Path.GetTempPath(), input: null, useDialogSettings: false);
@@ -608,13 +1171,13 @@ public sealed class ProcessDialogTests
 
             // The command runs in the background; pump the dispatcher until Done enables OK.
             Stopwatch stopwatch = Stopwatch.StartNew();
-            while (!form.Ok.IsEnabled && stopwatch.ElapsedMilliseconds < 30_000)
+            while (!form.GetOkButton().IsEnabled && stopwatch.ElapsedMilliseconds < 30_000)
             {
                 Dispatcher.UIThread.RunJobs();
                 Thread.Sleep(25);
             }
 
-            form.Ok.IsEnabled.Should().BeTrue("the git process should finish and enable OK");
+            form.GetOkButton().IsEnabled.Should().BeTrue("the git process should finish and enable OK");
             form.ErrorOccurred().Should().BeFalse();
             form.GetOutputString().Should().Contain("git version");
         }
@@ -633,13 +1196,13 @@ public sealed class ProcessDialogTests
             form.Show();
 
             Stopwatch stopwatch = Stopwatch.StartNew();
-            while (!form.Ok.IsEnabled && stopwatch.ElapsedMilliseconds < 30_000)
+            while (!form.GetOkButton().IsEnabled && stopwatch.ElapsedMilliseconds < 30_000)
             {
                 Dispatcher.UIThread.RunJobs();
                 Thread.Sleep(25);
             }
 
-            form.Ok.IsEnabled.Should().BeTrue("the git process should finish and enable OK");
+            form.GetOkButton().IsEnabled.Should().BeTrue("the git process should finish and enable OK");
             form.ErrorOccurred().Should().BeTrue();
         }
         finally

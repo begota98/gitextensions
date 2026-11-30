@@ -13,7 +13,7 @@ namespace GitUI.CommandsDialogs.WorktreeDialog;
 
 public sealed partial class FormCreateWorktree : GitExtensionsDialog
 {
-    private readonly CancellationTokenSequence _branchesLoadSequence = new();
+    private readonly AsyncLoader _branchesLoader = new();
     private readonly char[] _invalidCharsInPath = Path.GetInvalidFileNameChars();
     private readonly GitBranchNameOptions _gitBranchNameOptions = new(AppSettings.AutoNormaliseSymbol);
     private readonly IGitBranchNameNormaliser _branchNameNormaliser = null!;
@@ -52,7 +52,9 @@ public sealed partial class FormCreateWorktree : GitExtensionsDialog
         cbxBranches.KeyUp += cbxBranches_KeyUp;
         rbCheckoutExistingBranch.IsCheckedChanged += UpdateWorktreePathAndValidateWorktreeOptions;
         rbCreateNewBranch.IsCheckedChanged += UpdateWorktreePathAndValidateWorktreeOptions;
-        txtNewBranchName.TextChanged += UpdateWorktreePathAndValidateWorktreeOptions;
+
+        // Avalonia defers TextChanged. Update the automatic path before Create reads the normalized name.
+        txtNewBranchName.TextChanging += UpdateWorktreePathAndValidateWorktreeOptions;
         txtNewBranchName.LostFocus += txtNewBranchName_Leave;
         txtWorktreeDirectory.TextChanged += txtWorktreeDirectory_TextChanged;
     }
@@ -66,44 +68,40 @@ public sealed partial class FormCreateWorktree : GitExtensionsDialog
             return;
         }
 
-        LoadBranches();
+        FormCreateWorktree_Load(this, e);
+    }
+
+    private void FormCreateWorktree_Load(object sender, EventArgs e)
+    {
+        LoadBranchesAsync().FileAndForget();
+
         UpdateWorktreePathAndValidateWorktreeOptions();
+
+        Task LoadBranchesAsync()
+        {
+            string selectedBranch = UICommands.Module.GetSelectedBranch();
+            IReadOnlyList<IGitRef> existingBranches = Module.GetRefs(RefsFilter.Heads);
+            ExistingBranches = existingBranches;
+
+            // The native ComboBox displays status as a placeholder while its items are loading.
+            cbxBranches.PlaceholderText = TranslatedStrings.LoadingData;
+
+            // Start the loader before close can dispose it. Its data load still runs off the UI thread.
+            return _branchesLoader.LoadAsync(
+                () => existingBranches.Where(branch => branch.Name != selectedBranch).ToList(),
+                ApplyBranches);
+        }
     }
 
     protected override void OnClosed(EventArgs e)
     {
-        _branchesLoadSequence.Dispose();
+        // Avalonia windows release their native lifetime resources when closed.
+        _branchesLoader.Dispose();
         base.OnClosed(e);
-    }
-
-    private void LoadBranches()
-    {
-        string selectedBranch = UICommands.Module.GetSelectedBranch();
-        ExistingBranches = Module.GetRefs(RefsFilter.Heads);
-        cbxBranches.PlaceholderText = TranslatedStrings.LoadingData;
-        CancellationToken cancellationToken = _branchesLoadSequence.Next();
-
-        ThreadHelper.FileAndForget(async () =>
-        {
-            List<IGitRef> branches = await Task.Run(
-                () => ExistingBranches
-                    .Where(branch => branch.Name != selectedBranch)
-                    .ToList(),
-                cancellationToken);
-
-            await this.SwitchToMainThreadAsync();
-            if (cancellationToken.IsCancellationRequested)
-            {
-                return;
-            }
-
-            ApplyBranches(branches);
-        });
     }
 
     private void ApplyBranches(IReadOnlyList<IGitRef> branches)
     {
-        ExistingBranches = branches;
         cbxBranches.PlaceholderText = string.Empty;
         cbxBranches.ItemsSource = branches;
         cbxBranches.SelectedIndex = branches.Count > 0 ? 0 : -1;
@@ -161,17 +159,42 @@ public sealed partial class FormCreateWorktree : GitExtensionsDialog
             NormaliseNewBranchName();
         }
 
-        string relativePath = Path.GetRelativePath(Module.WorkingDir, WorktreeDirectory).ToPosixPath().Quote();
-        string? newBranchOption = rbCreateNewBranch.IsChecked == true
-            ? $"-b {txtNewBranchName.Text}"
-            : (cbxBranches.SelectedItem as IGitRef)?.Name;
+        string relativePath = Path.GetRelativePath(Module.WorkingDir, WorktreeDirectory).ToPosixPath();
+
+        // A valid relative directory can start with a dash, which Git treats as an option.
+        if (relativePath.StartsWith('-'))
+        {
+            relativePath = $"./{relativePath}";
+        }
+
+        // Git must validate the whole branch name when automatic normalization is disabled.
+        bool createNewBranch = rbCreateNewBranch.IsChecked == true;
+        IGitRef? selectedBranch = cbxBranches.SelectedItem as IGitRef;
+        string? newBranchOption = createNewBranch
+            ? $"-b {(txtNewBranchName.Text ?? string.Empty).Quote()}"
+            : selectedBranch?.Name;
 
         if (string.IsNullOrWhiteSpace(newBranchOption))
         {
             return;
         }
 
-        DialogResult = UICommands.StartGitCommandProcessDialog(this, CreateWorktreeCommand(Module, relativePath, newBranchOption))
+        // Git needs the short operand to attach HEAD, so verify the exact listed ref before dispatch.
+        if (!createNewBranch && selectedBranch is not null)
+        {
+            GitArgumentBuilder branchQuery = new("for-each-ref") { "--format=%(refname)", selectedBranch.CompleteName.Quote() };
+            ExecutionResult result = Module.GitExecutable.Execute(branchQuery, throwOnErrorExit: false);
+            if (!result.ExitedSuccessfully || !result.StandardOutput.Split('\n', StringSplitOptions.TrimEntries)
+                    .Contains(selectedBranch.CompleteName, StringComparer.Ordinal))
+            {
+                string message = $"Could not verify the selected local branch '{selectedBranch.CompleteName}'.";
+                string error = result.StandardError.Trim();
+                MessageBoxes.ShowError(this, error.Length == 0 ? message : $"{message}{Environment.NewLine}{error}", TranslatedStrings.Error);
+                return;
+            }
+        }
+
+        DialogResult = UICommands.StartGitCommandProcessDialog(this, CreateWorktreeCommand(Module, relativePath.Quote(), newBranchOption))
             ? WinFormsShims.DialogResult.OK
             : WinFormsShims.DialogResult.None;
     }
@@ -253,7 +276,7 @@ public sealed partial class FormCreateWorktree : GitExtensionsDialog
         ValidateWorktreeOptions();
     }
 
-    private void UpdateWorktreePathAndValidateWorktreeOptions(object? sender, EventArgs e)
+    private void UpdateWorktreePathAndValidateWorktreeOptions(object sender, EventArgs e)
         => UpdateWorktreePathAndValidateWorktreeOptions();
 
     private void UpdateWorktreePathAndValidateWorktreeOptions()
@@ -273,30 +296,5 @@ public sealed partial class FormCreateWorktree : GitExtensionsDialog
 
         string NormalizeBranchName(string branchName)
             => string.Join("_", branchName.Split(_invalidCharsInPath, StringSplitOptions.RemoveEmptyEntries)).TrimEnd('.');
-    }
-
-    internal TestAccessor GetTestAccessor() => new(this);
-
-    internal readonly struct TestAccessor(FormCreateWorktree form)
-    {
-        public Button Create => form.btnCreateWorktree;
-        public ComboBox Branches => form.cbxBranches;
-        public RadioButton CheckoutExisting => form.rbCheckoutExistingBranch;
-        public RadioButton CreateNew => form.rbCreateNewBranch;
-        public TextBox NewBranchName => form.txtNewBranchName;
-        public TextBox WorktreeDirectory => form.txtWorktreeDirectory;
-
-        public void SetBranches(IReadOnlyList<IGitRef> branches) => form.ApplyBranches(branches);
-
-        public void SelectNewBranch(string name)
-        {
-            form.rbCheckoutExistingBranch.IsChecked = false;
-            form.rbCreateNewBranch.IsChecked = true;
-            form.txtNewBranchName.Text = name;
-            form.UpdateWorktreePathAndValidateWorktreeOptions();
-        }
-
-        public ArgumentString CreateCommand(IGitModule module, string relativePath, string newBranchOption)
-            => form.CreateWorktreeCommand(module, relativePath, newBranchOption);
     }
 }

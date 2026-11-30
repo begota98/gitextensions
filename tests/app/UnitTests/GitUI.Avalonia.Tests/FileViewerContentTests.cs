@@ -339,14 +339,25 @@ public sealed class FileViewerContentTests
         _module.GitExecutable.RunCommand(new GitArgumentBuilder("add") { "--", "blame.txt" }).Should().BeTrue();
         _module.GitExecutable.RunCommand(new GitArgumentBuilder("commit") { "--quiet", "-m", "later-author-change" }).Should().BeTrue();
 
-        using FormBlame form = new(_commands, "blame.txt", _module.GetRevision(), initialLine: 1);
+        GitModule module = new(_serviceContainer.GetRequiredService<IGitExecutorProvider>(), _workingDirectory);
+        File.Exists(Path.Combine(module.WorkingDirGitDir, "HEAD")).Should().BeTrue();
+        GitUICommands commands = new(_serviceContainer, module);
+        GitRevision revision = module.GetRevision();
+        using FormBlame form = new(commands, "blame.txt", revision, initialLine: 1);
         BlameControl control = form.FindControl<BlameControl>("blameControl1")!;
         FileViewer author = control.BlameAuthor;
         FileViewer file = control.BlameFile;
+        TaskCompletionSource textLoaded = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        file.TextLoaded += FileTextLoaded;
         try
         {
             form.Show();
-            await WaitUntilAsync(() => file.GetText().Contains("new line 100", StringComparison.Ordinal));
+            if (!file.GetText().Contains("new line 100", StringComparison.Ordinal))
+            {
+                await textLoaded.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            }
+
+            file.GetText().Should().Contain("new line 100");
             form.UpdateLayout();
             TextView textView = author.TextEditor.TextArea.TextView;
             Point textPoint = new(2, textView.DefaultLineHeight * 3.5);
@@ -356,6 +367,13 @@ public sealed class FileViewerContentTests
             author.IsPointerOver.Should().BeTrue();
             author.GetLineFromVisualPosY(authorY).Should().Be(3);
             ToolTip.GetTip(author).Should().BeOfType<string>().Which.Should().Contain("original-author-change");
+            ToolTip.GetIsOpen(author).Should().BeTrue("the original explicitly shows the author tooltip");
+            double firstTooltipY = ToolTip.GetVerticalOffset(author);
+            form.MouseMove(point + new Vector(0, -5), RawInputModifiers.None);
+            ToolTip.GetVerticalOffset(author).Should().Be(firstTooltipY);
+            form.MouseMove(point + new Vector(0, -6), RawInputModifiers.None);
+            ToolTip.GetVerticalOffset(author).Should().Be(firstTooltipY - 6);
+            form.MouseMove(point, RawInputModifiers.None);
 
             if (scrollAuthorPane)
             {
@@ -374,10 +392,28 @@ public sealed class FileViewerContentTests
             file.VScrollPosition.Should().Be(author.VScrollPosition);
             author.GetLineFromVisualPosY(authorY).Should().BeInRange(4, 99);
             ToolTip.GetTip(author).Should().BeOfType<string>().Which.Should().Contain("later-author-change");
+            form.MouseMove(file.TranslatePoint(new Point(20, 20), form)!.Value, RawInputModifiers.None);
+            ToolTip.GetIsOpen(author).Should().BeFalse();
+        }
+        catch (TimeoutException ex)
+        {
+            int? lines = control.GetTestAccessor().Blame?.Lines.Count;
+            throw new TimeoutException($"Blame for {revision.ObjectId} did not publish the expected file. Parsed lines {lines?.ToString() ?? "unavailable"}, file text length {file.GetText().Length}, author text length {author.GetText().Length}.", ex);
         }
         finally
         {
+            file.TextLoaded -= FileTextLoaded;
             form.Close();
+        }
+
+        return;
+
+        void FileTextLoaded(object? sender, EventArgs e)
+        {
+            if (file.GetText().Contains("new line 100", StringComparison.Ordinal))
+            {
+                textLoaded.TrySetResult();
+            }
         }
     }
 
@@ -457,7 +493,7 @@ public sealed class FileViewerContentTests
             if (hasQuery)
             {
                 viewer.Find(replace: false);
-                FindAndReplaceForm find = viewer.GetTestAccessor().FindAndReplaceForm;
+                FindAndReplaceForm find = viewer.GetAvaloniaTestAccessor().FindAndReplaceForm;
                 find.FindControl<TextBox>("txtLookFor")!.Text = "target";
                 find.FindControl<Button>("btnCancel")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 find.IsVisible.Should().BeFalse();
@@ -475,7 +511,7 @@ public sealed class FileViewerContentTests
 
             difftoolRequests.Should().Be(hasQuery ? 0 : 1);
             viewer.TextEditor.SelectedText.Should().Be(hasQuery ? "target" : string.Empty);
-            viewer.GetTestAccessor().IsFindAndReplaceFormCreated.Should().Be(hasQuery);
+            viewer.GetAvaloniaTestAccessor().IsFindAndReplaceFormCreated.Should().Be(hasQuery);
         }
         finally
         {
@@ -560,7 +596,7 @@ public sealed class FileViewerContentTests
     {
         using AppSettingsTestScope settings = new();
         using FileViewer viewer = CreateViewer();
-        using GitExtensionsForm owner = new() { Width = 500, Height = 270, Content = viewer };
+        using InitializedTestForm owner = new() { Width = 500, Height = 270, Content = viewer };
         try
         {
             owner.Show();
@@ -581,17 +617,17 @@ public sealed class FileViewerContentTests
             Dispatcher.UIThread.RunJobs();
 
             editorKeys.Should().Be(0);
-            viewer.GetTestAccessor().IsFindAndReplaceFormCreated.Should().Be(!readOnly);
+            viewer.GetAvaloniaTestAccessor().IsFindAndReplaceFormCreated.Should().Be(!readOnly);
             if (!readOnly)
             {
-                viewer.GetTestAccessor().FindAndReplaceForm.IsVisible.Should().BeTrue();
+                viewer.GetAvaloniaTestAccessor().FindAndReplaceForm.IsVisible.Should().BeTrue();
             }
         }
         finally
         {
-            if (viewer.GetTestAccessor().IsFindAndReplaceFormCreated)
+            if (viewer.GetAvaloniaTestAccessor().IsFindAndReplaceFormCreated)
             {
-                viewer.GetTestAccessor().FindAndReplaceForm.Close();
+                viewer.GetAvaloniaTestAccessor().FindAndReplaceForm.Close();
             }
 
             owner.Close();
@@ -606,7 +642,7 @@ public sealed class FileViewerContentTests
     {
         using AppSettingsTestScope settings = new();
         using FileViewer viewer = CreateViewer();
-        using GitExtensionsForm owner = new() { Width = 500, Height = 270, Content = viewer };
+        using InitializedTestForm owner = new() { Width = 500, Height = 270, Content = viewer };
         try
         {
             owner.Show();
@@ -762,7 +798,7 @@ public sealed class FileViewerContentTests
         using AppSettingsTestScope settings = new();
         AppSettings.DiffDisplayAppearance.Value = DiffDisplayAppearance.Patch;
         using FileViewer viewer = CreateViewer();
-        using GitExtensionsForm owner = new() { Width = 500, Height = 270, Content = viewer };
+        using InitializedTestForm owner = new() { Width = 500, Height = 270, Content = viewer };
         try
         {
             owner.Show();
@@ -807,7 +843,7 @@ public sealed class FileViewerContentTests
         AppSettings.ShowEntireFile.Value = false;
         AppSettings.NumberOfContextLines = 3;
         using FileViewer viewer = CreateViewer();
-        using GitExtensionsForm owner = new() { Width = 500, Height = 270, Content = viewer };
+        using InitializedTestForm owner = new() { Width = 500, Height = 270, Content = viewer };
         try
         {
             owner.Show();
@@ -862,11 +898,11 @@ public sealed class FileViewerContentTests
             {
                 KeyData = GitExtensions.Shims.WinForms.Keys.Control | GitExtensions.Shims.WinForms.Keys.B,
             };
-            new HotkeySettingsManager().SaveSettings([new HotkeySettings(FileViewer.HotkeySettingsName, command)]);
+            HotkeySettingsTestSupport.CreateManagerWithoutUserScripts().SaveSettings([new HotkeySettings(FileViewer.HotkeySettingsName, command)]);
         }
 
         using FileViewer viewer = CreateViewer();
-        using GitExtensionsForm owner = new() { Width = 500, Height = 270, Content = viewer };
+        using InitializedTestForm owner = new() { Width = 500, Height = 270, Content = viewer };
         try
         {
             owner.Show();
@@ -944,7 +980,7 @@ public sealed class FileViewerContentTests
     public async Task ViewTextAsync_should_select_fixed_diff_and_bounded_binary_hex_modes()
     {
         FileViewer viewer = CreateViewer();
-        FileViewer.TestAccessor accessor = viewer.GetTestAccessor();
+        FileViewerTestSupport.Accessor accessor = viewer.GetAvaloniaTestAccessor();
         int loaded = 0;
         viewer.TextLoaded += (_, _) => loaded++;
 
@@ -1108,8 +1144,10 @@ public sealed class FileViewerContentTests
             Point textPoint = CenterOf(textView);
             window.MouseMove(CenterOf(outside), RawInputModifiers.None);
             int entries = 0;
+            int viewerEntries = 0;
             int exits = 0;
             int moves = 0;
+            viewer.MouseEnter += (_, _) => viewerEntries++;
             editor.MouseEnter += (_, _) => entries++;
             editor.MouseLeave += (_, _) => exits++;
             editor.MouseMove += (_, _) => moves++;
@@ -1119,13 +1157,28 @@ public sealed class FileViewerContentTests
             (window.InputHitTest(barPoint) as Visual)!.GetSelfAndVisualAncestors().Should().Contain(scrollBar);
             toolbar.IsVisible.Should().BeFalse();
             entries.Should().Be(0);
+            viewerEntries.Should().Be(0);
             moves.Should().Be(0);
 
             window.MouseMove(textPoint, RawInputModifiers.None);
             textView.IsPointerOver.Should().BeTrue();
             toolbar.IsVisible.Should().BeTrue();
             entries.Should().Be(1);
+            viewerEntries.Should().Be(1);
             moves.Should().BeGreaterThan(0);
+
+            int releases = 0;
+            viewer.KeyUp += (_, e) =>
+            {
+                if (e.Key == Key.A)
+                {
+                    releases++;
+                }
+            };
+            viewer.TextEditor.TextArea.Focus();
+            window.KeyPress(Key.A, RawInputModifiers.None, PhysicalKey.A, keySymbol: "a");
+            window.KeyRelease(Key.A, RawInputModifiers.None, PhysicalKey.A, keySymbol: "a");
+            releases.Should().Be(1);
 
             window.MouseMove(barPoint, RawInputModifiers.None);
             toolbar.IsVisible.Should().BeFalse();
@@ -1186,7 +1239,7 @@ public sealed class FileViewerContentTests
 
         await Task.Run(() => viewer.ViewChangesAsync(item, CancellationToken.None));
 
-        viewer.GetTestAccessor().ViewMode.Should().Be(ViewMode.Diff);
+        viewer.GetAvaloniaTestAccessor().ViewMode.Should().Be(ViewMode.Diff);
         viewer.TextEditor.Text.Should().Contain("+after");
     }
 
@@ -1204,7 +1257,7 @@ public sealed class FileViewerContentTests
 
         await viewer.ViewChangesAsync(item, CancellationToken.None);
 
-        viewer.GetTestAccessor().ViewMode.Should().Be(ViewMode.Text);
+        viewer.GetAvaloniaTestAccessor().ViewMode.Should().Be(ViewMode.Text);
         viewer.TextEditor.Text.Should().Be("Unable to parse the diff output.");
     }
 
@@ -1455,6 +1508,48 @@ public sealed class FileViewerContentTests
                 window.MouseMove(windowPoint, RawInputModifiers.None);
                 Dispatcher.UIThread.RunJobs();
             }
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task FileViewer_should_keep_the_source_marker_order_after_compound_commit_edits(bool editDividerLine)
+    {
+        using FileViewer viewer = CreateViewer();
+        viewer.IsReadOnly = false;
+        Window window = new() { Width = 900, Height = 250, Content = viewer };
+        try
+        {
+            window.Show();
+            await viewer.ViewTextAsync("COMMIT_EDITMSG", $"Summary\n{new string('a', 90)}\nAdditional detail");
+            TextView textView = viewer.TextEditor.TextArea.TextView;
+            CommitMessageHighlightingStrategy strategy = textView.LineTransformers.OfType<CommitMessageHighlightingStrategy>().Single();
+            TextDocument document = viewer.TextEditor.Document;
+            const string divider = "There must be a blank line after the summary.";
+            const string overlength = "Line is too long.";
+            strategy.ValidationMarkers.Select(marker => marker.ToolTip).Should().Equal(divider, overlength);
+
+            document.BeginUpdate();
+            try
+            {
+                int firstLine = editDividerLine ? 2 : 1;
+                document.Insert(document.GetLineByNumber(firstLine).Offset + 2, "z");
+                document.Insert(document.GetLineByNumber(3).Offset + 2, "z");
+            }
+            finally
+            {
+                document.EndUpdate();
+            }
+
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+            string[] expected = editDividerLine ? [overlength, divider] : [divider, overlength];
+            strategy.ValidationMarkers.Select(marker => marker.ToolTip).Should().Equal(expected);
         }
         finally
         {
@@ -1798,7 +1893,7 @@ public sealed class FileViewerContentTests
             GitItemStatus status = new("Sample.cs") { IsTracked = true };
             FileStatusItem item = new(firstRevision, secondRevision, status);
             FileViewer viewer = CreateViewer();
-            FileViewer.TestAccessor accessor = viewer.GetTestAccessor();
+            FileViewerTestSupport.Accessor accessor = viewer.GetAvaloniaTestAccessor();
             FileViewerInternal editor = viewer.FindControl<FileViewerInternal>("internalFileViewer")!;
             MenuItem showSyntaxHighlightingMenuItem = viewer.FindControl<MenuItem>("showSyntaxHighlightingToolStripMenuItem")!;
             Button showSyntaxHighlighting = viewer.FindControl<Button>("showSyntaxHighlighting")!;
@@ -1863,6 +1958,43 @@ public sealed class FileViewerContentTests
     }
 
     [AvaloniaTest]
+    [TestCase("webp")]
+    [TestCase("avif")]
+    public async Task ViewFile_and_ViewGitItem_should_preview_the_original_new_image_formats(string extension)
+    {
+        const string webp = "UklGRjgAAABXRUJQVlA4ICwAAADwAQCdASoIAAYAAUAmJaACdLoB+AAF9AAA/vFNr/zNExzH7V//hV8bkLCgAA==";
+        const string avif = "AAAAIGZ0eXBhdmlmAAAAAGF2aWZtaWYxbWlhZk1BMUIAAADrbWV0YQAAAAAAAAAhaGRscgAAAAAAAAAAcGljdAAAAAAAAAAAAAAAAAAAAAAOcGl0bQAAAAAAAQAAAB5pbG9jAAAAAEQAAAEAAQAAAAEAAAETAAAAKQAAAChpaW5mAAAAAAABAAAAGmluZmUCAAAAAAEAAGF2MDFDb2xvcgAAAABqaXBycAAAAEtpcGNvAAAAFGlzcGUAAAAAAAAACAAAAAYAAAAQcGl4aQAAAAADCAgIAAAADGF2MUOBAAwAAAAAE2NvbHJuY2x4AAEADQAGgAAAABdpcG1hAAAAAAAAAAEAAQQBAoMEAAAAMW1kYXQSAAoIGAi9aICGg0IyGxTHh4ZlAgggnlAAAABIWtlc1jHEfIpQP81rqA==";
+        string imageName = $"tiny.{extension}";
+        string imagePath = Path.Combine(_workingDirectory, imageName);
+        await File.WriteAllBytesAsync(imagePath, Convert.FromBase64String(extension == "webp" ? webp : avif));
+        _module.GitExecutable.RunCommand(new GitArgumentBuilder("add") { "--", imageName }).Should().BeTrue();
+        _module.GitExecutable.RunCommand(new GitArgumentBuilder("commit") { "--quiet", "-m", "image" }).Should().BeTrue();
+        ObjectId revision = _module.GetCurrentCheckout();
+        GitItemStatus item = new(imageName) { TreeId = _module.GetFileBlobHash(imageName, revision) };
+        using FileViewer viewer = CreateViewer();
+        PictureBoxEx preview = viewer.FindControl<PictureBoxEx>("ImagePreview")!;
+
+        await viewer.ViewFileAsync(imagePath);
+        AssertPreview();
+
+        await File.WriteAllBytesAsync(imagePath, [0, 1, 2, 3]);
+        await viewer.ViewGitItemAsync(item, revision);
+        AssertPreview();
+
+        await viewer.ViewFileAsync(imagePath);
+        viewer.GetAvaloniaTestAccessor().ViewMode.Should().Be(ViewMode.Text);
+        viewer.GetText().Should().Contain($"Cannot view image {imagePath}");
+        preview.Source.Should().BeNull();
+
+        void AssertPreview()
+        {
+            viewer.GetAvaloniaTestAccessor().ViewMode.Should().Be(ViewMode.Image);
+            Bitmap bitmap = preview.Source.Should().BeOfType<Bitmap>().Subject;
+            bitmap.PixelSize.Should().Be(new PixelSize(8, 6));
+        }
+    }
+
+    [AvaloniaTest]
     public async Task ViewGitItemAsync_should_render_an_image_blob_and_preserve_view_state()
     {
         string imagePath = Path.Combine(_workingDirectory, "tiny.png");
@@ -1880,7 +2012,7 @@ public sealed class FileViewerContentTests
         ObjectId blob = _module.GetFileBlobHash("tiny.png", revision);
         GitItemStatus item = new("tiny.png") { TreeId = blob };
         FileViewer viewer = CreateViewer();
-        FileViewer.TestAccessor accessor = viewer.GetTestAccessor();
+        FileViewerTestSupport.Accessor accessor = viewer.GetAvaloniaTestAccessor();
         Border pictureBox = viewer.FindControl<Border>("PictureBox")!;
         PictureBoxEx imagePreview = viewer.FindControl<PictureBoxEx>("ImagePreview")!;
 
@@ -1936,18 +2068,43 @@ public sealed class FileViewerContentTests
 
         if (result == "available")
         {
-            viewer.GetTestAccessor().ViewMode.Should().Be(ViewMode.Image);
+            viewer.GetAvaloniaTestAccessor().ViewMode.Should().Be(ViewMode.Image);
             viewer.FindControl<PictureBoxEx>("ImagePreview")!.Source.Should().NotBeNull();
         }
         else
         {
-            viewer.GetTestAccessor().ViewMode.Should().Be(ViewMode.Text);
+            viewer.GetAvaloniaTestAccessor().ViewMode.Should().Be(ViewMode.Text);
             viewer.GetText().Should().StartWith("Cannot view image " + imageName).And.Contain("0000");
         }
 
-        viewer.GetTestAccessor().ViewItem.Should().BeSameAs(item);
+        viewer.GetAvaloniaTestAccessor().ViewItem.Should().BeSameAs(item);
         editor.OpenWithDifftool.Should().BeSameAs(openWithDifftool);
         startedOnDispatcher.Should().BeFalse();
+    }
+
+    [AvaloniaTest]
+    public async Task ViewGitItemAsync_should_publish_the_original_unsupported_file_notification()
+    {
+        const string fileName = "unreadable.txt";
+        ObjectId blob = ObjectId.Random();
+        IGitModule module = Substitute.For<IGitModule>();
+        module.WorkingDir.Returns(_workingDirectory);
+        module.GetFileText(blob, Arg.Any<Encoding>(), stripAnsiEscapeCodes: true)
+            .Returns(_ => throw new IOException("Could not read the text blob."));
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(new GitUICommands(_serviceContainer, module));
+        FileStatusItem item = new(null, new GitRevision(ObjectId.Random()), new GitItemStatus(fileName) { TreeId = blob });
+        using FileViewer viewer = new() { UICommandsSource = source };
+
+        await viewer.ViewTextAsync("previous.txt", "previous content");
+        List<EventArgs?> notifications = [];
+        viewer.TextLoaded += (_, args) => notifications.Add(args);
+
+        await viewer.ViewGitItemAsync(item, line: null, openWithDifftool: null);
+
+        viewer.GetText().Should().StartWith("Unsupported file: ").And.Contain("Could not read the text blob.");
+        viewer.GetAvaloniaTestAccessor().ViewItem.Should().BeNull();
+        notifications.Should().ContainSingle().Which.Should().BeNull();
     }
 
     [AvaloniaTest]
@@ -2223,7 +2380,7 @@ public sealed class FileViewerContentTests
             await viewer.ViewFileAsync(imageName);
         }
 
-        viewer.GetTestAccessor().ViewMode.Should().Be(ViewMode.Image);
+        viewer.GetAvaloniaTestAccessor().ViewMode.Should().Be(ViewMode.Image);
         viewer.FilePreamble.Should().BeNull();
     }
 
@@ -2374,7 +2531,7 @@ public sealed class FileViewerContentTests
     public async Task ViewTextAsync_should_defer_large_content_until_the_preview_link_is_clicked()
     {
         FileViewer viewer = CreateViewer();
-        FileViewer.TestAccessor accessor = viewer.GetTestAccessor();
+        FileViewerTestSupport.Accessor accessor = viewer.GetAvaloniaTestAccessor();
         string largeText = new('x', (5 * 1024 * 1024) + 1);
 
         await viewer.ViewTextAsync("large.txt", largeText);
@@ -2606,6 +2763,154 @@ public sealed class FileViewerContentTests
 
     [AvaloniaTest]
     [NonParallelizable]
+    public async Task Reset_selected_lines_should_keep_the_reviewed_selection([Values] bool changeFile)
+    {
+        using AppSettingsTestScope settings = new();
+        using TranslationTestScope translation = new("");
+        AppSettings.DiffDisplayAppearance.Value = DiffDisplayAppearance.Patch;
+        _module.SetSetting("core.autocrlf", "false");
+        const string selectedName = "reviewed-reset.txt";
+        const string otherName = "other-reset.txt";
+        const string original = "one\ntwo\nthree\n";
+        const string selectedChange = "one\nfirst pending\ntwo\nsecond pending\nthree\n";
+        const string otherChange = "one\nother pending\ntwo\nthree\n";
+        string selectedPath = Path.Combine(_workingDirectory, selectedName);
+        string otherPath = Path.Combine(_workingDirectory, otherName);
+        File.WriteAllText(selectedPath, original);
+        File.WriteAllText(otherPath, original);
+        _module.GitExecutable.RunCommand(new GitArgumentBuilder("add") { "--", selectedName, otherName }).Should().BeTrue();
+        _module.GitExecutable.RunCommand(new GitArgumentBuilder("commit") { "--quiet", "-m", "reset-base" }).Should().BeTrue();
+        ObjectId head = _module.GetCurrentCheckout();
+        File.WriteAllText(selectedPath, selectedChange);
+        File.WriteAllText(otherPath, otherChange);
+
+        using FileViewer viewer = CreateViewer();
+        Window owner = new() { Content = viewer };
+        IDisposable? waitForView = null;
+        try
+        {
+            owner.Show();
+            await viewer.ViewChangesAsync(CreateItem(selectedName), CancellationToken.None);
+            viewer.SupportLinePatching.Should().BeTrue();
+            SelectLine("+first pending");
+            int applied = 0;
+            viewer.PatchApplied += (_, _) => applied++;
+            bool changedPromptSelection = false;
+            using UpstreamTaskDialogObserver dialogs = new(dialog =>
+            {
+                if (!changeFile)
+                {
+                    SelectLine("+second pending");
+                    changedPromptSelection = true;
+                    UpstreamTaskDialogObserver.Click(dialog, "Yes");
+                    return;
+                }
+
+                Task changeView = viewer.ViewChangesAsync(CreateItem(otherName), CancellationToken.None);
+                DateTime deadline = DateTime.UtcNow.AddSeconds(10);
+                waitForView = DispatcherTimer.Run(() =>
+                {
+                    if (changeView.IsCompletedSuccessfully)
+                    {
+                        SelectLine("+other pending");
+                        changedPromptSelection = true;
+                        UpstreamTaskDialogObserver.Click(dialog, "Yes");
+                        return false;
+                    }
+
+                    if (changeView.IsCompleted || DateTime.UtcNow >= deadline)
+                    {
+                        dialog.Close();
+                        return false;
+                    }
+
+                    return true;
+                }, TimeSpan.FromMilliseconds(20));
+            });
+            MenuItem action = viewer.FindControl<MenuItem>("resetSelectedLinesToolStripMenuItem")!;
+            action.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+
+            dialogs.Failure.Should().BeNull();
+            dialogs.Count.Should().Be(1);
+            changedPromptSelection.Should().BeTrue();
+            File.ReadAllText(selectedPath).Should().Be(changeFile ? selectedChange : "one\ntwo\nsecond pending\nthree\n");
+            File.ReadAllText(otherPath).Should().Be(otherChange);
+            _module.GitExecutable.GetOutput(new GitArgumentBuilder("diff") { "--cached" }).Should().BeEmpty();
+            applied.Should().Be(changeFile ? 0 : 1);
+        }
+        finally
+        {
+            waitForView?.Dispose();
+            owner.Close();
+        }
+
+        FileStatusItem CreateItem(string name) => new(
+            new GitRevision(ObjectId.IndexId) { ParentIds = [head] },
+            new GitRevision(ObjectId.WorkTreeId) { ParentIds = [ObjectId.IndexId] },
+            new GitItemStatus(name) { IsTracked = true, IsChanged = true, Staged = StagedStatus.WorkTree });
+
+        void SelectLine(string line)
+        {
+            int start = viewer.GetText().IndexOf(line, StringComparison.Ordinal);
+            start.Should().BeGreaterThanOrEqualTo(0);
+            viewer.TextEditor.Select(start, line.Length);
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    public async Task FileViewer_should_patch_the_historical_change_under_an_unselected_caret(bool reverse, bool contextLine)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.DiffDisplayAppearance.Value = DiffDisplayAppearance.Patch;
+        _module.SetSetting("core.autocrlf", "false");
+        const string name = "caret-history.txt";
+        const string original = "one\nkept\nlast\n";
+        const string historical = "one\napply this\nkept\nother addition\nlast\n";
+        string path = Path.Combine(_workingDirectory, name);
+        File.WriteAllText(path, original);
+        _module.GitExecutable.RunCommand(new GitArgumentBuilder("add") { "--", name }).Should().BeTrue();
+        _module.GitExecutable.RunCommand(new GitArgumentBuilder("commit") { "--quiet", "-m", "caret-base" }).Should().BeTrue();
+        ObjectId first = _module.GetCurrentCheckout();
+        File.WriteAllText(path, historical);
+        _module.GitExecutable.RunCommand(new GitArgumentBuilder("commit") { "--quiet", "-am", "caret-history" }).Should().BeTrue();
+        ObjectId second = _module.GetCurrentCheckout();
+        if (!reverse)
+        {
+            _module.GitExecutable.RunCommand(new GitArgumentBuilder("switch") { "--quiet", "--detach", first.ToString() }).Should().BeTrue();
+        }
+
+        FileStatusItem item = new(new GitRevision(first), new GitRevision(second) { ParentIds = [first] },
+            new GitItemStatus(name) { IsTracked = true, IsChanged = true, Staged = StagedStatus.None });
+        using FileViewer viewer = CreateViewer();
+        int applied = 0;
+        viewer.PatchApplied += (_, _) => applied++;
+        await viewer.ViewChangesAsync(item, CancellationToken.None);
+        viewer.SupportLinePatching.Should().BeTrue();
+
+        string text = viewer.GetText();
+        int line = text.IndexOf(contextLine ? "\n kept" : "\n+apply this", StringComparison.Ordinal);
+        line.Should().BeGreaterThanOrEqualTo(0);
+        viewer.TextEditor.Select(line + 4, 0);
+        viewer.GetSelectionPosition().Should().Be(line + 4);
+        viewer.GetSelectionLength().Should().Be(0);
+        MenuItem action = viewer.FindControl<MenuItem>(reverse
+            ? "resetSelectedLinesToolStripMenuItem"
+            : "stageSelectedLinesToolStripMenuItem")!;
+        action.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+
+        string expected = contextLine ? original : reverse ? "one\nkept\nother addition\nlast\n" : "one\napply this\nkept\nlast\n";
+        File.ReadAllText(path).Replace("\r\n", "\n", StringComparison.Ordinal).Should().Be(expected);
+        _module.GitExecutable.GetOutput(new GitArgumentBuilder("show") { $":{name}" })
+            .Replace("\r\n", "\n", StringComparison.Ordinal).TrimEnd('\n').Should().Be(expected.TrimEnd('\n'));
+        applied.Should().Be(contextLine ? 0 : 1);
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
     public async Task Selected_lines_should_stage_and_unstage_through_the_shared_patch_manager()
     {
         DiffDisplayAppearance originalAppearance = AppSettings.DiffDisplayAppearance.Value;
@@ -2664,7 +2969,7 @@ public sealed class FileViewerContentTests
 
     [AvaloniaTest]
     [NonParallelizable]
-    public async Task Selected_line_patch_failures_should_remove_file_mode_warnings_only_on_Windows()
+    public async Task Selected_line_patch_failures_should_remove_file_mode_warnings_only_on_Windows([Values] bool deferredOwnerActivation)
     {
         using AppSettingsTestScope settings = new();
         DiffDisplayAppearance originalAppearance = AppSettings.DiffDisplayAppearance.Value;
@@ -2693,7 +2998,9 @@ public sealed class FileViewerContentTests
             form.Show();
             FileViewer viewer = form.FindControl<FileViewer>("SelectedDiff")
                 ?? throw new AssertionException("The actual commit form did not create its diff viewer.");
-            await WaitUntilAsync(() => viewer.TextEditor.Text.Contains("+ONE", StringComparison.Ordinal));
+            FileStatusList unstaged = form.FindControl<FileStatusList>("Unstaged")!;
+            FileStatusList staged = form.FindControl<FileStatusList>("Staged")!;
+            await WaitUntilAsync(() => viewer.TextEditor.Text.Contains("+ONE", StringComparison.Ordinal) && unstaged.IsKeyboardFocusWithin);
             viewer.SupportLinePatching.Should().BeTrue();
             int selectedLine = viewer.GetText().IndexOf("+ONE", StringComparison.Ordinal);
             selectedLine.Should().BeGreaterThanOrEqualTo(0);
@@ -2704,6 +3011,12 @@ public sealed class FileViewerContentTests
             _module.GitExecutable.RunCommand(new GitArgumentBuilder("update-index") { "--chmod=-x", "--", fileName }).Should().BeTrue();
             string? message = null;
             int dialogs = 0;
+            Avalonia.Platform.IWindowImpl platform = form.PlatformImpl ?? throw new AssertionException("The commit form has no native window.");
+            PropertyInfo activated = platform.GetType().GetProperty("Activated")
+                ?? throw new AssertionException("The headless backend must expose its window activation callback.");
+            Action activateOwner = activated.GetValue(platform) as Action
+                ?? throw new AssertionException("The commit form must handle native activation.");
+            bool activationQueued = false;
             using IDisposable opened = Window.WindowOpenedEvent.AddClassHandler<Window>((dialog, _) =>
             {
                 if (dialog.Classes.Contains("gitextensions-message-box"))
@@ -2711,9 +3024,23 @@ public sealed class FileViewerContentTests
                     dialogs++;
                     Dispatcher.UIThread.Post(() =>
                     {
-                        message = string.Join('\n', dialog.GetLogicalDescendants().OfType<TextBlock>().Select(text => text.Text));
-                        dialog.Close();
-                    });
+                        try
+                        {
+                            message = string.Join('\n', dialog.GetLogicalDescendants().OfType<TextBlock>().Select(text => text.Text));
+                            if (deferredOwnerActivation)
+                            {
+                                Button button = dialog.GetLogicalDescendants().OfType<Button>().Single();
+                                button.Focus().Should().BeTrue();
+
+                                // The desktop can deliver owner activation after the asynchronous Git status.
+                                activated.SetValue(platform, (Action)(() => activationQueued = true));
+                            }
+                        }
+                        finally
+                        {
+                            dialog.Close();
+                        }
+                    }, deferredOwnerActivation ? DispatcherPriority.Background : DispatcherPriority.Normal);
                 }
             });
             viewer.StageSelectedLines(stage: true);
@@ -2729,17 +3056,33 @@ public sealed class FileViewerContentTests
                 message.Should().Contain("warning: mode-warning.txt has type 100644, expected 100755");
             }
 
+            if (deferredOwnerActivation)
+            {
+                try
+                {
+                    await WaitUntilAsync(() => activationQueued && unstaged.IsEmpty && !staged.IsEmpty
+                        && viewer.GetText().Contains("+different", StringComparison.Ordinal));
+                    form.IsKeyboardFocusWithin.Should().BeFalse("owner activation can arrive after the status publication");
+                }
+                finally
+                {
+                    activated.SetValue(platform, activateOwner);
+                }
+
+                activateOwner();
+            }
+
             await WaitUntilAsync(
-                () => viewer.GetText().Contains("+different", StringComparison.Ordinal),
+                () => viewer.GetText().Contains("+different", StringComparison.Ordinal) && staged.IsKeyboardFocusWithin,
                 () =>
                 {
-                    FileStatusList unstaged = form.FindControl<FileStatusList>("Unstaged")!;
-                    FileStatusList staged = form.FindControl<FileStatusList>("Staged")!;
-                    return $"Expected the rescanned diff. Active pane: {form.GetTestAccessor().CurrentFilesList.Name}\n"
+                    return $"Expected the rescanned diff. Active pane: {form.GetCurrentFilesList().Name}\n"
                         + $"Unstaged: {unstaged.GitItemStatuses.Count} files, keyboard focus={unstaged.IsKeyboardFocusWithin}\n"
                         + $"Staged: {staged.GitItemStatuses.Count} files, keyboard focus={staged.IsKeyboardFocusWithin}\n"
                         + $"Diff: {viewer.GetText()}";
                 });
+            form.GetCurrentFilesList().Should().BeSameAs(staged);
+            staged.SelectedGitItem?.Name.Should().Be(fileName);
         }
         finally
         {
@@ -2748,7 +3091,7 @@ public sealed class FileViewerContentTests
                 if (form is not null)
                 {
                     form.Close();
-                    await form.GetTestAccessor().ClosePersistenceTask;
+                    await form.WaitForClosePersistenceAsync();
                 }
             }
             finally

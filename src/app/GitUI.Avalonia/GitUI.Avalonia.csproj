@@ -41,6 +41,7 @@
     <Using Include="GitExtensions.Shims.WinForms.DialogResult" Alias="DialogResult" />
     <Using Include="GitExtensions.Shims.WinForms.MessageBoxButtons" Alias="MessageBoxButtons" />
     <Using Include="GitExtensions.Shims.WinForms.MessageBoxIcon" Alias="MessageBoxIcon" />
+    <Using Include="GitUI.Compat.WinFormsControls.DataGridView" Alias="DataGridView" />
   </ItemGroup>
 
   <ItemGroup>
@@ -103,6 +104,7 @@
     <Compile Include="..\GitUI\Plugin\GitPluginSettingsContainer.cs" Link="Plugin\GitPluginSettingsContainer.cs" />
     <Compile Include="..\GitUI\Plugin\PluginRegistry.cs" Link="Plugin\PluginRegistry.cs" />
     <Compile Include="..\GitUI\RevisionDiffInfoProvider.cs" Link="RevisionDiffInfoProvider.cs" />
+    <Compile Include="..\GitUI\SortableBindingList.cs" Link="SortableBindingList.cs" />
     <Compile Include="..\GitUI\ScriptsEngine\FilePromptCreator.cs" Link="ScriptsEngine\FilePromptCreator.cs" />
     <Compile Include="..\GitUI\ScriptsEngine\IScriptOptionsForm.cs" Link="ScriptsEngine\IScriptOptionsForm.cs" />
     <Compile Include="..\GitUI\ScriptsEngine\IScriptOptionsProvider.cs" Link="ScriptsEngine\IScriptOptionsProvider.cs" />
@@ -125,6 +127,7 @@
     <Compile Include="..\GitUI\SpellChecker\TextPos.cs" Link="SpellChecker\TextPos.cs" />
     <Compile Include="..\GitUI\SpellChecker\WordAtCursorExtractor.cs" Link="SpellChecker\WordAtCursorExtractor.cs" />
     <Compile Include="..\GitUI\TranslatedStrings.cs" Link="TranslatedStrings.cs" />
+    <Compile Include="..\GitUI\UserControls\DiffProvider.cs" Link="UserControls\DiffProvider.cs" />
     <Compile Include="..\GitUI\UserControls\FileStatusItem.cs" Link="UserControls\FileStatusItem.cs" />
     <Compile Include="..\GitUI\UserControls\FileStatusItemExtensions.cs" Link="UserControls\FileStatusItemExtensions.cs" />
     <Compile Include="..\GitUI\UserControls\FileStatusDiffCalculator.cs" Link="UserControls\FileStatusDiffCalculator.cs" />
@@ -205,15 +208,24 @@
     <PackageReference Include="Avalonia.Controls.ColorPicker" />
     <PackageReference Include="Avalonia.Desktop" />
     <PackageReference Include="Avalonia.Themes.Fluent" />
+    <PackageVersion Include="Iciclecreek.Avalonia.Terminal" Version="4.1.4" />
+    <PackageVersion Include="Porta.Pty" Version="2.2.4" />
+    <PackageReference Include="Iciclecreek.Avalonia.Terminal" />
+    <PackageReference Include="Porta.Pty" />
     <PackageReference Include="ExCSS" />
     <PackageReference Include="EnvDTE" />
     <PackageReference Include="JetBrains.Annotations" />
+    <PackageVersion Include="NetVips" Version="3.2.0" />
+    <PackageVersion Include="NetVips.Native" Version="8.18.7" />
+    <PackageReference Include="NetVips" />
+    <PackageReference Include="NetVips.Native" />
     <PackageReference Include="Tmds.DBus.Protocol" />
   </ItemGroup>
 
   <ItemGroup>
     <Compile Include="..\GitUI\UserEnvironmentInformation.cs"
              Link="UserEnvironmentInformation.cs" />
+    <ProjectReference Include="..\..\..\externals\Git.hub.Portable\Git.hub.Portable.csproj" />
     <ProjectReference Include="..\GitCommands\GitCommands.csproj" />
     <ProjectReference Include="..\GitExtensions.Extensibility\GitExtensions.Extensibility.csproj" />
     <ProjectReference Include="..\GitExtensions.Shims.WinForms\GitExtensions.Shims.WinForms.csproj" />

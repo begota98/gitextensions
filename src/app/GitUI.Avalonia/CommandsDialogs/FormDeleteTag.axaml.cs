@@ -1,6 +1,4 @@
 ﻿using System.Diagnostics;
-using Avalonia.Controls;
-using Avalonia.Controls.Templates;
 using GitCommands;
 using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
@@ -15,8 +13,6 @@ namespace GitUI.CommandsDialogs;
 
 public sealed partial class FormDeleteTag : GitModuleForm
 {
-    private readonly Func<ArgumentString, bool>? _remoteProcessRunner;
-
     public FormDeleteTag()
     {
         InitializeComponent();
@@ -25,15 +21,8 @@ public sealed partial class FormDeleteTag : GitModuleForm
     }
 
     public FormDeleteTag(IGitUICommands commands, string? tag)
-        : this(commands, tag, remoteProcessRunner: null)
-    {
-    }
-
-    internal FormDeleteTag(IGitUICommands commands, string? tag, Func<ArgumentString, bool>? remoteProcessRunner)
         : base(commands, enablePositionRestore: false)
     {
-        _remoteProcessRunner = remoteProcessRunner;
-
         // scale up for hi DPI
         InitializeComponent();
         remotesComboboxControl1.UICommandsSource = this;
@@ -46,8 +35,14 @@ public sealed partial class FormDeleteTag : GitModuleForm
     protected override void OnRuntimeLoad(EventArgs e)
     {
         base.OnRuntimeLoad(e);
+        FormDeleteTagLoad(this, e);
+    }
 
-        Tags.ItemsSource = Module.GetRefs(RefsFilter.Tags);
+    // The portable form exposes its runtime load through an override.
+    private void FormDeleteTagLoad(object sender, EventArgs e)
+    {
+        // Avalonia uses each item for the editable text, so provide the source DisplayMember value directly.
+        Tags.ItemsSource = Module.GetRefs(RefsFilter.Tags).Select(tag => tag.LocalName).ToArray();
         Tags.Text = Tag as string;
         remotesComboboxControl1.SelectedRemote = Module.GetCurrentRemote();
         EnableOrDisableRemotesCombobox();
@@ -55,9 +50,6 @@ public sealed partial class FormDeleteTag : GitModuleForm
 
     private void WireControls()
     {
-        Tags.ItemTemplate = new FuncDataTemplate<IGitRef>(
-            (tag, _) => new TextBlock { Text = tag?.LocalName ?? string.Empty },
-            supportsRecycling: false);
         Ok.Click += OkClick;
         deleteTag.IsCheckedChanged += deleteTag_CheckedChanged;
     }
@@ -80,6 +72,9 @@ public sealed partial class FormDeleteTag : GitModuleForm
         catch (Exception ex)
         {
             Trace.WriteLine(ex.Message);
+
+            // Use the same modal error presentation as the native Create Tag dialog.
+            MessageBoxes.Show(this, ex.Message, TranslatedStrings.Error, WinFormsShims.MessageBoxButtons.OK, WinFormsShims.MessageBoxIcon.Error);
         }
     }
 
@@ -98,26 +93,23 @@ public sealed partial class FormDeleteTag : GitModuleForm
             return;
         }
 
-        if (_remoteProcessRunner is not null)
-        {
-            success = _remoteProcessRunner(pushCommand);
-            if (success && !Module.InTheMiddleOfAction())
-            {
-                ScriptsRunner.RunEventScripts(ScriptEvent.AfterPush, this);
-            }
-
-            return;
-        }
-
+        bool remotePushSucceeded = false;
         using FormRemoteProcess form = new(UICommands, pushCommand)
         {
             Remote = remote,
+
+            // The Avalonia progress dialog can close before the command reports its exit status.
+            HandleOnExitCallback = (ref bool isError, FormProcess _) =>
+            {
+                remotePushSucceeded = !isError;
+                return false;
+            }
         };
         ////Remote = currentRemote,
         ////Text = string.Format(_deleteFromCaption.Text, currentRemote),
         form.ShowDialog(this);
 
-        if (!Module.InTheMiddleOfAction() && !form.ErrorOccurred())
+        if (remotePushSucceeded && !Module.InTheMiddleOfAction() && !form.ErrorOccurred())
         {
             ScriptsRunner.RunEventScripts(ScriptEvent.AfterPush, this);
         }

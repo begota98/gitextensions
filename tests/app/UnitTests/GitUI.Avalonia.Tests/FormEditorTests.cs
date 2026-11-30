@@ -79,7 +79,7 @@ public sealed class FormEditorTests
         File.WriteAllBytes(filePath, [.. encoding.GetPreamble(), .. encoding.GetBytes(initialText)]);
 
         using FormEditor form = new(_commands, filePath, showWarning: false, lineNumber: 2);
-        FormEditor.TestAccessor accessor = form.GetTestAccessor();
+        WorkflowViewTestSupport.EditorAccessor accessor = form.GetEditorTestAccessor();
         await WaitUntilAsync(() => accessor.FileViewer.GetText() == initialText);
 
         form.Text.Should().Be(filePath);
@@ -104,7 +104,7 @@ public sealed class FormEditorTests
         string filePath = Path.Combine(_workingDirectory, "keyboard.txt");
         File.WriteAllText(filePath, "initial text", _commands.Module.FilesEncoding);
         using FormEditor form = new(_commands, filePath, showWarning: false);
-        FormEditor.TestAccessor accessor = form.GetTestAccessor();
+        WorkflowViewTestSupport.EditorAccessor accessor = form.GetEditorTestAccessor();
         try
         {
             form.Show();
@@ -133,12 +133,58 @@ public sealed class FormEditorTests
     }
 
     [AvaloniaTest]
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public async Task FormEditor_save_shortcut_should_preserve_the_disk_file_until_an_actual_file_is_edited(bool deferred, bool typeBeforeLoad)
+    {
+        string filePath = Path.Combine(_workingDirectory, "untouched.txt");
+        byte[] expected = new byte[deferred ? (5 * 1024 * 1024) + 1 : 12];
+        Array.Fill(expected, (byte)'x');
+        File.WriteAllBytes(filePath, expected);
+
+        using FormEditor form = new(_commands, filePath, showWarning: false);
+        WorkflowViewTestSupport.EditorAccessor accessor = form.GetEditorTestAccessor();
+        form.Show();
+        Control focus = accessor.FileViewer.TextEditor.TextArea;
+        if (deferred)
+        {
+            Control preview = accessor.FileViewer.FindControl<Control>("_NO_TRANSLATE_lblShowPreview")!;
+            await WaitUntilAsync(() => preview.IsEffectivelyVisible);
+            focus = preview;
+            accessor.FileViewer.GetText().Should().BeEmpty();
+        }
+        else
+        {
+            await WaitUntilAsync(() => accessor.FileViewer.GetText() == "xxxxxxxxxxxx");
+            expected = "external file content"u8.ToArray();
+            File.WriteAllBytes(filePath, expected);
+        }
+
+        accessor.HasChanges.Should().BeFalse();
+        accessor.IsSaveEnabled.Should().BeFalse();
+        focus.Focus().Should().BeTrue();
+        if (typeBeforeLoad)
+        {
+            accessor.FileViewer.TextEditor.TextArea.Focus().Should().BeTrue();
+            form.KeyTextInput("typed while loading");
+        }
+
+        form.KeyPress(Key.S, RawInputModifiers.Control, PhysicalKey.S, keySymbol: null);
+        form.KeyRelease(Key.S, RawInputModifiers.Control, PhysicalKey.S, keySymbol: null);
+
+        new FileInfo(filePath).Length.Should().Be(expected.Length);
+        File.ReadAllBytes(filePath).AsSpan().SequenceEqual(expected).Should().BeTrue();
+        accessor.HasChanges.Should().BeFalse();
+    }
+
+    [AvaloniaTest]
     public async Task FormEditor_escape_should_run_the_close_prompt_before_editor_selection_input()
     {
         string filePath = Path.Combine(_workingDirectory, "unsaved.txt");
         File.WriteAllText(filePath, "initial text", _commands.Module.FilesEncoding);
         using FormEditor form = new(_commands, filePath, showWarning: false);
-        FormEditor.TestAccessor accessor = form.GetTestAccessor();
+        WorkflowViewTestSupport.EditorAccessor accessor = form.GetEditorTestAccessor();
         try
         {
             form.Show();
@@ -178,7 +224,7 @@ public sealed class FormEditorTests
         string filePath = Path.Combine(_workingDirectory, "protected.txt");
         File.WriteAllText(filePath, "protected content", _commands.Module.FilesEncoding);
         using FormEditor form = new(_commands, filePath, showWarning: true, readOnly: true);
-        FormEditor.TestAccessor accessor = form.GetTestAccessor();
+        WorkflowViewTestSupport.EditorAccessor accessor = form.GetEditorTestAccessor();
         await WaitUntilAsync(() => accessor.FileViewer.GetText() == "protected content");
 
         accessor.IsWarningVisible.Should().BeTrue();

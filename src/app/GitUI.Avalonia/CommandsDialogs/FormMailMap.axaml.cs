@@ -53,8 +53,8 @@ public partial class FormMailMap : GitModuleForm
     protected override void OnRuntimeLoad(EventArgs e)
     {
         base.OnRuntimeLoad(e);
-        LoadFile();
         _NO_TRANSLATE_MailMapText.TextLoaded += MailMapFileLoaded;
+        LoadFile();
         FormMailMapLoad(this, e);
     }
 
@@ -65,6 +65,9 @@ public partial class FormMailMap : GitModuleForm
             string? path = _fullPathResolver.Resolve(".mailmap");
             if (File.Exists(path))
             {
+                // The native viewer can publish an unnamed preview before loading this file.
+                Save.IsEnabled = false;
+                _NO_TRANSLATE_MailMapText.IsReadOnly = true;
                 _ = _NO_TRANSLATE_MailMapText.ViewFileAsync(path);
             }
         }
@@ -76,12 +79,21 @@ public partial class FormMailMap : GitModuleForm
 
     private void SaveClick(object sender, EventArgs e)
     {
-        SaveFile();
-        Close();
+        // Keep the native editor open after a failed write so its draft can be retried.
+        if (SaveFile())
+        {
+            Close();
+        }
     }
 
     private bool SaveFile()
     {
+        if (!Save.IsEnabled)
+        {
+            return false;
+        }
+
+        string editorText = _NO_TRANSLATE_MailMapText.GetText();
         try
         {
             string? fileName = _fullPathResolver.Resolve(".mailmap");
@@ -91,15 +103,16 @@ public partial class FormMailMap : GitModuleForm
                     fileName!, // catch NRE below
                     x =>
                     {
-                        MailMapFile = _NO_TRANSLATE_MailMapText.GetText();
-                        if (!MailMapFile.EndsWith(Environment.NewLine))
+                        string fileContent = editorText;
+                        if (!fileContent.EndsWith(Environment.NewLine))
                         {
-                            MailMapFile += Environment.NewLine;
+                            fileContent += Environment.NewLine;
                         }
 
-                        File.WriteAllBytes(x, GitModule.SystemEncoding.GetBytes(MailMapFile));
+                        File.WriteAllBytes(x, GitModule.SystemEncoding.GetBytes(fileContent));
                     });
 
+            MailMapFile = editorText;
             UICommands.RepoChangedNotifier.Notify();
 
             return true;
@@ -169,14 +182,10 @@ public partial class FormMailMap : GitModuleForm
     private void MailMapFileLoaded(object? sender, EventArgs e)
     {
         MailMapFile = _NO_TRANSLATE_MailMapText.GetText();
-    }
-
-    internal TestAccessor GetTestAccessor() => new(this);
-
-    internal readonly struct TestAccessor(FormMailMap form)
-    {
-        public Editor.FileViewer Editor => form._NO_TRANSLATE_MailMapText;
-        public Button Save => form.Save;
-        public TextBlock Help => form.label1;
+        if (_NO_TRANSLATE_MailMapText.HasFileName && File.Exists(_fullPathResolver.Resolve(".mailmap")))
+        {
+            Save.IsEnabled = true;
+            _NO_TRANSLATE_MailMapText.IsReadOnly = false;
+        }
     }
 }

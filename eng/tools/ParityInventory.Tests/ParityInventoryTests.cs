@@ -766,6 +766,92 @@ public sealed class ParityInventoryTests
             .WithMessage("*not generated WinForms Designer lifecycle state*");
     }
 
+    [TestCase("private System.Drawing.Font _font;", "field:_font", "System.Drawing.Font _font", true)]
+    [TestCase("private System.Drawing.Brush[] _brushes;", "field:_brushes", "System.Drawing.Brush[] _brushes", true)]
+    [TestCase("private BindingSource _rows;", "field:_rows", "BindingSource _rows", true)]
+    [TestCase("private ToolTip _tip;", "field:_tip", "ToolTip _tip", true)]
+    [TestCase("private Font _font; private void Dispose() => _font.Dispose();", "method:Dispose", "void Dispose()", true)]
+    [TestCase("private void OnPaint(PaintEventArgs e) { }", "method:OnPaint", "void OnPaint(PaintEventArgs e)", true)]
+    [TestCase("[DllImport(\"user32.dll\")] private static extern bool HostCall();", "method:HostCall", "bool HostCall()", true)]
+    [TestCase("private int _font;", "field:_font", "int _font", false)]
+    [TestCase("private External.ToolTip _tip;", "field:_tip", "External.ToolTip _tip", false)]
+    [TestCase("private class ToolTip { } private ToolTip _tip;", "field:_tip", "ToolTip _tip", false)]
+    [TestCase("private Font Font => new();", "property:Font", "Font Font", false)]
+    [TestCase("private void BeforeLoad() { }", "method:BeforeLoad", "void BeforeLoad()", false)]
+    [TestCase("private IDisposable _worker; private void Dispose() => _worker.Dispose();", "method:Dispose", "void Dispose()", false)]
+    [TestCase("private Font _font; private void Dispose() { _font.Dispose(); Save(); }", "method:Dispose", "void Dispose()", false)]
+    [TestCase("private bool Paint(Graphics drawing, Rectangle bounds) => true;", "method:Paint", "bool Paint(Graphics drawing, Rectangle bounds)", false)]
+    [TestCase("private void Save(PaintEventArgs e) { }", "method:Save", "void Save(PaintEventArgs e)", false)]
+    [TestCase("[DllImport(\"libc\")] private static extern bool HostCall();", "method:HostCall", "bool HostCall()", false)]
+    public void Run_should_accept_the_WinForms_only_reason_only_for_eligible_source_members(
+        string declaration,
+        string path,
+        string signature,
+        bool eligible)
+    {
+        using InventoryFixture fixture = new();
+        fixture.WriteOriginal("Widget.cs", $"namespace Sample; public sealed class Widget {{ {declaration} }}");
+        fixture.WriteTwin("Widget.cs", "namespace Sample; public sealed class Widget { }");
+        fixture.WriteFrameworkAdaptations($$"""
+            {
+              "schemaVersion": 4,
+              "deviations": [
+                {
+                  "typeName": "Sample.Widget",
+                  "code": "member.missing",
+                  "path": "member/{{path}}",
+                  "originalPart": "Widget.cs",
+                  "originalAccessibility": "private",
+                  "originalSignature": "{{signature}}",
+                  "reason": "winFormsOnly",
+                  "rationale": "The native view owns this source resource through its rendering or control lifetime."
+                }
+              ]
+            }
+            """);
+
+        if (eligible)
+        {
+            InventoryReport report = fixture.Run(useFrameworkAdaptations: true);
+            report.Findings.Should().NotContain(item => item.Path == $"member/{path}");
+            report.AcceptedFrameworkDeviations.Should().ContainSingle(item =>
+                item.Code == "member.missing" && item.Path == $"member/{path}" && item.Reason == "winFormsOnly");
+        }
+        else
+        {
+            Action run = () => fixture.Run(useFrameworkAdaptations: true);
+            run.Should().Throw<InvalidDataException>().WithMessage("*outside the approved WinForms-only source categories*");
+        }
+    }
+
+    [Test]
+    public void Run_should_reject_the_WinForms_only_reason_for_a_twin_extra_member()
+    {
+        using InventoryFixture fixture = new();
+        fixture.WriteOriginal("Widget.cs", "namespace Sample; public sealed class Widget { }");
+        fixture.WriteTwin("Widget.cs", "namespace Sample; public sealed class Widget { private ToolTip _tip; }");
+        fixture.WriteFrameworkAdaptations("""
+            {
+              "schemaVersion": 4,
+              "deviations": [
+                {
+                  "typeName": "Sample.Widget",
+                  "code": "member.extra",
+                  "path": "member/field:_tip",
+                  "twinPart": "Widget.cs",
+                  "twinAccessibility": "private",
+                  "twinSignature": "ToolTip _tip",
+                  "reason": "winFormsOnly",
+                  "rationale": "An extra member is outside the owner-approved rule."
+                }
+              ]
+            }
+            """);
+
+        Action run = () => fixture.Run(useFrameworkAdaptations: true);
+        run.Should().Throw<InvalidDataException>().WithMessage("*requires a missing original member*");
+    }
+
     [Test]
     public void Run_should_record_an_exact_reviewed_field_signature_adaptation()
     {
@@ -1194,6 +1280,44 @@ public sealed class ParityInventoryTests
     }
 
     [Test]
+    public void Run_should_report_extra_items_in_a_named_axaml_flyout()
+    {
+        using InventoryFixture fixture = new();
+        fixture.WriteOriginal("Widget.Designer.cs", """
+            namespace Sample;
+            public partial class Widget
+            {
+                private ContextMenuStrip menu;
+                private ToolStripMenuItem open;
+                private void InitializeComponent() => menu.Items.Add(open);
+            }
+            """);
+        fixture.WriteOriginal("Widget.cs", "namespace Sample; public partial class Widget { }");
+        fixture.WriteTwin("Widget.axaml.cs", "namespace Sample; public partial class Widget { }");
+        fixture.WriteTwin("Widget.axaml", """
+            <UserControl xmlns="https://github.com/avaloniaui"
+                         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                         xmlns:wf="using:Sample.Compat"
+                         x:Class="Sample.Widget">
+              <SplitButton>
+                <SplitButton.Flyout>
+                  <wf:WinFormsMenuFlyout x:Name="menu">
+                    <MenuItem x:Name="open" Header="Open" />
+                    <MenuItem x:Name="extra" Header="Extra" />
+                  </wf:WinFormsMenuFlyout>
+                </SplitButton.Flyout>
+              </SplitButton>
+            </UserControl>
+            """);
+
+        InventoryReport report = fixture.Run();
+
+        report.Findings.Should().NotContain(item => item.Code == "menu.item.missing");
+        report.Findings.Should().ContainSingle(item => item.Code == "menu.item.extra"
+            && item.Path == "menu.item/menu/1:extra");
+    }
+
+    [Test]
     public void Run_should_not_mix_nested_type_fields_into_parent_menu_trees()
     {
         using InventoryFixture fixture = new();
@@ -1376,6 +1500,28 @@ public sealed class ParityInventoryTests
             item.Key == "helpTextLbl.Text" && item.InEnglishCatalog);
         report.Findings.Should().NotContain(item =>
             item.Code == "translation.key.missing" && item.Path == "translation.key/helpTextLbl.Text");
+    }
+
+    [Test]
+    public void Run_should_report_an_uncatalogued_access_key_caption_on_its_radio_button()
+    {
+        using InventoryFixture fixture = new();
+        fixture.WriteOriginal("Widget.cs", "namespace Sample; public partial class Widget { }");
+        fixture.WriteTwin("Widget.axaml.cs", "namespace Sample; public partial class Widget { }");
+        fixture.WriteTwin("Widget.axaml", """
+            <UserControl xmlns="https://github.com/avaloniaui"
+                         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                         x:Class="Sample.Widget">
+              <RadioButton x:Name="option">
+                <AccessText Text="_Option" />
+              </RadioButton>
+            </UserControl>
+            """);
+
+        InventoryReport report = fixture.Run();
+
+        report.Twin.TranslationKeys.Should().ContainSingle(item => item.Key == "option.Text" && !item.InEnglishCatalog);
+        report.Findings.Should().Contain(item => item.Code == "translation.not-in-english" && item.Path == "translation/option.Text");
     }
 
     [Test]

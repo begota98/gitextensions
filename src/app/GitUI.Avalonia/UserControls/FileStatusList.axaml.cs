@@ -1,6 +1,7 @@
 using System.Collections;
 using System.ComponentModel;
 using System.Reactive.Linq;
+using System.Text;
 using System.Text.RegularExpressions;
 using Avalonia;
 using Avalonia.Automation;
@@ -14,6 +15,7 @@ using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.LogicalTree;
 using Avalonia.Media;
+using Avalonia.Styling;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using GitCommands;
@@ -31,6 +33,7 @@ using GitUIPluginInterfaces;
 using Microsoft.VisualStudio.Threading;
 
 using ResourceManager;
+using Color = System.Drawing.Color;
 using PixelPoint = Avalonia.PixelPoint;
 using Rectangle = Avalonia.Rect;
 using WinFormsShims = GitExtensions.Shims.WinForms;
@@ -42,14 +45,13 @@ namespace GitUI;
 public partial class FileStatusList : GitModuleControl
 {
     private static readonly TimeSpan FilterThrottleDuration = TimeSpan.FromMilliseconds(250);
-    private readonly DispatcherTimer _filterTimer = new() { Interval = FilterThrottleDuration };
-    private readonly DispatcherTimer _selectedIndexChangeTimer = new() { Interval = SelectedIndexChangeThrottleDuration };
     private IReadOnlyList<FileStatusItem> _allTreeItems = [];
     private IReadOnlyList<GitItemStatus> _gitItemFilteredStatuses = [];
     private IReadOnlyList<GitItemStatus> _gitItemStatuses = [];
     private Action? _refreshAction;
     private IGitUICommands? _boundCommands;
     private bool _hasKeyboardFocus;
+    private (object Row, object? Selection)? _lastFileStatusCaret;
     private PointerPressedEventArgs? _dragPointerPressedEventArgs;
     public static readonly TimeSpan SelectedIndexChangeThrottleDuration = TimeSpan.FromMilliseconds(50);
 
@@ -71,6 +73,9 @@ public partial class FileStatusList : GitModuleControl
     private bool _isFileTreeMode;
     private bool _mouseEntered;
     private Rectangle _dragBoxFromMouseDown;
+
+    // Avalonia's dispatcher timer owns the original selection notification throttle.
+    private readonly DispatcherTimer _selectedIndexChangeSubscription = new() { Interval = SelectedIndexChangeThrottleDuration };
     private IDisposable? _diffListSortSubscription;
     private FormFindInCommitFilesGitGrep? _formFindInCommitFilesGitGrep;
     private bool _showDiffGroups;
@@ -181,10 +186,10 @@ public partial class FileStatusList : GitModuleControl
         DeleteSearchButton.Click += DeleteSearchButton_Click;
 
         InitialiseFiltering();
-        _selectedIndexChangeTimer.Tick += SelectedIndexChangeTimer_Tick;
+        _selectedIndexChangeSubscription.Tick += SelectedIndexChangeTimer_Tick;
         KeyDown += (_, e) =>
         {
-            if (ProcessHotkey(KeysMapper.ToKeys(e)))
+            if (ProcessCmdKey(KeysMapper.ToKeys(e)))
             {
                 e.Handled = true;
             }
@@ -249,9 +254,10 @@ public partial class FileStatusList : GitModuleControl
     }
 
     // Framework constraint: logical attachment supplies the original Load boundary.
-    protected void OnLoad(EventArgs e)
+    protected override void OnLoad(EventArgs e)
     {
-        OnRuntimeLoad();
+        base.OnLoad(e);
+
         LoadCustomDifftools();
     }
 
@@ -585,7 +591,7 @@ public partial class FileStatusList : GitModuleControl
     {
         get
         {
-            Control? focused = TopLevel.GetTopLevel(this)?.FocusManager?.GetFocusedElement() as Control;
+            Control? focused = TopLevel.GetTopLevel(this)?.FindFocusedControl();
             object? dataContext = focused?.DataContext
                                   ?? focused?.GetVisualAncestors().OfType<Control>().Select(control => control.DataContext).FirstOrDefault(data => data is not null);
             return dataContext switch
@@ -866,26 +872,67 @@ public partial class FileStatusList : GitModuleControl
 
     public FileStatusItem? SelectNextItem(bool backwards, bool loop, bool notify = true)
     {
-        FileStatusItem[] items = [.. AllItems.Where(item => !item.Item.IsStatusOnly && !item.Item.IsRangeDiff)];
-        if (items.Length == 0)
+        ItemsControl view = _isFileTreeMode ? tvFiles : ShowDiffTree ? tvDiffFiles : lstFiles;
+        IEnumerable<object> items = _isFileTreeMode
+            ? tvFiles.Items.Cast<FileTreeNode>().SelectMany(DescendantsAndSelf)
+            : ShowDiffTree
+                ? tvDiffFiles.Items.Cast<DiffTreeNode>().SelectMany(DescendantsAndSelf)
+                : lstFiles.Items.Cast<object>();
+
+        // Avalonia separates the realized keyboard caret from the selected data row.
+        Control? focused = view.IsKeyboardFocusWithin ? TopLevel.GetTopLevel(view)?.FindFocusedControl() : null;
+        object? selected = GetSelectedFileStatusRow();
+        object? remembered = _lastFileStatusCaret is { } caret && (selected is null || ReferenceEquals(selected, caret.Selection))
+            ? caret.Row
+            : null;
+        object? currentItem = GetFocusedFileStatusRow(focused) ?? remembered ?? selected;
+        if (currentItem is null)
         {
             return null;
         }
 
-        int currentIndex = Array.FindIndex(items, item => ReferenceEquals(item.Item, SelectedFileStatusItem?.Item));
-        int nextIndex = currentIndex + (backwards ? -1 : 1);
-        if (loop)
+        object[] nodes = [.. items];
+        int currentIndex = Array.FindIndex(nodes, node => ReferenceEquals(node, currentItem));
+        if (currentIndex < 0 && selected is not null)
         {
-            nextIndex = (nextIndex + items.Length) % items.Length;
-        }
-        else
-        {
-            nextIndex = Math.Clamp(nextIndex, 0, items.Length - 1);
+            currentIndex = Array.FindIndex(nodes, node => ReferenceEquals(node, selected));
         }
 
-        SelectFileStatusItem(items[nextIndex], notify);
-        return SelectedFileStatusItem;
+        if (currentIndex < 0)
+        {
+            return null;
+        }
+
+        currentItem = nodes[currentIndex];
+        object nextItem = backwards
+            ? FindPrevItem() ?? (loop ? GetLastItem() ?? currentItem : currentItem)
+            : FindNextItem() ?? (loop ? GetFirstItem() ?? currentItem : currentItem);
+        SetSelectedItem(nextItem, notify);
+        if (focused is not null)
+        {
+            FocusFileStatusRow(view, nextItem);
+        }
+
+        return SelectedItem;
+
+        object? FindPrevItem() => nodes.Take(currentIndex).LastOrDefault(IsSearchableItem);
+
+        object? FindNextItem() => nodes.Skip(currentIndex + 1).FirstOrDefault(IsSearchableItem);
+
+        object? GetFirstItem() => nodes.FirstOrDefault(IsSearchableItem);
+
+        object? GetLastItem() => nodes.LastOrDefault(IsSearchableItem);
+
+        static bool IsSearchableItem(object item)
+            => GetFileStatusItem(item)?.Item is { IsStatusOnly: false, IsRangeDiff: false };
     }
+
+    private object? GetSelectedFileStatusRow()
+        => _isFileTreeMode ? tvFiles.SelectedItem : ShowDiffTree ? tvDiffFiles.SelectedItem : lstFiles.SelectedItem;
+
+    private static object? GetFocusedFileStatusRow(Control? focused)
+        => focused?.FindAncestorOfType<TreeViewItem>(includeSelf: true)?.DataContext
+           ?? focused?.FindAncestorOfType<ListBoxItem>(includeSelf: true)?.DataContext;
 
     /// <summary>
     ///  Selects all visible files.
@@ -910,7 +957,7 @@ public partial class FileStatusList : GitModuleControl
                 }
 
                 tvFiles.SelectedItems?.Clear();
-                foreach (FileTreeNode node in tvFiles.Items.Cast<FileTreeNode>().SelectMany(DescendantsAndSelf).Where(node => node.Item is not null))
+                foreach (FileTreeNode node in tvFiles.Items.Cast<FileTreeNode>().SelectMany(DescendantsAndSelf))
                 {
                     tvFiles.SelectedItems?.Add(node);
                 }
@@ -923,7 +970,7 @@ public partial class FileStatusList : GitModuleControl
                 }
 
                 tvDiffFiles.SelectedItems?.Clear();
-                foreach (DiffTreeNode node in tvDiffFiles.Items.Cast<DiffTreeNode>().SelectMany(DescendantsAndSelf).Where(node => node.Item is not null))
+                foreach (DiffTreeNode node in tvDiffFiles.Items.Cast<DiffTreeNode>().SelectMany(DescendantsAndSelf))
                 {
                     tvDiffFiles.SelectedItems?.Add(node);
                 }
@@ -940,6 +987,14 @@ public partial class FileStatusList : GitModuleControl
                 tree.AutoScrollToSelectedItem = autoScroll;
             }
         }
+
+        if (tree is { IsKeyboardFocusWithin: true } && tree.Items.Count > 0)
+        {
+            FocusFileStatusRow(tree, tree.Items[0]);
+        }
+
+        // The original selection path stores the first file as the fallback when every row is selected.
+        _nextItemToSelect = AllItems.FirstOrDefault()?.Item;
     }
 
     /// <summary>
@@ -972,7 +1027,7 @@ public partial class FileStatusList : GitModuleControl
                 .FirstOrDefault(node => !node.IsFolder);
             if (first is not null)
             {
-                ExpandAncestors(first);
+                first.ExpandAncestors();
                 tvFiles.SelectedItem = first;
             }
 
@@ -1031,7 +1086,21 @@ public partial class FileStatusList : GitModuleControl
             {
                 cancellationToken.ThrowIfCancellationRequested();
                 _diffCalculator.SetDiff(revisions, headId, allowMultiDiff: true, showSkipWorktreeFiles, showUntrackedFiles);
-                return _diffCalculator.Calculate(prevList: [], refreshDiff: true, refreshGrep: false, cancellationToken);
+                IReadOnlyList<FileStatusWithDescription> changes = _diffCalculator.Calculate(
+                    prevList: [], refreshDiff: true, refreshGrep: false, cancellationToken);
+                if (!showSkipWorktreeFiles || !changes.Any(group => group.Statuses.Any(status => status.IsSkipWorktree)))
+                {
+                    return changes;
+                }
+
+                // Replace the shared quoted flag rows with the same Git index entries using literal names.
+                IReadOnlyList<GitItemStatus> skipWorktreeFiles = GitIndexPaths.ReadIndexFlags(
+                    Module, excludeAssumeUnchangedFiles: true, excludeSkipWorktreeFiles: false, cancellationToken);
+                return [.. changes.Select(group => group.Statuses.Any(status => status.IsSkipWorktree)
+                    ? new FileStatusWithDescription(group.FirstRev, group.SecondRev, group.Summary,
+                        [.. group.Statuses.Where(status => !status.IsSkipWorktree), .. skipWorktreeFiles],
+                        group.BaseA, group.BaseB, group.IconName)
+                    : group)];
             }, cancellationToken);
 
             await mainThreadFactory.SwitchToMainThreadAsync(cancellationToken);
@@ -1131,18 +1200,23 @@ public partial class FileStatusList : GitModuleControl
             switch (node)
             {
                 case DiffTreeNode diffNode:
-                    ExpandAncestors(diffNode);
+                    diffNode.ExpandAncestors();
                     tvDiffFiles.SelectedItem = diffNode;
                     break;
 
                 case FileTreeNode fileNode:
-                    ExpandAncestors(fileNode);
+                    fileNode.ExpandAncestors();
                     tvFiles.SelectedItem = fileNode;
                     break;
 
                 default:
                     lstFiles.SelectedItem = node;
                     break;
+            }
+
+            if (_lastFileStatusCaret is not null)
+            {
+                _lastFileStatusCaret = (node, GetSelectedFileStatusRow());
             }
         }
         finally
@@ -1205,13 +1279,13 @@ public partial class FileStatusList : GitModuleControl
 
     protected override void DisposeCustomResources()
     {
-        _selectedIndexChangeTimer.Stop();
+        _selectedIndexChangeSubscription.Stop();
         _diffListSortSubscription?.Dispose();
         _diffListSortSubscription = null;
 
         // Stop the throttled filtering: a pending callback would otherwise run after the form was
         // closed and access the detached list view.
-        _filterTimer.Stop();
+        _filterSubscription.Stop();
         CancelLoadCustomDifftools();
         UnbindCommands();
     }
@@ -1305,6 +1379,7 @@ public partial class FileStatusList : GitModuleControl
 
         NoFiles.IsVisible = false;
         LoadingFiles.IsVisible = true;
+        _lastFileStatusCaret = null;
         ClearSelected();
         lstFiles.ItemsSource = null;
         tvDiffFiles.ItemsSource = null;
@@ -1314,6 +1389,7 @@ public partial class FileStatusList : GitModuleControl
     private void UpdateFileStatusListView(IReadOnlyList<FileStatusWithDescription> items, bool updateCausedByFilter = false, GitGrepState gitGrepState = GitGrepState.Unknown, CancellationToken cancellationToken = default)
     {
         cancellationToken.ThrowIfCancellationRequested();
+        _lastFileStatusCaret = null;
         HashSet<GitItemStatus>? previouslySelectedItems = null;
         if (updateCausedByFilter)
         {
@@ -2003,7 +2079,7 @@ public partial class FileStatusList : GitModuleControl
 
     private void FileStatusListView_KeyDown(object? sender, KeyEventArgs e)
     {
-        if (e.KeyModifiers == KeyModifiers.Control && e.Key == Key.A)
+        if (KeysMapper.ToKeys(e) == (WinFormsShims.Keys.Control | WinFormsShims.Keys.A))
         {
             SelectAll();
             e.Handled = true;
@@ -2105,6 +2181,13 @@ public partial class FileStatusList : GitModuleControl
     // Avalonia reports the activation's input origin on the routed focus event.
     private void FileStatusList_Enter(object? sender, FocusChangedEventArgs e)
     {
+        // The editor can take native focus while file navigation still starts at the previous caret.
+        object? row = GetFocusedFileStatusRow(e.Source as Control);
+        if (row is FileTreeNode or DiffTreeNode or FileStatusItem)
+        {
+            _lastFileStatusCaret = (row, GetSelectedFileStatusRow());
+        }
+
         if (_hasKeyboardFocus)
         {
             return;
@@ -2117,6 +2200,9 @@ public partial class FileStatusList : GitModuleControl
     }
 
     private string _toolTipText = "";
+
+    // Avalonia debounces input on its dispatcher through this timer.
+    private readonly DispatcherTimer _filterSubscription = new() { Interval = FilterThrottleDuration };
     private Regex? _filter;
 
     /// <summary>
@@ -2154,7 +2240,7 @@ public partial class FileStatusList : GitModuleControl
             SetFilterText(value);
         }
 
-        _filterTimer.Stop();
+        _filterSubscription.Stop();
         StoreFilter(value);
 
         // Feed back the current list of files
@@ -2200,12 +2286,12 @@ public partial class FileStatusList : GitModuleControl
     private void InitialiseFiltering()
     {
         // TODO this code is very similar to code in FormCommit
-        _filterTimer.Tick += FilterTimer_Tick;
+        _filterSubscription.Tick += FilterTimer_Tick;
         return;
 
         void FilterTimer_Tick(object? sender, EventArgs e)
         {
-            _filterTimer.Stop();
+            _filterSubscription.Stop();
             TaskManager.HandleExceptions(() =>
             {
                 _toolTipText = "";
@@ -2261,9 +2347,12 @@ public partial class FileStatusList : GitModuleControl
         {
             string posixWorkingDir = PathUtil.ToPosixPath(workingDir);
             string posixFilterText = PathUtil.ToPosixPath(filterText);
-            if (posixFilterText.StartsWith(posixWorkingDir, StringComparison.InvariantCultureIgnoreCase))
+
+            // Unix can have distinct directories whose names differ only by case.
+            StringComparison comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+            if (posixFilterText.StartsWith(posixWorkingDir, comparison))
             {
-                filterText = posixFilterText.SubstringAfter(posixWorkingDir, StringComparison.InvariantCultureIgnoreCase);
+                filterText = posixFilterText[posixWorkingDir.Length..];
                 SetFilterText(filterText);
                 strippedWorkingDirectory = true;
             }
@@ -2298,8 +2387,8 @@ public partial class FileStatusList : GitModuleControl
             }, DispatcherPriority.Input);
         }
 
-        _filterTimer.Stop();
-        _filterTimer.Start();
+        _filterSubscription.Stop();
+        _filterSubscription.Start();
     }
 
     private void FilterComboBox_MouseEnter(object? sender, EventArgs e)
@@ -2457,7 +2546,23 @@ public partial class FileStatusList : GitModuleControl
             return search;
         }
 
-        return $@"-e ""{search.Replace(@"\\", @"\\\\")}""";
+        // The executable's argument parser treats backslashes before a quote as escape characters.
+        StringBuilder arguments = new("-e \"");
+        int backslashes = 0;
+        foreach (char character in search)
+        {
+            if (character == '\\')
+            {
+                backslashes++;
+                continue;
+            }
+
+            int escapedBackslashes = character == '"' ? (2 * backslashes) + 1 : backslashes;
+            arguments.Append('\\', escapedBackslashes).Append(character);
+            backslashes = 0;
+        }
+
+        return arguments.Append('\\', 2 * backslashes).Append('"').ToString();
     }
 
     private void cboFindInCommitFilesGitGrep_SelectedIndexChanged(object? sender, EventArgs e)
@@ -2596,14 +2701,14 @@ public partial class FileStatusList : GitModuleControl
     {
         if (_enableSelectedIndexChangeEvent)
         {
-            _selectedIndexChangeTimer.Stop();
-            _selectedIndexChangeTimer.Start();
+            _selectedIndexChangeSubscription.Stop();
+            _selectedIndexChangeSubscription.Start();
         }
     }
 
     private void SelectedIndexChangeTimer_Tick(object? sender, EventArgs e)
     {
-        _selectedIndexChangeTimer.Stop();
+        _selectedIndexChangeSubscription.Stop();
         TaskManager.HandleExceptions(FileStatusListView_SelectedIndexChanged, WinFormsShims.Application.OnThreadException);
     }
 
@@ -2648,6 +2753,10 @@ public partial class FileStatusList : GitModuleControl
         if (e.Property == IsKeyboardFocusWithinProperty && !IsKeyboardFocusWithin)
         {
             _hasKeyboardFocus = false;
+            if (_lastFileStatusCaret is { } caret)
+            {
+                _lastFileStatusCaret = (caret.Row, GetSelectedFileStatusRow());
+            }
         }
     }
 
@@ -2767,15 +2876,21 @@ public partial class FileStatusList : GitModuleControl
             _fileStatusList = fileStatusList;
         }
 
+        internal Color ActiveInputColor
+            => AvaloniaThemeResources.ResolveFilterBackground(_fileStatusList.ActualThemeVariant == ThemeVariant.Dark, isValid: true);
+
+        internal Color InvalidInputColor
+            => AvaloniaThemeResources.ResolveFilterBackground(_fileStatusList.ActualThemeVariant == ThemeVariant.Dark, isValid: false);
+
+        internal Button DeleteFilterButton => _fileStatusList.DeleteFilterButton;
+        internal ItemsControl FileStatusListView => _fileStatusList._isFileTreeMode
+            ? _fileStatusList.tvFiles
+            : _fileStatusList.ShowDiffTree ? _fileStatusList.tvDiffFiles : _fileStatusList.lstFiles;
         internal ComboBox FilterComboBox => _fileStatusList.cboFilterComboBox;
         internal Regex? Filter => _fileStatusList._filter;
-
-        internal bool UpdateContextMenu()
-        {
-            CancelEventArgs eventArgs = new();
-            _fileStatusList.ItemContextMenu_Opening(_fileStatusList.ItemContextMenu, eventArgs);
-            return eventArgs.Cancel;
-        }
+        internal bool FilterWatermarkLabelVisible => _fileStatusList.cboFilterComboBox.IsWatermarkVisible;
+        internal void StoreFilter(string value) => _fileStatusList.StoreFilter(value);
+        internal void SetFileStatusListVisibility(bool showNoFiles) => _fileStatusList.SetFileStatusListVisibility(showNoFiles);
     }
 
     private static DiffTreeNode CreateDiffFileNode(
@@ -2853,22 +2968,6 @@ public partial class FileStatusList : GitModuleControl
         foreach (DiffTreeNode child in node.Children.SelectMany(FlattenVisible))
         {
             yield return child;
-        }
-    }
-
-    private static void ExpandAncestors(FileTreeNode node)
-    {
-        for (FileTreeNode? parent = node.Parent; parent is not null; parent = parent.Parent)
-        {
-            parent.IsExpanded = true;
-        }
-    }
-
-    private static void ExpandAncestors(DiffTreeNode node)
-    {
-        for (DiffTreeNode? parent = node.Parent; parent is not null; parent = parent.Parent)
-        {
-            parent.IsExpanded = true;
         }
     }
 
@@ -3141,73 +3240,5 @@ public partial class FileStatusList : GitModuleControl
         Empty,
         Valid,
         Invalid
-    }
-
-    internal sealed class DiffTreeNode(
-        string text,
-        IImage image,
-        FileStatusItem? item,
-        RelativePath? folderPath,
-        DiffTreeNode? parent,
-        bool isGroupHeader,
-        int? groupIndex) : INotifyPropertyChanged
-    {
-        private bool _isExpanded;
-
-        public string Text { get; } = text;
-        public IImage Image { get; } = image;
-        public FileStatusItem? Item { get; } = item;
-        public RelativePath? FolderPath { get; } = folderPath;
-        public DiffTreeNode? Parent { get; } = parent;
-        public bool IsGroupHeader { get; } = isGroupHeader;
-        public bool IsFolder => FolderPath is not null;
-        public int? GroupIndex { get; } = groupIndex;
-        public List<DiffTreeNode> Children { get; } = [];
-
-        public bool IsExpanded
-        {
-            get => _isExpanded;
-            set
-            {
-                if (_isExpanded == value)
-                {
-                    return;
-                }
-
-                _isExpanded = value;
-                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsExpanded)));
-            }
-        }
-
-        public event PropertyChangedEventHandler? PropertyChanged;
-    }
-
-    private sealed class FileTreeNode(string name, string fullPath, FileStatusItem? item, FileTreeNode? parent) : INotifyPropertyChanged
-    {
-        private bool _isExpanded;
-
-        public string Name { get; } = name;
-        public string FullPath { get; } = fullPath;
-        public FileStatusItem? Item { get; } = item;
-        public FileTreeNode? Parent { get; } = parent;
-        public bool IsFolder => Item is null;
-        public List<FileTreeNode> Children { get; } = [];
-
-        public bool IsExpanded
-        {
-            get => _isExpanded;
-            set
-            {
-                if (_isExpanded == value)
-                {
-                    return;
-                }
-
-                _isExpanded = value;
-                PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(nameof(IsExpanded)));
-            }
-        }
-
-        public event PropertyChangedEventHandler? PropertyChanged;
     }
 }

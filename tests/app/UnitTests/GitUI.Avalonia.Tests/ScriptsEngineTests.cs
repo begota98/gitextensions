@@ -1,11 +1,14 @@
-﻿using System.ComponentModel;
+using System.ComponentModel;
 using System.ComponentModel.Design;
+using System.Reflection;
 using Avalonia.Controls;
+using Avalonia.Controls.Platform;
 using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
 using Avalonia.Input;
 using Avalonia.Input.Raw;
 using Avalonia.Interactivity;
+using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using GitCommands;
 using GitExtensions.Extensibility.Git;
@@ -13,6 +16,8 @@ using GitExtensions.Extensibility.Translations;
 using GitExtUtils;
 using GitUI;
 using GitUI.CommandsDialogs;
+using GitUI.Compat;
+using GitUI.ConsoleEmulation;
 using GitUI.Hotkey;
 using GitUI.ScriptsEngine;
 using GitUI.UserControls.RevisionGrid;
@@ -26,6 +31,48 @@ namespace GitExtensionsTests;
 [TestFixture]
 public sealed class ScriptsEngineTests
 {
+    [AvaloniaTest]
+    [TestCase("{gitextensions}", "browse -- \"path with spaces\"")]
+    [TestCase("GitEx", "")]
+    public void Application_script_command_should_keep_the_managed_entry_assembly_when_needed(string command, string arguments)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.CloseProcessDialog = true;
+        string executable = Environment.ProcessPath ?? throw new InvalidOperationException("The test process path is missing.");
+        string expectedArguments = arguments;
+        if (string.Equals(Path.GetFileNameWithoutExtension(executable), "dotnet", StringComparison.OrdinalIgnoreCase))
+        {
+            string entry = Assembly.GetEntryAssembly()!.Location.Quote();
+            expectedArguments = arguments.Length == 0 ? entry : $"{entry} {arguments}";
+        }
+
+        IGitModule module = Substitute.For<IGitModule>();
+        module.WorkingDir.Returns(Path.GetTempPath());
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        IConsoleEmulatorsRegistry registry = Substitute.For<IConsoleEmulatorsRegistry>();
+        IConsoleCommandRunner runner = Substitute.For<IConsoleCommandRunner>();
+        runner.Control.Returns(new Border());
+        runner.WhenForAnyArgs(value => value.StartCommand(default!, default!, default!, default!))
+            .Do(_ => Dispatcher.UIThread.Post(() => runner.CommandProcessExited += Raise.EventWith(runner, new ConsoleProcessExitEventArgs(0))));
+        registry.CreateCommandController().Returns(runner);
+        commands.GetService(typeof(IConsoleEmulatorsRegistry)).Returns(registry);
+
+        using InitializedTestForm owner = new();
+        owner.Show();
+        try
+        {
+            ScriptInfo script = new() { Name = "Restart Git Extensions", Command = command, Arguments = arguments };
+            ScriptsManager.ScriptRunner.RunScript(script, owner, commands, ScriptOptionsProviderBase.Default).Should().BeTrue();
+
+            runner.Received(1).StartCommand(executable, expectedArguments, module.WorkingDir, Arg.Any<Dictionary<string, string>>());
+        }
+        finally
+        {
+            owner.Close();
+        }
+    }
+
     [Test]
     public void Service_registry_should_share_one_manager_with_the_runner()
     {
@@ -124,6 +171,129 @@ public sealed class ScriptsEngineTests
     }
 
     [AvaloniaTest]
+    [Platform(Include = "Win")]
+    [TestCase(true)]
+    [TestCase(false)]
+    public void File_prompt_should_browse_from_the_current_directory_and_preserve_quoted_file_arguments(bool select)
+    {
+        using JoinableTaskContextTestScope threading = new();
+        string currentPath = Environment.CurrentDirectory;
+        string firstPath = Path.Combine(Path.GetTempPath(), "first script file.txt");
+        string secondPath = Path.Combine(Path.GetTempPath(), "second script file.txt");
+        IStorageFolder currentDirectory = Substitute.For<IStorageFolder>();
+        currentDirectory.Path.Returns(new Uri(currentPath));
+        IStorageProvider storage = Substitute.For<IStorageProvider>();
+        storage.TryGetFolderFromPathAsync(Arg.Is<Uri>(path =>
+            string.Equals(Path.TrimEndingDirectorySeparator(path.LocalPath), currentPath, StringComparison.OrdinalIgnoreCase)))
+            .Returns(currentDirectory);
+        IStorageFile firstFile = Substitute.For<IStorageFile>();
+        firstFile.Path.Returns(new Uri(firstPath));
+        IStorageFile secondFile = Substitute.For<IStorageFile>();
+        secondFile.Path.Returns(new Uri(secondPath));
+        FilePickerOpenOptions? request = null;
+        storage.OpenFilePickerAsync(Arg.Do<FilePickerOpenOptions>(options => request = options))
+            .Returns(Task.FromResult<IReadOnlyList<IStorageFile>>(select ? [firstFile, secondFile] : []));
+        IStorageProviderFactory factory = Substitute.For<IStorageProviderFactory>();
+        factory.CreateProvider(Arg.Any<TopLevel>()).Returns(storage);
+        using IDisposable locator = FileRevealTests.InstallStorageFactory(factory);
+        using FormFilePrompt form = new();
+        TextBox pathInput = form.FindControl<TextBox>("txtFilePath")!;
+        const string previousInput = "previous-selection.txt";
+        pathInput.Text = previousInput;
+        try
+        {
+            form.Show();
+            form.FindControl<Button>("btnBrowse")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Dispatcher.UIThread.RunJobs();
+
+            request.Should().NotBeNull();
+            request!.SuggestedStartLocation.Should().BeSameAs(currentDirectory);
+            request.AllowMultiple.Should().BeTrue();
+            form.FindControl<Button>("btnOk")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            form.UserInput.Should().Be(select ? $"\"{firstPath}\" \"{secondPath}\"" : previousInput);
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase("accepted")]
+    [TestCase("edited")]
+    [TestCase("dismissed")]
+    public async Task File_prompt_should_keep_the_current_input_when_a_picker_replies(string change)
+    {
+        using JoinableTaskContextTestScope threading = new();
+        string selectedPath = Path.Combine(Path.GetTempPath(), "selected script file.txt");
+        Uri selectedUri = new(selectedPath);
+        TaskCompletionSource opened = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<IReadOnlyList<IStorageFile>> selection = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<XdgFileChooserResult> portalSelection = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        IStorageFile file = Substitute.For<IStorageFile>();
+        file.Path.Returns(selectedUri);
+        IStorageProvider storage = Substitute.For<IStorageProvider>();
+        storage.TryGetFileFromPathAsync(selectedUri).Returns(file);
+        storage.OpenFilePickerAsync(Arg.Do<FilePickerOpenOptions>(_ => opened.SetResult())).Returns(selection.Task);
+        IStorageProviderFactory factory = Substitute.For<IStorageProviderFactory>();
+        factory.CreateProvider(Arg.Any<TopLevel>()).Returns(storage);
+        using IDisposable locator = FileRevealTests.InstallStorageFactory(factory);
+        IXdgDesktopPortal portal = Substitute.For<IXdgDesktopPortal>();
+        portal.IsInterfaceAvailableAsync(XdgDesktopPortal.FileChooserInterface).Returns(true);
+        portal.ShowFileChooserAsync(Arg.Do<XdgFileChooserRequest>(_ => opened.SetResult())).Returns(portalSelection.Task);
+
+        using FormFilePrompt form = new() { DesktopPortal = portal };
+        TextBox input = form.FindControl<TextBox>("txtFilePath")!;
+        input.Text = "previous input";
+        try
+        {
+            form.Show();
+            form.FindControl<Button>("btnBrowse")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await opened.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            if (change == "edited")
+            {
+                input.Text = "newer typed input";
+            }
+            else if (change == "dismissed")
+            {
+                form.Close();
+            }
+
+            selection.SetResult([file]);
+            portalSelection.SetResult(new XdgFileChooserResult(0, [selectedUri]));
+            using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+            await ThreadHelper.JoinPendingOperationsAsync(deadline.Token);
+
+            string expected = change switch
+            {
+                "accepted" => selectedPath.Quote(),
+                "edited" => "newer typed input",
+                _ => "previous input",
+            };
+            input.Text.Should().Be(expected);
+            if (change != "dismissed")
+            {
+                form.FindControl<Button>("btnOk")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                form.UserInput.Should().Be(expected);
+            }
+            else
+            {
+                form.UserInput.Should().BeEmpty();
+            }
+        }
+        finally
+        {
+            selection.TrySetResult([]);
+            portalSelection.TrySetResult(new XdgFileChooserResult(1, []));
+            if (form.IsVisible)
+            {
+                form.Close();
+            }
+        }
+    }
+
+    [AvaloniaTest]
     public void File_prompt_should_cancel_an_empty_value()
     {
         FormFilePrompt prompt = new();
@@ -162,7 +332,7 @@ public sealed class ScriptsEngineTests
     [AvaloniaTest]
     public void Quick_string_selector_should_cancel_only_on_unmodified_escape()
     {
-        using GitExtensionsForm owner = new();
+        using InitializedTestForm owner = new();
         using FormQuickStringSelector selector = new();
         selector.Init(["zeta", "alpha"]);
         owner.Show();
@@ -304,7 +474,9 @@ public sealed class ScriptsEngineTests
     }
 
     [AvaloniaTest]
-    public void Git_module_form_should_dispatch_configured_user_script_hotkeys()
+    [TestCase(true)]
+    [TestCase(false)]
+    public void Git_module_form_should_dispatch_configured_user_script_hotkeys(bool scriptRan)
     {
         const int scriptId = 9124;
         ScriptInfo script = new() { HotkeyCommandIdentifier = scriptId, Name = "Hotkey script", Command = "git" };
@@ -318,7 +490,7 @@ public sealed class ScriptsEngineTests
         scriptsManager.GetScript(scriptId).Returns(script);
         hotkeyLoader.LoadHotkeys(FormSettings.HotkeySettingsName).Returns(
             [new HotkeyCommand(scriptId, script.GetDisplayName()) { KeyData = WinFormsShims.Keys.Control | WinFormsShims.Keys.D7 }]);
-        scriptsRunner.RunScript(script, Arg.Any<IWin32Window>(), commands, Arg.Any<IScriptOptionsProvider>()).Returns(true);
+        scriptsRunner.RunScript(script, Arg.Any<IWin32Window>(), commands, Arg.Any<IScriptOptionsProvider>()).Returns(scriptRan);
         TestGitModuleForm form = new(commands);
 
         form.ProcessHotkey(WinFormsShims.Keys.Control | WinFormsShims.Keys.D7).Should().BeTrue();

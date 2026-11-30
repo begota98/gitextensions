@@ -1,11 +1,14 @@
-﻿using System.ComponentModel.Design;
+using System.ComponentModel.Design;
 using System.Diagnostics;
 using System.Text;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
+using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using GitCommands;
 using GitCommands.Git;
 using GitCommands.Settings;
@@ -21,6 +24,7 @@ using GitUI.CommandsDialogs;
 using GitUI.Help;
 using GitUI.HelperDialogs;
 using GitUI.ScriptsEngine;
+using GitUI.SpellChecker;
 using GitUIPluginInterfaces;
 using Microsoft.VisualStudio.Threading;
 using NSubstitute;
@@ -168,6 +172,49 @@ public sealed class MergeBranchTests
     }
 
     [AvaloniaTest]
+    public void Help_image_should_require_a_new_hover_after_enabling_the_alternate_image()
+    {
+        using AppSettingsTestScope settings = new();
+        HelpImageDisplayUserControl help = new()
+        {
+            Image1 = GitUI.Properties.Images.HelpCommandMerge,
+            Image2 = GitUI.Properties.Images.HelpCommandMergeFastForward,
+            IsExpanded = true,
+        };
+        Window host = new()
+        {
+            Width = 800,
+            Height = 600,
+            Content = new Border { Padding = new Avalonia.Thickness(40), Child = help },
+        };
+        host.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            host.UpdateLayout();
+            GitUI.Compat.WinFormsControls.PictureBox picture = help.FindControl<GitUI.Compat.WinFormsControls.PictureBox>("pictureBox1")!;
+            Avalonia.Point point = picture.TranslatePoint(
+                new Avalonia.Point(picture.Bounds.Width / 2, picture.Bounds.Height / 2), host)!.Value;
+            host.MouseMove(point, RawInputModifiers.None);
+            picture.IsPointerOver.Should().BeTrue();
+            picture.Source.Should().BeSameAs(help.Image1);
+
+            help.IsOnHoverShowImage2 = true;
+
+            picture.Source.Should().BeSameAs(help.Image1, "the original ignores entry while alternate hover is disabled");
+            host.MouseMove(new Avalonia.Point(3, 3), RawInputModifiers.None);
+            host.MouseMove(point, RawInputModifiers.None);
+            picture.Source.Should().BeSameAs(help.Image2);
+            host.MouseMove(new Avalonia.Point(3, 3), RawInputModifiers.None);
+            picture.Source.Should().BeSameAs(help.Image1);
+        }
+        finally
+        {
+            host.Close();
+        }
+    }
+
+    [AvaloniaTest]
     public void Expanded_help_should_not_add_its_pre_attach_width_to_the_host_twice()
     {
         (IGitUICommands commands, _) = CreateCommands("main", "feature");
@@ -198,6 +245,103 @@ public sealed class MergeBranchTests
             host.MinWidth.Should().Be(expectedWidth);
             help.Image1 = GitUI.Properties.Images.HelpPullFetch;
             host.Width.Should().Be(expectedWidth, "the same image must not contribute its width twice");
+        }
+        finally
+        {
+            host.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void Help_image_should_use_the_source_image_and_control_heights()
+    {
+        using Avalonia.Media.Imaging.RenderTargetBitmap primary = new(new Avalonia.PixelSize(20, 11), new Avalonia.Vector(96, 96));
+        using Avalonia.Media.Imaging.RenderTargetBitmap alternate = new(new Avalonia.PixelSize(18, 35), new Avalonia.Vector(96, 96));
+        HelpImageDisplayUserControl help = new() { Image1 = primary, IsExpanded = true };
+        const double expandedChrome = 30 + 15; // Source layout uses the visible 15-DIP Hide Help link.
+        using AwesomeAssertions.Execution.AssertionScope assertions = new();
+
+        AssertSize(20, 11 + expandedChrome);
+
+        help.Image2 = alternate;
+        AssertSize(20, 35 + expandedChrome);
+
+        help.Image1 = null;
+        AssertSize(40, 40 + expandedChrome);
+
+        help.IsExpanded = false;
+        AssertSize(30, 50);
+        StackPanel actions = help.FindControl<StackPanel>("flowLayoutPanel1")!;
+        actions.Measure(Avalonia.Size.Infinity);
+        actions.DesiredSize.Height.Should().Be(26, "the source information button determines the visible action row");
+
+        void AssertSize(double width, double height)
+        {
+            help.Measure(Avalonia.Size.Infinity);
+            help.Width.Should().Be(width);
+            help.MinWidth.Should().Be(width);
+            help.DesiredSize.Height.Should().Be(height);
+            help.MinHeight.Should().Be(height);
+        }
+    }
+
+    [AvaloniaTest]
+    public void FormMergeBranch_should_fit_its_help_images_when_the_pane_is_toggled()
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.DontShowHelpImages = false;
+        AppSettings.SetBool("HelpIsExpandedMergeBranches", false);
+        (IGitUICommands commands, IGitModule module) = CreateCommands("main", "feature");
+        module.GetSelectedBranch().Returns("main");
+        using FormMergeBranch form = new(commands, "feature");
+        HelpImageDisplayUserControl help = form.helpImageDisplayUserControl1;
+        try
+        {
+            form.Show();
+            Dispatcher.UIThread.RunJobs();
+            help.IsExpanded.Should().BeFalse();
+            double collapsedWindowWidth = form.Width;
+            help.FindControl<Button>("buttonShowHelp")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Dispatcher.UIThread.RunJobs();
+            int expandedWidth = Math.Max(help.Image1!.PixelSize.Width, help.Image2!.PixelSize.Width);
+            int expandedHeight = Math.Max(help.Image1.PixelSize.Height, help.Image2.PixelSize.Height) + 30 + 15;
+            using AwesomeAssertions.Execution.AssertionScope assertions = new();
+            help.IsExpanded.Should().BeTrue();
+            help.Height.Should().Be(expandedHeight);
+            help.MinHeight.Should().Be(expandedHeight);
+            form.Width.Should().Be(collapsedWindowWidth + expandedWidth - 30);
+
+            help.FindControl<Button>("linkLabelHide")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Dispatcher.UIThread.RunJobs();
+            help.IsExpanded.Should().BeFalse();
+            help.Height.Should().Be(50);
+            form.Width.Should().Be(collapsedWindowWidth);
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void Help_image_should_keep_stretching_when_the_window_grows()
+    {
+        using AppSettingsTestScope settings = new();
+        HelpImageDisplayUserControl help = new() { UniqueIsExpandedSettingsId = "StretchProbe", IsExpanded = false };
+        Window host = new() { Width = 240, Height = 200, Content = help };
+        try
+        {
+            host.Show();
+            Dispatcher.UIThread.RunJobs();
+            host.UpdateLayout();
+            double before = help.Bounds.Height;
+            before.Should().BeGreaterThan(50, "the original Pull pane can grow beyond the help minimum");
+
+            host.Height += 60;
+            Dispatcher.UIThread.RunJobs();
+            host.UpdateLayout();
+
+            help.Bounds.Height.Should().Be(before + 60);
         }
         finally
         {
@@ -263,6 +407,264 @@ public sealed class MergeBranchTests
     }
 
     [AvaloniaTest]
+    public void FormSelectMultipleBranches_should_toggle_checks_without_a_modifier_and_keep_them_when_navigating()
+    {
+        IReadOnlyList<IGitRef> refs = [CreateRef("one"), CreateRef("two"), CreateRef("three")];
+        using FormSelectMultipleBranches form = new(refs);
+        try
+        {
+            form.Show();
+            Dispatcher.UIThread.RunJobs();
+            form.UpdateLayout();
+
+            ListBox branches = form.FindControl<ListBox>("Branches")!;
+            ClickRow(2);
+            ClickRow(0);
+            form.GetSelectedBranches().Should().Equal([refs[0], refs[2]],
+                "the source toggles ordinary clicks and returns checked branches in list order");
+
+            form.KeyPress(Key.Down, RawInputModifiers.None, PhysicalKey.ArrowDown, keySymbol: null);
+            form.GetSelectedBranches().Should().Equal([refs[0], refs[2]],
+                "moving the focus with an arrow key does not change checks");
+            form.KeyPress(Key.Space, RawInputModifiers.None, PhysicalKey.Space, keySymbol: " ");
+            form.GetSelectedBranches().Should().Equal(refs);
+            form.KeyRelease(Key.Space, RawInputModifiers.None, PhysicalKey.Space, keySymbol: " ");
+            form.KeyPress(Key.Space, RawInputModifiers.None, PhysicalKey.Space, keySymbol: " ");
+            form.GetSelectedBranches().Should().Equal(refs[0], refs[2]);
+            form.KeyRelease(Key.Space, RawInputModifiers.None, PhysicalKey.Space, keySymbol: " ");
+            ClickRow(0);
+            form.GetSelectedBranches().Should().Equal([refs[2]],
+                "a further ordinary click unchecks the same row");
+            ClickRow(0, MouseButton.Right);
+            form.GetSelectedBranches().Should().Equal(refs[2]);
+
+            void ClickRow(int index, MouseButton button = MouseButton.Left)
+            {
+                Control row = branches.ContainerFromIndex(index)!;
+                Point point = row.TranslatePoint(new Point(row.Bounds.Width / 2, row.Bounds.Height / 2), form)!.Value;
+                form.MouseDown(point, button);
+                form.MouseUp(point, button);
+            }
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(350, false)]
+    [TestCase(351, true)]
+    public void FormSelectMultipleBranches_should_wrap_into_columns_above_the_original_threshold(int count, bool multiColumn)
+    {
+        IReadOnlyList<IGitRef> refs = Enumerable.Range(0, count).Select(i => CreateRef($"branch-{i:D3}")).ToArray();
+        using FormSelectMultipleBranches form = new(refs);
+        try
+        {
+            form.Show();
+            Dispatcher.UIThread.RunJobs();
+            form.UpdateLayout();
+
+            ListBox branches = form.FindControl<ListBox>("Branches")!;
+            Control first = branches.ContainerFromIndex(0)!;
+            Control? nextColumn = branches.GetRealizedContainers().FirstOrDefault(row => row.Bounds.X > first.Bounds.X);
+            if (multiColumn)
+            {
+                nextColumn.Should().NotBeNull();
+                nextColumn!.Bounds.X.Should().Be(first.Bounds.X + 250);
+                nextColumn.Bounds.Y.Should().Be(first.Bounds.Y);
+                branches.Scroll!.Extent.Width.Should().BeGreaterThan(branches.Scroll.Viewport.Width);
+            }
+            else
+            {
+                nextColumn.Should().BeNull();
+                branches.Scroll!.Extent.Height.Should().BeGreaterThan(branches.Scroll.Viewport.Height);
+            }
+
+            form.SelectBranch(refs[^1].Name);
+            branches.ScrollIntoView(count - 1);
+            Dispatcher.UIThread.RunJobs();
+            form.UpdateLayout();
+            Control last = branches.ContainerFromIndex(count - 1)!;
+            last.FindDescendantOfType<CheckBox>()!.IsChecked.Should().BeTrue(
+                "an offscreen branch checked by name keeps its check when brought into view");
+            form.GetSelectedBranches().Should().Equal(refs[^1]);
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase("refs/heads/feature")]
+    [TestCase("refs/tags/feature")]
+    public async Task FormMergeBranch_should_merge_the_selected_row_when_a_branch_and_tag_share_a_name(string selectedRef)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.CloseProcessDialog = true;
+        AppSettings.DontCommitMerge = false;
+        TestScriptEventRecorder scriptEvents = TestScriptEventRecorder.Install(_serviceContainer);
+        GitModule module = CreateRepositoryWithFeatureBranch(out ObjectId featureId);
+        ObjectId originalHead = module.GetCurrentCheckout();
+        module.GitExecutable.RunCommand("tag feature").Should().BeTrue();
+        ObjectId expected = selectedRef == "refs/heads/feature" ? featureId : originalHead;
+        using FormMergeBranch form = new(new GitUICommands(_serviceContainer, module), defaultBranch: null);
+        try
+        {
+            form.Show();
+            ComboBox branches = form.Branches.FindControl<ComboBox>("branches")!;
+            branches.SelectedItem = branches.Items.Cast<IGitRef>().Single(reference => reference.CompleteName == selectedRef);
+            await WaitUntilAsync(() => form.Branches.GetSelectedText() == selectedRef);
+
+            form.Ok.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitUntilAsync(() => !form.IsVisible);
+
+            module.GetCurrentCheckout().Should().Be(expected);
+            module.RevParse("refs/tags/feature").Should().Be(originalHead);
+            scriptEvents.Events.Should().Equal(ScriptEvent.BeforeMerge, ScriptEvent.AfterMerge);
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task FormMergeBranch_should_merge_the_configured_upstream_when_a_tag_shares_its_short_name()
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.CloseProcessDialog = true;
+        AppSettings.DontCommitMerge = false;
+        TestScriptEventRecorder scriptEvents = TestScriptEventRecorder.Install(_serviceContainer);
+        GitModule module = CreateRepositoryWithFeatureBranch(out ObjectId featureId);
+        ObjectId originalHead = module.GetCurrentCheckout();
+        module.GitExecutable.RunCommand("config --local core.editor true").Should().BeTrue();
+        module.GitExecutable.GetOutput("var GIT_EDITOR").Trim().Should().Be("true");
+        module.GitExecutable.RunCommand("remote add origin .").Should().BeTrue();
+        module.GitExecutable.RunCommand($"update-ref refs/remotes/origin/feature {featureId}").Should().BeTrue();
+        module.GitExecutable.RunCommand("tag origin/feature").Should().BeTrue();
+        module.SetSetting("branch.main.remote", "origin");
+        module.SetSetting("branch.main.merge", "refs/heads/feature");
+        module.GitExecutable.GetOutput("rev-parse --symbolic-full-name @{upstream}").Trim()
+            .Should().Be("refs/remotes/origin/feature");
+
+        using FormMergeBranch form = new(new GitUICommands(_serviceContainer, module), defaultBranch: null);
+        form.Show();
+        form.Branches.BranchesToSelect!.Where(reference => reference.Name == "origin/feature").Should().HaveCount(2);
+        form.Branches.GetSelectedText().Should().Be("refs/remotes/origin/feature");
+        int checkedChoices = 0;
+        using IDisposable opened = Window.WindowOpenedEvent.AddClassHandler<Window>((window, _) =>
+        {
+            if (window is FormSelectMultipleBranches chooser)
+            {
+                chooser.GetSelectedBranches().Should().ContainSingle().Which.CompleteName.Should().Be("refs/remotes/origin/feature");
+                checkedChoices++;
+                Dispatcher.UIThread.Post(() => chooser.FindControl<Button>("okButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)));
+            }
+        });
+        form.Branches.FindControl<Button>("selectMultipleBranchesButton")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        checkedChoices.Should().Be(1);
+        form.Branches.GetSelectedText().Should().Be("refs/remotes/origin/feature");
+
+        form.Ok.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        await WaitUntilAsync(() => !form.IsVisible);
+
+        module.GetCurrentCheckout().Should().Be(featureId);
+        module.RevParse("refs/tags/origin/feature").Should().Be(originalHead);
+        scriptEvents.Events.Should().Equal(ScriptEvent.BeforeMerge, ScriptEvent.AfterMerge);
+    }
+
+    [AvaloniaTest]
+    public async Task FormMergeBranch_should_keep_a_missing_upstream_from_selecting_a_tag()
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.CloseProcessDialog = true;
+        AppSettings.DontCommitMerge = false;
+        TestScriptEventRecorder scriptEvents = TestScriptEventRecorder.Install(_serviceContainer);
+        GitModule module = CreateRepositoryWithFeatureBranch(out ObjectId featureId);
+        ObjectId originalHead = module.GetCurrentCheckout();
+        module.GitExecutable.RunCommand("config --local core.editor true").Should().BeTrue();
+        module.GitExecutable.GetOutput("var GIT_EDITOR").Trim().Should().Be("true");
+        module.GitExecutable.RunCommand("remote add origin .").Should().BeTrue();
+        module.GitExecutable.RunCommand($"tag origin/feature {featureId}").Should().BeTrue();
+        module.SetSetting("branch.main.remote", "origin");
+        module.SetSetting("branch.main.merge", "refs/heads/feature");
+
+        using FormMergeBranch form = new(new GitUICommands(_serviceContainer, module), defaultBranch: null);
+        List<FormProcess> processes = [];
+        using IDisposable opened = CaptureProcessDialogs(processes);
+
+        form.Show();
+        form.Branches.GetSelectedText().Should().Be("refs/remotes/origin/feature");
+        form.Ok.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        await WaitUntilAsync(() => processes.Count == 1 && form.Ok.IsEnabled);
+
+        processes[0].ErrorOccurred().Should().BeTrue();
+        module.GetCurrentCheckout().Should().Be(originalHead);
+        form.IsVisible.Should().BeTrue();
+        scriptEvents.Events.Should().Equal(ScriptEvent.BeforeMerge);
+    }
+
+    [AvaloniaTest]
+    public async Task FormMergeBranch_should_keep_the_existing_merge_message_after_a_rejected_command()
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.CloseProcessDialog = true;
+        AppSettings.DontCommitMerge = false;
+        TestScriptEventRecorder scriptEvents = TestScriptEventRecorder.Install(_serviceContainer);
+        CreateRepositoryWithFeatureBranch(out ObjectId featureId);
+        GitModule module = new(_serviceContainer.GetRequiredService<IGitExecutorProvider>(), _workingDirectory);
+        module.GitExecutable.RunCommand("config --local core.editor true").Should().BeTrue();
+        module.GitExecutable.GetOutput("var GIT_EDITOR").Trim().Should().Be("true");
+        ObjectId originalHead = module.GetCurrentCheckout();
+        string messagePath = Path.Combine(module.WorkingDirGitDir, "MERGE_MSG");
+        string lockPath = Path.Combine(module.WorkingDirGitDir, "index.lock");
+        File.Exists(Path.Combine(module.WorkingDirGitDir, "index")).Should().BeTrue();
+        const string previousMessage = "The existing draft";
+        const string newMessage = "The message from this merge";
+        File.WriteAllText(messagePath, previousMessage);
+
+        List<FormProcess> processes = [];
+        using IDisposable opened = CaptureProcessDialogs(processes);
+
+        using FormMergeBranch form = new(new GitUICommands(_serviceContainer, module), "feature");
+        try
+        {
+            form.Show();
+            form.FindControl<RadioButton>("noFastForward")!.IsChecked = true;
+            form.FindControl<CheckBox>("addMergeMessage")!.IsChecked = true;
+            TextBox message = form.FindControl<TextBox>("mergeMessage")!;
+            message.Text = newMessage;
+            File.WriteAllText(lockPath, string.Empty);
+            form.Ok.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitUntilAsync(() => processes.Count == 1 && form.Ok.IsEnabled);
+
+            processes[0].ErrorOccurred().Should().BeTrue();
+            processes[0].GetOutputString().Should().Contain("index.lock");
+            File.ReadAllText(messagePath).Should().Be(previousMessage);
+            Directory.EnumerateDirectories(module.WorkingDirGitDir, ".gitextensions-*").Should().BeEmpty();
+            message.Text.Should().Be(newMessage);
+            module.GetCurrentCheckout().Should().Be(originalHead);
+            form.IsVisible.Should().BeTrue();
+            scriptEvents.Events.Should().Equal(ScriptEvent.BeforeMerge);
+
+            File.Delete(lockPath);
+            form.Ok.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitUntilAsync(() => !form.IsVisible);
+            module.GetCurrentCheckout().Should().NotBe(originalHead).And.NotBe(featureId);
+            module.GitExecutable.GetOutput("log -1 --format=%s").Trim().Should().Be(newMessage);
+            Directory.EnumerateDirectories(module.WorkingDirGitDir, ".gitextensions-*").Should().BeEmpty();
+            scriptEvents.Events.Should().Equal(ScriptEvent.BeforeMerge, ScriptEvent.BeforeMerge, ScriptEvent.AfterMerge);
+        }
+        finally
+        {
+            File.Delete(lockPath);
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
     public async Task FormMergeBranch_should_fast_forward_a_real_repository()
     {
         AppSettings.CloseProcessDialog = true;
@@ -290,6 +692,107 @@ public sealed class MergeBranchTests
             if (form.IsVisible)
             {
                 form.Close();
+            }
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false, null, true)]
+    [TestCase(false, "A prepared squash message", true)]
+    [TestCase(true, "A prepared squash message", true)]
+    [TestCase(false, null, false)]
+    public async Task FormMergeBranch_should_offer_to_commit_only_a_changed_squash_with_commit_enabled(bool noCommit, string? message, bool changes)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.CloseProcessDialog = true;
+        AppSettings.UseFormCommitMessage = true;
+        TestScriptEventRecorder scriptEvents = TestScriptEventRecorder.Install(_serviceContainer);
+        GitModule module = CreateRepositoryWithFeatureBranch(out _);
+        ObjectId before = module.GetCurrentCheckout();
+        string mergeBranch = changes ? "feature" : "up-to-date";
+        if (!changes)
+        {
+            module.GitExecutable.RunCommand(new GitArgumentBuilder("branch") { mergeBranch }).Should().BeTrue();
+        }
+
+        GitUICommands commands = new(_serviceContainer, module);
+        using FormMergeBranch form = new(commands, mergeBranch);
+        FormCommit? commit = null;
+        Exception? observationFailure = null;
+        List<ScriptEvent> observedScriptEvents = [];
+        string? observedMessage = null;
+        AppSettings.TestAccessor settingsAccessor = AppSettings.GetTestAccessor();
+        string originalExecutablePath = settingsAccessor.ApplicationExecutablePath;
+        using IDisposable observer = Window.WindowOpenedEvent.AddClassHandler<FormCommit>((window, _) =>
+        {
+            commit = window;
+            Dispatcher.UIThread.Post(() => ThreadHelper.FileAndForget(async () =>
+            {
+                try
+                {
+                    observedScriptEvents.AddRange(scriptEvents.Events);
+                    if (message is not null)
+                    {
+                        EditNetSpell editor = window.FindControl<EditNetSpell>("Message")!;
+                        await WaitUntilAsync(() => editor.Text == message);
+                        observedMessage = editor.Text;
+                    }
+                }
+                catch (Exception ex)
+                {
+                    observationFailure = ex;
+                }
+                finally
+                {
+                    window.Close();
+                }
+            }));
+        });
+        try
+        {
+            settingsAccessor.ApplicationExecutablePath = Path.Combine(TestContext.CurrentContext.WorkDirectory, "GitExtensions.Avalonia.exe");
+            form.Show();
+            await WaitUntilAsync(() => form.Branches.GetSelectedText() == mergeBranch);
+            form.advanced.IsChecked = true;
+            form.squash.IsChecked = true;
+            form.noCommit.IsChecked = noCommit;
+            form.addMergeMessage.IsChecked = message is not null;
+            form.mergeMessage.Text = message;
+            form.Ok.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            await WaitUntilAsync(() => !form.IsVisible);
+
+            observationFailure.Should().BeNull();
+            module.GetCurrentCheckout().Should().Be(before);
+            module.GitExecutable.GetOutput("diff --cached --name-only").Trim().Should().Be(changes ? "tracked.txt" : string.Empty);
+            module.InTheMiddleOfConflictedMerge().Should().BeFalse();
+            scriptEvents.Events.Should().Equal(ScriptEvent.BeforeMerge, ScriptEvent.AfterMerge);
+            if (noCommit || !changes)
+            {
+                commit.Should().BeNull();
+            }
+            else
+            {
+                commit.Should().NotBeNull();
+                observedScriptEvents.Should().Equal(ScriptEvent.BeforeMerge, ScriptEvent.AfterMerge);
+                observedMessage.Should().Be(message);
+            }
+        }
+        finally
+        {
+            try
+            {
+                if (commit is not null)
+                {
+                    commit.Close();
+                    await commit.WaitForClosePersistenceAsync();
+                }
+
+                form.Close();
+            }
+            finally
+            {
+                settingsAccessor.ApplicationExecutablePath = originalExecutablePath;
             }
         }
     }
@@ -343,6 +846,27 @@ public sealed class MergeBranchTests
         gitRef.Name.Returns(name);
         return gitRef;
     }
+
+    private static IDisposable CaptureProcessDialogs(List<FormProcess> processes)
+        => Window.WindowOpenedEvent.AddClassHandler<Window>((window, _) =>
+        {
+            if (window is FormProcess process)
+            {
+                processes.Add(process);
+                Button ok = process.FindControl<Button>("Ok")!;
+                ok.PropertyChanged += (_, e) =>
+                {
+                    if (e.Property == Button.IsEnabledProperty && ok.IsEnabled && process.ErrorOccurred())
+                    {
+                        Dispatcher.UIThread.Post(process.Close);
+                    }
+                };
+                if (ok.IsEnabled && process.ErrorOccurred())
+                {
+                    Dispatcher.UIThread.Post(process.Close);
+                }
+            }
+        });
 
     private static async Task WaitUntilAsync(Func<bool> condition)
     {

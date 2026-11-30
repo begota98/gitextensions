@@ -1,15 +1,22 @@
-﻿using System.Reflection;
+using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
+using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Platform;
+using Avalonia.Controls.Primitives;
+using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
 using Avalonia.Input;
+using Avalonia.Input.Raw;
+using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using CommonTestUtils;
 using GitCommands;
 using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
+using GitExtensions.Extensibility.Translations;
 using GitUI;
 using GitUI.CommandsDialogs;
 using GitUI.Compat;
@@ -133,6 +140,106 @@ public sealed class ResolveConflictsTests
     }
 
     [AvaloniaTest]
+    [TestCase(true, "theirs")]
+    [TestCase(false, "ours")]
+    public async Task Missing_side_dialog_should_diff_the_index_versions_without_resolving_the_conflict(bool deletedLocally, string side)
+    {
+        const string fileName = "conflicted.txt";
+        const string baseContent = "base\n";
+        const string modifiedContent = "modified\n";
+        using ReferenceRepository repository = new();
+        GitModule module = repository.Module;
+        string targetBase = Path.Combine(module.WorkingDir, ".git", "diffed-base.txt");
+        string targetModified = Path.Combine(module.WorkingDir, ".git", "diffed-modified.txt");
+        string completed = Path.Combine(module.WorkingDir, ".git", "diff-complete");
+        module.SetSetting("diff.guitool", "copy");
+        module.SetSetting(
+            "difftool.copy.cmd",
+            $"cp \"$LOCAL\" \"{targetBase.ToPosixPath()}\" && cp \"$REMOTE\" \"{targetModified.ToPosixPath()}\" && touch \"{completed.ToPosixPath()}\"");
+        repository.CreateCommit("base", baseContent, fileName);
+        Git("checkout -qb other");
+        ModifyOrDelete(!deletedLocally);
+        Git("checkout -q -");
+        ModifyOrDelete(deletedLocally);
+        module.GitExecutable.RunCommand("merge other", throwOnErrorExit: false).Should().BeFalse();
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        using FormResolveConflicts form = new(commands, offerCommit: false);
+        form.Show();
+
+        TaskDialogPage? page = null;
+        FormResolveConflicts.TestAccessor accessor = form.GetTestAccessor();
+        accessor.SolveMergeConflictDialogPageCreated = created => page = created;
+        using UpstreamTaskDialogObserver observer = new(window =>
+        {
+            page.Should().NotBeNull();
+            page!.Buttons.OfType<TaskDialogCommandLinkButton>()
+                .Single(button => button.Text == $"Diff base with modified ({side})")
+                .AllowCloseDialog.Should().BeFalse();
+            StackPanel diffContent = window.GetVisualDescendants().OfType<Button>()
+                .Select(button => button.Content)
+                .OfType<StackPanel>()
+                .Single(content => content.Children.OfType<AccessText>().Any(text => text.Text == $"Diff base with modified ({side})"));
+            diffContent.Children.OfType<TextBlock>().Where(text => text is not AccessText).Should().ContainSingle()
+                .Which.Text.Should().Be("Opens the difftool. This dialog stays open, so solve conflict afterwards.");
+            Button diff = window.GetVisualDescendants().OfType<Button>().Single(button => button.Content == diffContent);
+            diff.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            window.IsVisible.Should().BeTrue();
+            window.Close();
+        });
+        form.ConflictedFiles.SelectedIndex = 0;
+        MenuItem chooseSide = deletedLocally ? form.ContextChooseLocal : form.ContextChooseRemote;
+        chooseSide.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
+
+        observer.Count.Should().Be(1);
+        observer.Failure.Should().BeNull();
+        await WaitUntilAsync(() => File.Exists(completed));
+        File.ReadAllText(targetBase).ReplaceLineEndings("\n").Should().Be(baseContent);
+        File.ReadAllText(targetModified).ReplaceLineEndings("\n").Should().Be(modifiedContent);
+        (await module.GetConflictAsync(fileName)).Filename.Should().Be(fileName);
+        form.Close();
+
+        void ModifyOrDelete(bool delete)
+        {
+            if (delete)
+            {
+                Git($"rm -q {fileName}");
+                Git("-c user.name=test -c user.email=test@test commit -qm deleted");
+            }
+            else
+            {
+                repository.CreateCommit("modified", modifiedContent, fileName);
+            }
+        }
+
+        void Git(string arguments) => module.GitExecutable.RunCommand(arguments).Should().BeTrue(arguments);
+    }
+
+    [AvaloniaTest]
+    public void Missing_side_dialog_should_omit_diff_when_the_base_is_missing()
+    {
+        (IGitUICommands commands, IGitModule module) = CreateCommands();
+        module.GetConflictsAsync(Arg.Any<string?>()).Returns(
+            [CreateConflict("conflicted.txt", hasBase: false, hasLocal: true, hasRemote: false)]);
+        using FormResolveConflicts form = new(commands, offerCommit: false);
+        form.Show();
+
+        using UpstreamTaskDialogObserver observer = new(window =>
+        {
+            window.GetVisualDescendants().OfType<AccessText>().Should()
+                .NotContain(text => text.Text!.StartsWith("Diff base with modified", StringComparison.Ordinal));
+            window.Close();
+        });
+        form.ConflictedFiles.SelectedIndex = 0;
+        form.ContextChooseRemote.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
+
+        observer.Count.Should().Be(1);
+        observer.Failure.Should().BeNull();
+        module.DidNotReceiveWithAnyArgs().OpenFilesWithDifftool(null, null, customTool: null);
+        form.Close();
+    }
+
+    [AvaloniaTest]
     public void Canceling_a_binary_conflict_should_not_reapply_the_previous_answer_or_remember_apply_to_all()
     {
         (IGitUICommands commands, IGitModule module) = CreateCommands();
@@ -241,6 +348,55 @@ public sealed class ResolveConflictsTests
         form.remoteFileName.Text.Should().Be("a.txt");
         form.labelLocalCurrent.Text.Should().Be("Local/current\u00A0(ours)", "a merge, not a rebase, is in progress");
         form.labelRemoteIncoming.Text.Should().Be("Remote/incoming\u00A0(theirs)");
+    }
+
+    [AvaloniaTest]
+    public void Filename_header_should_sort_conflicts_in_both_directions()
+    {
+        (IGitUICommands commands, IGitModule module) = CreateCommands();
+        module.GetConflictsAsync(Arg.Any<string?>()).Returns(
+        [
+            CreateConflict("z.txt", hasBase: true, hasLocal: true, hasRemote: true),
+            CreateConflict("a.txt", hasBase: true, hasLocal: true, hasRemote: true),
+        ]);
+        using FormResolveConflicts form = new(commands);
+        form.Show();
+        try
+        {
+            form.ConflictedFiles.Items.Cast<ConflictData>().Select(file => file.Filename)
+                .Should().Equal("z.txt", "a.txt");
+            Control? header = form.FindControl<Control>("FileName");
+            header.Should().NotBeNull();
+            ITranslation translation = Substitute.For<ITranslation>();
+            form.AddTranslationItems(translation);
+            translation.Received(1).AddTranslationItem(nameof(FormResolveConflicts), "FileName", "HeaderText", "Filename");
+            Control author = form.FindControl<Control>("authorDataGridViewTextBoxColumn1")!;
+            author.IsVisible.Should().BeFalse();
+            translation.DidNotReceive().AddTranslationItem(nameof(FormResolveConflicts), "authorDataGridViewTextBoxColumn1", "HeaderText", Arg.Any<string>());
+            form.TranslateItems(translation);
+            translation.DidNotReceive().TranslateItem(nameof(FormResolveConflicts), "authorDataGridViewTextBoxColumn1", "HeaderText", Arg.Any<Func<string>>());
+            Dispatcher.UIThread.RunJobs();
+            form.UpdateLayout();
+            Point position = header!.TranslatePoint(new Point(2, header.Bounds.Height / 2), form)!.Value;
+            Visual hit = form.InputHitTest(position).Should().BeAssignableTo<Visual>(
+                "the header bounds {0} at {1} are in the window bounds {2}", header.Bounds, position, form.Bounds).Which;
+            hit.GetSelfAndVisualAncestors().Should().Contain(header, "the whole filename header is clickable");
+
+            form.MouseMove(position, RawInputModifiers.None);
+            form.MouseDown(position, MouseButton.Left, RawInputModifiers.None);
+            form.MouseUp(position, MouseButton.Left, RawInputModifiers.None);
+            form.ConflictedFiles.Items.Cast<ConflictData>().Select(file => file.Filename)
+                .Should().Equal("a.txt", "z.txt");
+
+            form.MouseDown(position, MouseButton.Left, RawInputModifiers.None);
+            form.MouseUp(position, MouseButton.Left, RawInputModifiers.None);
+            form.ConflictedFiles.Items.Cast<ConflictData>().Select(file => file.Filename)
+                .Should().Equal("z.txt", "a.txt");
+        }
+        finally
+        {
+            form.Close();
+        }
     }
 
     [AvaloniaTest]
@@ -379,6 +535,336 @@ public sealed class ResolveConflictsTests
 
         form.ContextOpenLocalWith.IsEnabled.Should().BeFalse("open/save commands need a single selection");
         form.ContextChooseLocal.IsEnabled.Should().BeTrue("choosing a side works for many files at once");
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    public void Opening_a_second_conflict_side_should_keep_the_first_copy()
+    {
+        using ReferenceRepository repository = new();
+        GitModule module = repository.Module;
+        module.SetSetting("core.autocrlf", "false");
+        string fileName = $"conflict-side-{Guid.NewGuid():N}.txt";
+        const string baseContent = "base side\n";
+        const string localContent = "current side\n";
+        repository.CreateCommit("base", baseContent, fileName);
+        Git("checkout -qb other");
+        repository.CreateCommit("other", "other side\n", fileName);
+        Git("checkout -q -");
+        repository.CreateCommit("current", localContent, fileName);
+        module.GitExecutable.RunCommand("merge other", throwOnErrorExit: false).Should().BeFalse();
+
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        List<string> opened = [];
+        WinFormsShims.IOsShell shell = Substitute.For<WinFormsShims.IOsShell>();
+        shell.TryLaunch(Arg.Any<string>(), WinFormsShims.OsShellLaunchKind.OpenAs).Returns(call =>
+        {
+            opened.Add(call.Arg<string>());
+            return true;
+        });
+        FieldInfo shellField = typeof(WinFormsShims.ShimHost).GetField("_osShell", BindingFlags.Static | BindingFlags.NonPublic)!;
+        object? previousShell = shellField.GetValue(null);
+        IExecutable? previousExecutable = OsShellUtil.TestAccessor.MockExecutable;
+        string previousDirectory = Environment.CurrentDirectory;
+        using FormResolveConflicts form = new(commands, offerCommit: false);
+        try
+        {
+            WinFormsShims.ShimHost.OsShell = shell;
+            OsShellUtil.TestAccessor.MockExecutable = null;
+            form.Show();
+            form.ConflictedFiles.ItemCount.Should().Be(1);
+
+            form.ContextOpenBaseWith.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
+            Dispatcher.UIThread.RunJobs();
+            opened.Should().ContainSingle();
+            File.ReadAllText(opened[0]).Should().Be(baseContent);
+
+            form.ContextOpenLocalWith.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
+            Dispatcher.UIThread.RunJobs();
+            opened.Should().HaveCount(2);
+            File.ReadAllText(opened[0]).Should().Be(baseContent, "the first viewer may read its export again after another side is opened");
+            File.ReadAllText(opened[1]).Should().Be(localContent);
+            opened.Distinct().Should().HaveCount(2);
+            opened.Select(Path.GetFileName).Should().Equal(fileName, fileName);
+        }
+        finally
+        {
+            form.Close();
+            OsShellUtil.TestAccessor.MockExecutable = previousExecutable;
+            shellField.SetValue(null, previousShell);
+            Environment.CurrentDirectory = previousDirectory;
+            foreach (string path in opened.Distinct())
+            {
+                File.Delete(path);
+                if (Path.GetDirectoryName(path) is string directory
+                    && Path.GetFileName(directory).StartsWith("gitextensions-open-", StringComparison.Ordinal))
+                {
+                    Directory.Delete(directory);
+                }
+            }
+        }
+
+        void Git(string arguments) => module.GitExecutable.RunCommand(arguments).Should().BeTrue(arguments);
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase(true, false)]
+    [TestCase(false, false)]
+    [TestCase(true, true)]
+    public void Open_conflict_side_should_launch_the_file_only_after_successful_export(bool hasConflict, bool destinationBlocked)
+    {
+        using TranslationTestScope translation = new("");
+        using ReferenceRepository repository = new();
+        GitModule module = repository.Module;
+        module.SetSetting("core.autocrlf", "false");
+        string fileName = $"conflict-source-{Guid.NewGuid():N}.txt";
+        string exportPath = Path.Combine(Path.GetTempPath(), fileName);
+        const string localContent = "current side\n";
+        const string previousExport = "an earlier export\n";
+        repository.CreateCommit("base", "base side\n", fileName);
+        Git("checkout -qb other");
+        repository.CreateCommit("other", "other side\n", fileName);
+        Git("checkout -q -");
+        repository.CreateCommit("current", localContent, fileName);
+        module.GitExecutable.RunCommand("merge other", throwOnErrorExit: false).Should().BeFalse();
+        module.GitExecutable.GetOutput("ls-files -u").Should().Contain(fileName);
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        List<string> opened = [];
+        WinFormsShims.IOsShell shell = Substitute.For<WinFormsShims.IOsShell>();
+        shell.TryLaunch(Arg.Any<string>(), WinFormsShims.OsShellLaunchKind.OpenAs).Returns(call =>
+        {
+            opened.Add(call.Arg<string>());
+            return true;
+        });
+        FieldInfo shellField = typeof(WinFormsShims.ShimHost).GetField("_osShell", BindingFlags.Static | BindingFlags.NonPublic)!;
+        object? previousShell = shellField.GetValue(null);
+        IExecutable? previousExecutable = OsShellUtil.TestAccessor.MockExecutable;
+        string previousDirectory = Environment.CurrentDirectory;
+        using FormResolveConflicts form = new(commands, offerCommit: false);
+        try
+        {
+            WinFormsShims.ShimHost.OsShell = shell;
+            OsShellUtil.TestAccessor.MockExecutable = null;
+            form.Show();
+            form.ConflictedFiles.ItemCount.Should().Be(1);
+            form.ContextOpenLocalWith.IsEnabled.Should().BeTrue();
+            if (!hasConflict)
+            {
+                File.WriteAllText(Path.Combine(module.WorkingDir, fileName), "resolved\n");
+                Git($"add -- {fileName}");
+                module.GitExecutable.GetOutput("ls-files -u").Should().BeEmpty();
+                File.WriteAllText(exportPath, previousExport);
+            }
+
+            if (destinationBlocked)
+            {
+                Directory.CreateDirectory(exportPath);
+            }
+
+            form.ContextOpenLocalWith.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
+            Dispatcher.UIThread.RunJobs();
+
+            if (destinationBlocked)
+            {
+                Directory.Exists(exportPath).Should().BeTrue();
+            }
+            else if (!hasConflict)
+            {
+                File.ReadAllText(exportPath).Should().Be(previousExport);
+            }
+            else
+            {
+                File.Exists(exportPath).Should().BeFalse();
+            }
+
+            string[] errors = _messageBoxes.Messages.Where(message => message.StartsWith("Open temporary file failed.", StringComparison.Ordinal)).ToArray();
+            errors.Should().HaveCount(hasConflict ? 0 : 1);
+            if (!hasConflict)
+            {
+                errors.Should().ContainSingle().Which.Should().Contain(fileName);
+            }
+
+            opened.Should().HaveCount(hasConflict ? 1 : 0);
+            if (hasConflict)
+            {
+                Path.GetFileName(opened[0]).Should().Be(fileName);
+                File.ReadAllText(opened[0]).Should().Be(localContent);
+            }
+        }
+        finally
+        {
+            form.Close();
+            OsShellUtil.TestAccessor.MockExecutable = previousExecutable;
+            shellField.SetValue(null, previousShell);
+            Environment.CurrentDirectory = previousDirectory;
+            foreach (string path in opened)
+            {
+                File.Delete(path);
+                string directory = Path.GetDirectoryName(path)!;
+                if (Path.GetFileName(directory).StartsWith("gitextensions-open-", StringComparison.Ordinal))
+                {
+                    Directory.Delete(directory);
+                }
+            }
+
+            if (Directory.Exists(exportPath))
+            {
+                Directory.Delete(exportPath);
+            }
+            else
+            {
+                File.Delete(exportPath);
+            }
+        }
+
+        void Git(string arguments) => module.GitExecutable.RunCommand(arguments).Should().BeTrue(arguments);
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase("New")]
+    [TestCase("Overwrite")]
+    [TestCase("Cancel")]
+    [TestCase("Stage gone")]
+    [TestCase("Stage gone with new path")]
+    [TestCase("Blocked")]
+    [TestCase("Blocked with different name")]
+    [TestCase("Dismissed")]
+    public void Save_conflict_side_should_publish_only_a_successful_export(string action)
+    {
+        using TranslationTestScope translation = new("");
+        using ReferenceRepository repository = new();
+        GitModule module = repository.Module;
+        module.SetSetting("core.autocrlf", "false");
+        const string fileName = "conflict-source.txt";
+        const string localContent = "current side\n";
+        const string previousExport = "an earlier export\n";
+        repository.CreateCommit("base", "base side\n", fileName);
+        Git("checkout -qb other");
+        repository.CreateCommit("other", "other side\n", fileName);
+        Git("checkout -q -");
+        repository.CreateCommit("current", localContent, fileName);
+        module.GitExecutable.RunCommand("merge other", throwOnErrorExit: false).Should().BeFalse();
+        module.GitExecutable.GetOutput("ls-files -u").Should().Contain(fileName);
+
+        DirectoryInfo exportDirectory = Directory.CreateTempSubdirectory("GitExtensions.ConflictSave-");
+        bool destinationBlocked = action is "Blocked" or "Blocked with different name";
+        string destinationName = action == "Blocked with different name" ? "chosen-file.txt" : fileName;
+        string destination = Path.Combine(exportDirectory.FullName, destinationName);
+        bool hasExistingFile = action is "Overwrite" or "Cancel" or "Stage gone" or "Dismissed";
+        FormResolveConflicts? choosingForm = null;
+        bool successful = action is "New" or "Overwrite";
+        if (hasExistingFile)
+        {
+            File.WriteAllText(destination, previousExport);
+        }
+
+        IStorageProvider storage = Substitute.For<IStorageProvider>();
+        IStorageFile file = Substitute.For<IStorageFile>();
+        Uri destinationUri = new(destination);
+        file.Path.Returns(destinationUri);
+        storage.TryGetFileFromPathAsync(destinationUri).Returns(file);
+        storage.SaveFilePickerAsync(Arg.Any<FilePickerSaveOptions>()).Returns(call =>
+        {
+            call.Arg<FilePickerSaveOptions>().SuggestedFileName.Should().Be(fileName);
+            return Task.FromResult(ChooseDestination() ? file : null);
+        });
+        IXdgDesktopPortal portal = Substitute.For<IXdgDesktopPortal>();
+        portal.IsInterfaceAvailableAsync(XdgDesktopPortal.FileChooserInterface).Returns(true);
+        portal.ShowFileChooserAsync(Arg.Any<XdgFileChooserRequest>()).Returns(call =>
+        {
+            XdgFileChooserRequest request = call.Arg<XdgFileChooserRequest>();
+            request.Save.Should().BeTrue();
+            request.SuggestedFileName.Should().Be(fileName);
+            return ChooseDestination() ? new XdgFileChooserResult(0, [destinationUri]) : new XdgFileChooserResult(1, []);
+        });
+        IStorageProviderFactory factory = Substitute.For<IStorageProviderFactory>();
+        factory.CreateProvider(Arg.Any<TopLevel>()).Returns(storage);
+        using IDisposable locator = FileRevealTests.InstallStorageFactory(factory);
+
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        commands.GetService(typeof(IXdgDesktopPortal)).Returns(portal);
+        string previousDirectory = Environment.CurrentDirectory;
+        using FormResolveConflicts form = new(commands, offerCommit: false);
+        choosingForm = form;
+        try
+        {
+            form.Show();
+            form.ConflictedFiles.ItemCount.Should().Be(1);
+            form.ContextSaveLocalAs.IsEnabled.Should().BeTrue();
+
+            form.ContextSaveLocalAs.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
+
+            if (destinationBlocked)
+            {
+                Directory.Exists(destination).Should().BeTrue();
+            }
+            else if (successful || hasExistingFile)
+            {
+                File.ReadAllText(destination).Should().Be(successful ? localContent : previousExport);
+            }
+            else
+            {
+                File.Exists(destination).Should().BeFalse();
+            }
+
+            Directory.EnumerateFileSystemEntries(exportDirectory.FullName).Should().Equal(
+                successful || hasExistingFile || destinationBlocked ? new[] { destination } : []);
+            string[] errors = _messageBoxes.Messages
+                .Where(message => message.StartsWith("Save file failed.", StringComparison.Ordinal)).ToArray();
+            errors.Should().HaveCount(successful || action is "Cancel" or "Dismissed" ? 0 : 1);
+            if (action is "Stage gone" or "Stage gone with new path")
+            {
+                errors.Should().ContainSingle().Which.Should().Contain(fileName);
+            }
+            else
+            {
+                module.GitExecutable.GetOutput("ls-files -u").Should().Contain(fileName);
+            }
+
+            if (action == "Blocked with different name")
+            {
+                errors.Should().ContainSingle().Which.Should().Contain(fileName).And.Contain(destinationName);
+            }
+        }
+        finally
+        {
+            if (form.IsVisible)
+            {
+                form.Close();
+            }
+
+            Environment.CurrentDirectory = previousDirectory;
+            TestDirectory.Delete(exportDirectory.FullName);
+        }
+
+        bool ChooseDestination()
+        {
+            if (action == "Dismissed")
+            {
+                choosingForm!.Close();
+            }
+
+            if (action is "Stage gone" or "Stage gone with new path")
+            {
+                File.WriteAllText(Path.Combine(module.WorkingDir, fileName), "resolved\n");
+                Git($"add -- {fileName}");
+                module.GitExecutable.GetOutput("ls-files -u").Should().BeEmpty();
+            }
+
+            if (destinationBlocked)
+            {
+                Directory.CreateDirectory(destination);
+            }
+
+            return action != "Cancel";
+        }
+
+        void Git(string arguments) => module.GitExecutable.RunCommand(arguments).Should().BeTrue(arguments);
     }
 
     [AvaloniaTest]

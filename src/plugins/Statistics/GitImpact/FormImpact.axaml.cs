@@ -32,16 +32,20 @@ public sealed partial class FormImpact : GitExtensionsFormBase
 
     private void WireControls()
     {
-        Impact.PointerMoved += Impact_PointerMoved;
+        Impact.PointerMoved += Impact_MouseMove;
         cbIncludingSubmodules.IsCheckedChanged += cbShowSubmodules_CheckedChanged;
+    }
+
+    protected override void OnFormClosed(EventArgs e)
+    {
+        Impact.Stop();
+
+        base.OnFormClosed(e);
     }
 
     protected override void OnClosed(EventArgs e)
     {
-        Impact.Stop();
-
         base.OnClosed(e);
-
         Impact.Dispose();
     }
 
@@ -64,7 +68,7 @@ public sealed partial class FormImpact : GitExtensionsFormBase
         }
     }
 
-    private void Impact_PointerMoved(object? sender, PointerEventArgs e)
+    private void Impact_MouseMove(object? sender, PointerEventArgs e)
     {
         Avalonia.Point point = e.GetPosition(Impact);
         if (Impact.TrySetAuthorByScreenPosition((int)point.X, (int)point.Y))
@@ -77,14 +81,5 @@ public sealed partial class FormImpact : GitExtensionsFormBase
     {
         UpdateAuthorInfo(string.Empty);
         Impact.ShowSubmodules = cbIncludingSubmodules.IsChecked == true;
-    }
-
-    internal TestAccessor GetTestAccessor() => new(this);
-
-    internal readonly struct TestAccessor(FormImpact form)
-    {
-        public ImpactControl Impact => form.Impact;
-        public bool IsAuthorVisible => form.lblAuthor.IsVisible && form.pnlAuthorColor.IsVisible;
-        public AvaloniaCheckBox IncludingSubmodules => form.cbIncludingSubmodules;
     }
 }

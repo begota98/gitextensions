@@ -38,6 +38,7 @@ public sealed partial class RepoObjectsTree : GitModuleControl
     public const string HotkeySettingsName = "LeftPanel";
     private readonly Dictionary<RepoAction, MenuItem> _actionItems = [];
     private readonly CancellationTokenSequence _selectionCancellationTokenSequence = new();
+    private readonly CancellationTokenSequence _bisectCancellationTokenSequence = new();
     private readonly TranslationString _searchTooltip = new("Search");
 
     private readonly NativeTreeViewDoubleClickDecorator _doubleClickDecorator;
@@ -52,6 +53,7 @@ public sealed partial class RepoObjectsTree : GitModuleControl
     private StashTree _stashTree = null!;
     private SubmoduleTree _submoduleTree = null!;
     private WorktreeTree _worktreeTree = null!;
+    private BisectTree _bisectTree = null!;
     private List<TreeViewItem>? _searchResult;
     private ISubmoduleStatusProvider? _submoduleStatusProvider;
     private int _selectionUpdateDepth;
@@ -68,6 +70,7 @@ public sealed partial class RepoObjectsTree : GitModuleControl
         => SelectedNode switch
         {
             BaseRevisionNode { GitRef: not null } revisionNode => revisionNode.ObjectId,
+            BisectNode bisectNode => bisectNode.ObjectId,
             StashNode stashNode => stashNode.ObjectId,
             WorktreeNode worktreeNode => worktreeNode.ObjectId,
             _ => null,
@@ -145,6 +148,7 @@ public sealed partial class RepoObjectsTree : GitModuleControl
         DetachedFromLogicalTree += (_, _) =>
         {
             _selectionCancellationTokenSequence.CancelCurrent();
+            _bisectCancellationTokenSequence.CancelCurrent();
             _submoduleTree?.Detach();
         };
 
@@ -187,10 +191,44 @@ public sealed partial class RepoObjectsTree : GitModuleControl
             return search;
 
             IEnumerable<string> SearchForBranch(string arg)
-                => _rootNodes
-                    .SelectMany(tree => tree.DescendantsAndSelf())
-                    .Select(node => node.SearchText)
-                    .Where(path => path.Contains(arg, StringComparison.OrdinalIgnoreCase));
+            {
+                return CollectFilterCandidates()
+                    .Where(r => r.Contains(arg, StringComparison.OrdinalIgnoreCase));
+            }
+
+            IEnumerable<string> CollectFilterCandidates()
+            {
+                foreach (TreeViewItem rootNode in treeMain.Items.Cast<TreeViewItem>())
+                {
+                    foreach (string candidate in CollectFromNodes(rootNode.Items.Cast<TreeViewItem>()))
+                    {
+                        yield return candidate;
+                    }
+                }
+
+                static IEnumerable<string> CollectFromNodes(IEnumerable<TreeViewItem> nodes)
+                {
+                    foreach (TreeViewItem node in nodes)
+                    {
+                        if (node.Tag is BaseRevisionNode branch)
+                        {
+                            if (!branch.HasChildren)
+                            {
+                                yield return branch.FullPath;
+                            }
+                        }
+                        else
+                        {
+                            yield return node.GetText();
+                        }
+
+                        foreach (string candidate in CollectFromNodes(node.Items.Cast<TreeViewItem>()))
+                        {
+                            yield return candidate;
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -213,6 +251,7 @@ public sealed partial class RepoObjectsTree : GitModuleControl
     private void PrepareForModuleChange()
     {
         _selectionCancellationTokenSequence.CancelCurrent();
+        _bisectCancellationTokenSequence.CancelCurrent();
         ClearSearchResults();
         if (treeMain.SelectedItems is not null)
         {
@@ -265,6 +304,7 @@ public sealed partial class RepoObjectsTree : GitModuleControl
         _worktreeTree.Refresh();
         _tagTree.Refresh(getRefs);
         _stashTree.Refresh(getStashRevs);
+        RefreshBisectTree(getRefs);
     }
 
     // Native tree state uses the stable node name/path, not its changing branch/status text.
@@ -388,8 +428,9 @@ public sealed partial class RepoObjectsTree : GitModuleControl
 
         TreeViewItem[] visibleRoots =
         [
+            .. _rootNodes.OfType<BisectTree>().Select(tree => tree.TreeViewNode),
             .. _rootNodes
-                .Where(tree => tree.IsEnabled)
+                .Where(tree => tree is not BisectTree && tree.IsEnabled)
                 .OrderBy(tree => tree.PositionIndex)
                 .ThenBy(tree => tree.Kind)
                 .Select(tree => tree.TreeViewNode),
@@ -397,6 +438,7 @@ public sealed partial class RepoObjectsTree : GitModuleControl
 
         // WinForms visibility updates leave existing roots attached. Resetting an
         // identical Avalonia ItemsSource would instead invalidate the restored caret.
+        // SearchControl enumerates these attached items after switching back to the UI thread.
         if (!treeMain.Items.Cast<TreeViewItem>().SequenceEqual(visibleRoots))
         {
             treeMain.ItemsSource = visibleRoots;
@@ -438,6 +480,7 @@ public sealed partial class RepoObjectsTree : GitModuleControl
         _remotesTree.UpdateVisibility();
         _tagTree.UpdateVisibility();
         _stashTree.UpdateVisibility();
+        _bisectTree.UpdateVisibility();
         ApplyRoots();
     }
 
@@ -522,6 +565,16 @@ public sealed partial class RepoObjectsTree : GitModuleControl
         ReloadHotkeys();
     }
 
+    // Avalonia releases control-owned resources through this override.
+    protected override void DisposeCustomResources()
+    {
+        ((IDisposable)_txtBranchCriterion).Dispose();
+        _selectionCancellationTokenSequence.Dispose();
+        _bisectCancellationTokenSequence.Dispose();
+        _bisectTree?.Dispose();
+        base.DisposeCustomResources();
+    }
+
     protected override void OnUICommandsSourceSet(IGitUICommandsSource source)
     {
         _selectionCancellationTokenSequence.CancelCurrent();
@@ -538,6 +591,7 @@ public sealed partial class RepoObjectsTree : GitModuleControl
         CreateTags();
         CreateSubmodules();
         CreateStashes();
+        CreateBisect();
 
         FixInvalidTreeToPositionIndices();
         ShowEnabledTrees();
@@ -630,6 +684,60 @@ public sealed partial class RepoObjectsTree : GitModuleControl
         AddTree(_stashTree);
     }
 
+    private void CreateBisect()
+    {
+        TreeNode rootNode = new NativeTreeViewItem()
+        {
+            Header = CreateHeader(TranslatedStrings.Bisect, Images.Bisect),
+            Name = TranslatedStrings.Bisect,
+        };
+
+        _bisectTree = new BisectTree(rootNode, UICommandsSource, _refsSource) { OwnerControl = this };
+    }
+
+    /// <summary>
+    ///  Shows the Bisect tree as the first root node while a bisect is in progress, and removes it otherwise.
+    /// </summary>
+    private void RefreshBisectTree(Func<RefsFilter, IReadOnlyList<IGitRef>> getRefs)
+    {
+        // Not created until the UICommandsSource is set.
+        if (_bisectTree is not { } bisectTree)
+        {
+            return;
+        }
+
+        CancellationToken cancellationToken = _bisectCancellationTokenSequence.Next();
+        IGitModule module = Module;
+
+        ThreadHelper.FileAndForget(async () =>
+        {
+            IReadOnlyList<IGitRef> refs = module.IsValidGitWorkingDir() ? getRefs(RefsFilter.NoFilter) : [];
+            bool isBisecting = BisectTree.IsBisecting(refs);
+
+            await treeMain.SwitchToMainThreadAsync(cancellationToken);
+
+            bool isShown = _rootNodes.Contains(bisectTree);
+            if (isBisecting)
+            {
+                if (!isShown)
+                {
+                    AddTree(bisectTree);
+                }
+
+                bisectTree.Refresh(refs);
+
+                // The refs may be loaded after RefreshRevisionsLoaded has already run (e.g. reopening the left panel);
+                // Refresh creates the nodes with visible: true, so apply a visibility pass so commits filtered out of the
+                // revision grid do not keep the open-eye/bisect icon until the next grid refresh.
+                bisectTree.UpdateVisibility();
+            }
+            else if (isShown)
+            {
+                RemoveTree(bisectTree);
+            }
+        });
+    }
+
     private void AddTree(Tree tree)
     {
         // Add Tree's node in position index order. Because TreeNodeCollections cannot be sorted,
@@ -649,6 +757,7 @@ public sealed partial class RepoObjectsTree : GitModuleControl
 
     private void RemoveTree(Tree tree)
     {
+        tree.Detached();
         _rootNodes.Remove(tree);
         ApplyRoots();
     }
@@ -894,7 +1003,7 @@ public sealed partial class RepoObjectsTree : GitModuleControl
     }
 
     private IEnumerable<NodeBase> GetSelectedNodes()
-        => _rootNodes.Where(tree => tree.IsEnabled).SelectMany(tree => tree.GetSelectedNodes());
+        => _rootNodes.Where(tree => tree is BisectTree || tree.IsEnabled).SelectMany(tree => tree.GetSelectedNodes());
 
     private void OnNodeClick(object? sender, PointerPressedEventArgs e)
     {
@@ -1014,6 +1123,15 @@ public sealed partial class RepoObjectsTree : GitModuleControl
 
         public Avalonia.Controls.ContextMenu ContextMenu => _repoObjectsTree.menuMain;
         public TreeView TreeView => _repoObjectsTree.treeMain;
+        public Tree BisectTree => _repoObjectsTree._bisectTree;
+
+        public void AddTree(Tree tree) => _repoObjectsTree.AddTree(tree);
+
+        public void SelectTree(Tree tree)
+        {
+            TreeView.SelectedItem = tree.TreeViewNode;
+            _repoObjectsTree.SelectNode(tree, multiple: false, includingDescendants: false);
+        }
 
         public void OpenContextMenu()
         {

@@ -2,6 +2,7 @@
 using Avalonia.Input;
 using Avalonia.Media;
 using Avalonia.Platform.Storage;
+using Avalonia.VisualTree;
 using GitCommands;
 using GitCommands.Config;
 using GitCommands.Git;
@@ -14,14 +15,14 @@ using GitUI.HelperDialogs;
 using GitUI.Infrastructure;
 using Microsoft;
 using ResourceManager;
+using GroupBox = GitUI.Compat.WinFormsControls.GroupBox;
+using TableLayoutPanel = GitUI.Compat.WinFormsControls.TableLayoutPanel;
 using WinFormsShims = GitExtensions.Shims.WinForms;
 
 namespace GitUI.CommandsDialogs;
 
-// Remote-branch discovery reports native Git/OpenSSH errors directly. PuTTY key loading remains
-// available on Windows when Plink is selected; other platforms keep their native credential path.
-// The history combos hold path strings rather than Repository objects, and the "opened as dialog"
-// check replaces the WinForms ShowInTaskbar test.
+// Remote-branch discovery uses the Windows PuTTY prompts for Plink and reports OpenSSH errors directly.
+// The history combos store repository path strings.
 public sealed partial class FormClone : GitExtensionsDialog
 {
     private readonly TranslationString _infoNewRepositoryLocation = new("The repository will be cloned to a new directory located here:" + Environment.NewLine + "{0}");
@@ -57,6 +58,9 @@ public sealed partial class FormClone : GitExtensionsDialog
         : base(commands, enablePositionRestore: false)
     {
         _gitModuleChanged = gitModuleChanged;
+
+        // WinForms takes this open-form snapshot in its dialog base.
+        ShowInTaskbar = WindowsCloseRequests.GetOpenForms().Count == 0;
         InitializeComponent();
         HelpButton = true;
         ManualSectionAnchorName = "clone-repository";
@@ -75,30 +79,14 @@ public sealed partial class FormClone : GitExtensionsDialog
 
     private void WireControls()
     {
-        // The WinForms Designer supplies the neutral tooltip before translation, even without a language file.
-        ToolTip.SetTip(cbDownloadFullHistory, CbDownloadFullHistoryToolTipText);
-
         Ok.Click += OkClick;
         LoadSSHKey.Click += LoadSshKeyClick;
         FromBrowse.Click += FromBrowseClick;
         ToBrowse.Click += ToBrowseClick;
         _NO_TRANSLATE_From.SelectionChanged += FromSelectedIndexChanged;
-        _NO_TRANSLATE_From.PropertyChanged += (s, args) =>
-        {
-            // The WinForms TextUpdate equivalent: react to typing in the editable combo.
-            if (args.Property == ComboBox.TextProperty)
-            {
-                FromTextUpdate(s!, EventArgs.Empty);
-            }
-        };
+        _NO_TRANSLATE_From.PropertyChanged += FromTextUpdate;
         _NO_TRANSLATE_To.SelectionChanged += ToSelectedIndexChanged;
-        _NO_TRANSLATE_To.PropertyChanged += (s, args) =>
-        {
-            if (args.Property == ComboBox.TextProperty)
-            {
-                ToTextUpdate(s!, EventArgs.Empty);
-            }
-        };
+        _NO_TRANSLATE_To.PropertyChanged += ToTextUpdate;
         _NO_TRANSLATE_NewDirectory.TextChanged += NewDirectoryTextChanged;
         _NO_TRANSLATE_Branches.DropDownOpened += Branches_DropDown;
 
@@ -128,9 +116,7 @@ public sealed partial class FormClone : GitExtensionsDialog
         // The dialog is resizable in width only; its height is the height the content needs.
         // Both constraints have to be derived from the laid out content rather than from the
         // designer values, which assume the default font size.
-        MainPanel.Measure(new Avalonia.Size(Width, double.PositiveInfinity));
-        ControlsPanel.Measure(new Avalonia.Size(Width, double.PositiveInfinity));
-        double preferredHeight = MainPanel.DesiredSize.Height + ControlsPanel.DesiredSize.Height;
+        double preferredHeight = PreferredMinimumHeight;
         MinHeight = preferredHeight;
         MaxHeight = preferredHeight;
 
@@ -184,14 +170,10 @@ public sealed partial class FormClone : GitExtensionsDialog
                 {
                     IReadOnlyList<string> remotes = Module.GetRemoteNames();
 
-                    if (remotes.Any(s => s.Equals("origin", StringComparison.InvariantCultureIgnoreCase)))
-                    {
-                        currentBranchRemote = "origin";
-                    }
-                    else
-                    {
-                        currentBranchRemote = remotes.Count > 0 ? remotes[0] : null;
-                    }
+                    // Git uses the configured remote name exactly when reading its URL.
+                    currentBranchRemote = remotes.FirstOrDefault(name => name == "origin")
+                        ?? remotes.FirstOrDefault(name => name.Equals("origin", StringComparison.OrdinalIgnoreCase))
+                        ?? (remotes.Count > 0 ? remotes[0] : null);
                 }
 
                 string pushUrl = Module.GetSetting(string.Format(SettingKeyString.RemotePushUrl, currentBranchRemote));
@@ -235,7 +217,7 @@ public sealed partial class FormClone : GitExtensionsDialog
         }
 
         FromTextUpdate(this, EventArgs.Empty);
-        LoadSSHKey.IsVisible = OperatingSystem.IsWindows() && GitSshHelpers.IsPlink;
+        FormCloneLoad(this, e);
     }
 
     /// <summary>
@@ -359,7 +341,7 @@ public sealed partial class FormClone : GitExtensionsDialog
                 IGitUICommands uiCommands = UICommands.WithWorkingDirectory(dirTo);
                 uiCommands.StartBrowseDialog(owner: null);
             }
-            else if (_gitModuleChanged is not null &&
+            else if (!ShowInTaskbar && _gitModuleChanged is not null &&
                 AskIfNewRepositoryShouldBeOpened(dirTo))
             {
                 _gitModuleChanged(this, new GitModuleEventArgs(new GitModule(UICommands.GetRequiredService<IGitExecutorProvider>(), dirTo)));
@@ -406,33 +388,40 @@ public sealed partial class FormClone : GitExtensionsDialog
     private void LoadSshKeyClick(object sender, EventArgs e)
     {
         this.InvokeAndForget(LoadSshKeyAsync);
+
+        return;
+
+        async Task LoadSshKeyAsync()
+        {
+            if (!await PortalPickerGuard.IsAvailableAsync())
+            {
+                return;
+            }
+
+            FilePickerOpenOptions options = new()
+            {
+                AllowMultiple = false,
+                Title = "Browse for key",
+                FileTypeFilter =
+                [
+                    new FilePickerFileType("PuTTY private key") { Patterns = ["*.ppk"] },
+                    FilePickerFileTypes.All,
+                ],
+            };
+            options.SuggestedStartLocation = await StorageProvider.TryGetFolderFromPathAsync(".");
+            IReadOnlyList<IStorageFile> files = await PortalPickerGuard.OpenFilePickerAsync(StorageProvider, options);
+            string? sshKeyFile = files.FirstOrDefault()?.TryGetLocalPath();
+            if (!string.IsNullOrEmpty(sshKeyFile)
+                && PuttyHelpers.StartPageantIfConfigured(() => sshKeyFile))
+            {
+                _puttySshKey = sshKeyFile;
+            }
+        }
     }
 
-    private async Task LoadSshKeyAsync()
+    private void FormCloneLoad(object sender, EventArgs e)
     {
-        if (!await PortalPickerGuard.IsAvailableAsync())
-        {
-            return;
-        }
-
-        FilePickerOpenOptions options = new()
-        {
-            AllowMultiple = false,
-            Title = "Browse for key",
-            FileTypeFilter =
-            [
-                new FilePickerFileType("PuTTY private key") { Patterns = ["*.ppk"] },
-                FilePickerFileTypes.All,
-            ],
-        };
-        options.SuggestedStartLocation = await StorageProvider.TryGetFolderFromPathAsync(".");
-        IReadOnlyList<IStorageFile> files = await PortalPickerGuard.OpenFilePickerAsync(StorageProvider, options);
-        string? sshKeyFile = files.FirstOrDefault()?.TryGetLocalPath();
-        if (!string.IsNullOrEmpty(sshKeyFile)
-            && PuttyHelpers.StartPageantIfConfigured(() => sshKeyFile))
-        {
-            _puttySshKey = sshKeyFile;
-        }
+        LoadSSHKey.IsVisible = OperatingSystem.IsWindows() && GitSshHelpers.IsPlink;
     }
 
     private void FromSelectedIndexChanged(object sender, EventArgs e)
@@ -442,6 +431,11 @@ public sealed partial class FormClone : GitExtensionsDialog
 
     private void FromTextUpdate(object sender, EventArgs e)
     {
+        if (e is Avalonia.AvaloniaPropertyChangedEventArgs args && args.Property != ComboBox.TextProperty)
+        {
+            return;
+        }
+
         string path = PathUtil.GetRepositoryName(GetFromText());
 
         if (path != "")
@@ -450,12 +444,24 @@ public sealed partial class FormClone : GitExtensionsDialog
         }
 
         _NO_TRANSLATE_Branches.ItemsSource = _defaultBranchItems;
+        TextBox? branchEditor = _NO_TRANSLATE_Branches.GetVisualDescendants().OfType<TextBox>()
+            .FirstOrDefault(editor => editor.Name == "PART_EditableTextBox");
+        if (branchEditor is not null)
+        {
+            branchEditor.SelectionStart = 0;   // Kill full selection on the default branch text
+            branchEditor.SelectionEnd = 0;
+        }
 
         ToTextUpdate(sender, e);
     }
 
     private void ToTextUpdate(object sender, EventArgs e)
     {
+        if (e is Avalonia.AvaloniaPropertyChangedEventArgs args && args.Property != ComboBox.TextProperty)
+        {
+            return;
+        }
+
         string toText = GetToText();
         string newDirectoryText = _NO_TRANSLATE_NewDirectory.Text ?? string.Empty;
         bool destinationUnfilled = string.IsNullOrEmpty(toText) || toText.IndexOfAny(Delimiters.InvalidPathCharsSearchValues) >= 0;
@@ -498,13 +504,34 @@ public sealed partial class FormClone : GitExtensionsDialog
 
     private void UpdateBranches(RemoteActionResult<IReadOnlyList<IGitRef>> branchList)
     {
-        Validates.NotNull(branchList.Result);
-        string text = GetBranchText();
-        List<string> names = [.. _defaultBranchItems, .. branchList.Result.Select(branch => branch.LocalName)];
-        _NO_TRANSLATE_Branches.ItemsSource = names;
-        if (names.Any(a => a == text))
+        Cursor = null;
+
+        if (branchList.HostKeyFail)
         {
-            _NO_TRANSLATE_Branches.Text = text;
+            string remoteUrl = GetFromText();
+
+            if (FormRemoteProcess.AskForCacheHostkey(this, remoteUrl))
+            {
+                LoadBranches();
+            }
+        }
+        else if (branchList.AuthenticationFail)
+        {
+            if (FormPuttyError.AskForKey(this, out _))
+            {
+                LoadBranches();
+            }
+        }
+        else
+        {
+            Validates.NotNull(branchList.Result);
+            string text = GetBranchText();
+            List<string> names = [.. _defaultBranchItems, .. branchList.Result.Select(branch => branch.LocalName)];
+            _NO_TRANSLATE_Branches.ItemsSource = names;
+            if (names.Any(a => a == text))
+            {
+                _NO_TRANSLATE_Branches.Text = text;
+            }
         }
     }
 
@@ -537,18 +564,37 @@ public sealed partial class FormClone : GitExtensionsDialog
                 return;
             }
 
-            Cursor = null;
-            if (!string.IsNullOrWhiteSpace(errorOutput))
+            // The completion returns to the Avalonia dispatcher and any host-key prompt must still refer to its source.
+            if (!string.Equals(from, GetFromText(), StringComparison.Ordinal))
             {
+                Cursor = null;
+                return;
+            }
+
+            // The portable dialog uses PuTTY recovery only for the configured Windows Plink client.
+            bool plink = OperatingSystem.IsWindows() && GitSshHelpers.IsPlink;
+            RemoteActionResult<IReadOnlyList<IGitRef>> branchList;
+            if (string.IsNullOrWhiteSpace(errorOutput))
+            {
+                branchList = new(result: refs, authenticationFail: false, hostKeyFail: false);
+            }
+            else if (plink && errorOutput.Contains("FATAL ERROR") && errorOutput.Contains("authentication"))
+            {
+                // If the authentication failed because of a missing key, ask the user to supply one.
+                branchList = new(result: null, authenticationFail: true, hostKeyFail: false);
+            }
+            else if (plink && errorOutput.Contains("the server's host key is not cached in the registry", StringComparison.InvariantCultureIgnoreCase))
+            {
+                branchList = new(result: null, authenticationFail: false, hostKeyFail: true);
+            }
+            else
+            {
+                Cursor = null;
                 MessageBoxes.ShowError(this, errorOutput);
                 return;
             }
 
-            // If the authentication failed because of a missing key, ask the user to supply one.
-            UpdateBranches(new RemoteActionResult<IReadOnlyList<IGitRef>>(
-                result: refs,
-                authenticationFail: false,
-                hostKeyFail: false));
+            UpdateBranches(branchList);
         });
     }
 
@@ -592,11 +638,6 @@ public sealed partial class FormClone : GitExtensionsDialog
         return !string.IsNullOrEmpty(url);
     }
 
-    private static string CbDownloadFullHistoryToolTipText =>
-        "The default Git behavior is to download all historical revisions.\n" +
-        "If you turn this off, we'll only download the latest revision for all branches.\n\n" +
-        "Actual command line (if unchecked): --depth 1 --no-single-branch";
-
     internal TestAccessor GetTestAccessor() => new(this);
 
     internal readonly struct TestAccessor
@@ -608,12 +649,18 @@ public sealed partial class FormClone : GitExtensionsDialog
             _form = form;
         }
 
-        public ComboBox Branches => _form._NO_TRANSLATE_Branches;
-
-        public ComboBox Source => _form._NO_TRANSLATE_From;
-
-        public void LoadBranches() => _form.LoadBranches();
-
         public bool TryExtractUrl(string text, out string url) => FormClone.TryExtractUrl(text, out url);
+
+        public Button FromBrowse => _form.FromBrowse;
+
+        public TextBlock Info => _form.Info;
+
+        public TableLayoutPanel RepositoryFields => _form.tableLayoutPanel1;
+
+        public GroupBox RepositoryType => _form.groupBox1;
+
+        public StackPanel RepositoryTypeOptions => _form.flpnlRepositoryType;
+
+        public Button ToBrowse => _form.ToBrowse;
     }
 }

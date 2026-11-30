@@ -83,9 +83,10 @@ internal static class AvaloniaTranslationUtils
                 && (item is not Control textControl || TranslationCompat.GetTranslateText(textControl));
             bool suppressSharedText = item is Control sharedTextControl
                 && !TranslationCompat.GetTranslateText(sharedTextControl);
-            bool hasToolTip = item is Control control
+            string? toolTip = item is Control control
                 && TranslationCompat.GetTranslateToolTip(control)
-                && ToolTip.GetTip(control) is string;
+                ? GetToolTipText(control)
+                : null;
             if (item is TextBox { PlaceholderText: string placeholderText }
                 && TranslationCompat.GetTranslateWatermark((TextBox)item)
                 && placeholderText.Any(char.IsLetter))
@@ -93,7 +94,7 @@ internal static class AvaloniaTranslationUtils
                 translation.AddTranslationItem(category, name, "Watermark", placeholderText);
             }
 
-            if (!isAvaloniaText && !hasToolTip && !suppressSharedText)
+            if (!isAvaloniaText && toolTip is null && !suppressSharedText)
             {
                 sharedItems.Add((name, item));
                 continue;
@@ -105,9 +106,7 @@ internal static class AvaloniaTranslationUtils
                 translation.AddTranslationItem(category, name, "Text", neutralText);
             }
 
-            if (hasToolTip
-                && ToolTip.GetTip((Control)item) is string toolTip
-                && toolTip.Any(char.IsLetter))
+            if (toolTip?.Any(char.IsLetter) is true)
             {
                 translation.AddTranslationItem(category, name, GetToolTipPropertyName((Control)item), toolTip);
             }
@@ -123,8 +122,13 @@ internal static class AvaloniaTranslationUtils
             return;
         }
 
+        TranslateItemsFromList(category, translation, TranslationUtils.GetObjFields(host, "$this"));
+    }
+
+    internal static void TranslateItemsFromList(string category, ITranslation translation, IEnumerable<(string Name, object Item)> items)
+    {
         List<(string Name, object Item)> sharedItems = [];
-        foreach ((string name, object item) in TranslationUtils.GetObjFields(host, "$this"))
+        foreach ((string name, object item) in items)
         {
             // If a user control is being translated through its host control (e.g. FilterToolBar is hosted on FormBrowse,
             // and its translations are recorded under 'FormBrowse' node) then the host's "$this.Text" will be applied to
@@ -163,9 +167,10 @@ internal static class AvaloniaTranslationUtils
                 && (item is not Control textControl || TranslationCompat.GetTranslateText(textControl));
             bool suppressSharedText = item is Control sharedTextControl
                 && !TranslationCompat.GetTranslateText(sharedTextControl);
-            bool hasToolTip = item is Control control
+            string? toolTip = item is Control control
                 && TranslationCompat.GetTranslateToolTip(control)
-                && ToolTip.GetTip(control) is string;
+                ? GetToolTipText(control)
+                : null;
             if (item is TextBox { PlaceholderText: string placeholderText })
             {
                 if (TranslationCompat.GetTranslateWatermark((TextBox)item))
@@ -182,7 +187,7 @@ internal static class AvaloniaTranslationUtils
                 }
             }
 
-            if (!isAvaloniaText && !hasToolTip && !suppressSharedText)
+            if (!isAvaloniaText && toolTip is null && !suppressSharedText)
             {
                 sharedItems.Add((name, item));
                 continue;
@@ -210,7 +215,7 @@ internal static class AvaloniaTranslationUtils
                 }
             }
 
-            if (hasToolTip && ToolTip.GetTip((Control)item) is string toolTip)
+            if (toolTip is not null)
             {
                 string? translatedToolTip = translation.TranslateItem(
                     category,
@@ -219,13 +224,29 @@ internal static class AvaloniaTranslationUtils
                     () => toolTip);
                 if (!string.IsNullOrEmpty(translatedToolTip))
                 {
-                    ToolTip.SetTip((Control)item, translatedToolTip);
+                    Control target = (Control)item;
+                    if (ToolTip.GetTip(target) is ToolTip namedToolTip)
+                    {
+                        namedToolTip.Content = translatedToolTip;
+                    }
+                    else
+                    {
+                        ToolTip.SetTip(target, translatedToolTip);
+                    }
                 }
             }
         }
 
         TranslationUtils.TranslateItemsFromList(category, translation, sharedItems);
     }
+
+    private static string? GetToolTipText(Control control)
+        => ToolTip.GetTip(control) switch
+        {
+            string text => text,
+            ToolTip { Content: string text } => text,
+            _ => null,
+        };
 
     private static bool TryGetAvaloniaText(object item, out string? text, out bool convertMnemonics)
     {

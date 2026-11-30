@@ -32,9 +32,7 @@ public partial class FormBlame : GitModuleForm
 
         FileName = fileName;
 
-        // Avalonia drops the WinForms children and controlToMask parameters, which have no
-        // equivalent in BlameControl.LoadBlameAsync.
-        _ = blameControl1.LoadBlameAsync(revision ?? Module.GetRevision(), fileName, revisionGridInfo: null, revisionGridFileUpdate: null, Module.FilesEncoding, initialLine, joinableTaskFactory: ThreadHelper.JoinableTaskFactory);
+        _ = blameControl1.LoadBlameAsync(revision ?? Module.GetRevision(), children: null, fileName, revisionGridInfo: null, revisionGridFileUpdate: null, controlToMask: null, Module.FilesEncoding, initialLine, joinableTaskFactory: ThreadHelper.JoinableTaskFactory);
         blameControl1.ConfigureRepositoryHostPlugin(PluginRegistry.TryGetGitHosterForModule(Module));
     }
 
@@ -42,13 +40,11 @@ public partial class FormBlame : GitModuleForm
     protected override void OnRuntimeLoad(EventArgs e)
     {
         base.OnRuntimeLoad(e);
-        Text = $"Blame ({FileName})";
+        FormBlameLoad(this, e);
     }
 
-    internal TestAccessor GetTestAccessor() => new(this);
-
-    internal readonly struct TestAccessor(FormBlame form)
+    private void FormBlameLoad(object sender, EventArgs e)
     {
-        public Blame.BlameControl BlameControl => form.blameControl1;
+        Text = $"Blame ({FileName})";
     }
 }

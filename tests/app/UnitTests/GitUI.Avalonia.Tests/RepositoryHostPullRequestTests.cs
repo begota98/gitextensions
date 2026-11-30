@@ -1,4 +1,4 @@
-﻿using System.ComponentModel.Design;
+using System.ComponentModel.Design;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Presenters;
@@ -7,6 +7,8 @@ using Avalonia.Media;
 using Avalonia.Styling;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using AwesomeAssertions.Execution;
+using CommonTestUtils;
 using GitCommands;
 using GitCommands.Git;
 using GitCommands.UserRepositoryHistory;
@@ -22,6 +24,7 @@ using GitUI.UserControls.RevisionGrid;
 using GitUIPluginInterfaces;
 using Microsoft.VisualStudio.Threading;
 using NSubstitute;
+using ResourceManager;
 using FlowLayoutPanel = GitUI.Compat.WinFormsControls.FlowLayoutPanel;
 using WinFormsShims = GitExtensions.Shims.WinForms;
 
@@ -546,7 +549,7 @@ public sealed class RepositoryHostPullRequestTests
         module.GetRemotesAsync().Returns([]);
 
         using ViewPullRequestsForm form = CreateForm(host, module);
-        ViewPullRequestsForm.TestAccessor accessor = form.GetTestAccessor();
+        ViewPullRequestsFormTestSupport.Accessor accessor = form.GetTestAccessor();
 
         await accessor.InitializeAsync().WaitAsync(TimeSpan.FromSeconds(5));
         await accessor.JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
@@ -555,6 +558,35 @@ public sealed class RepositoryHostPullRequestTests
         accessor.HostedRepositories.SelectedIndex.Should().Be(0);
         accessor.PullRequests.ItemCount.Should().Be(1);
         accessor.DiffItems.Should().ContainSingle(item => item.Name == "src/file.txt");
+    }
+
+    [AvaloniaTest]
+    public async Task ViewPullRequestsForm_should_use_the_exact_current_remote_and_clone_protocol()
+    {
+        using GitModuleTestHelper repository = new("hosted-case");
+        GitModule module = repository.Module;
+        module.GitExecutable.RunCommand("commit --allow-empty -m initial").Should().BeTrue();
+        module.GitExecutable.RunCommand("remote add Origin git@example.invalid:upper/repo.git").Should().BeTrue();
+        module.GitExecutable.RunCommand("remote add origin https://example.invalid/lower/repo.git").Should().BeTrue();
+        module.SetSetting($"branch.{module.GetSelectedBranch()}.remote", "origin");
+
+        IPullRequestInformation upperRequest = CreatePullRequest();
+        IPullRequestInformation currentRequest = CreatePullRequest();
+        IHostedRemote upper = CreateRemote("Origin", CreateRepository(upperRequest));
+        IHostedRemote current = CreateRemote("origin", CreateRepository(currentRequest));
+        IRepositoryHostPlugin host = Substitute.For<IRepositoryHostPlugin>();
+        host.GetHostedRemotesForModule().Returns([upper, current]);
+
+        using ViewPullRequestsForm form = CreateForm(host, module);
+        ViewPullRequestsFormTestSupport.Accessor accessor = form.GetTestAccessor();
+        await accessor.InitializeAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        await accessor.JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        IPullRequestInformation displayed = accessor.HostedRepositories.SelectedIndex == 0 ? upperRequest : currentRequest;
+        using AssertionScope scope = new();
+        accessor.HostedRepositories.SelectedIndex.Should().Be(1);
+        displayed.HeadRepo.CloneProtocol.Should().Be(GitProtocol.Https);
+        accessor.PullRequests.ItemCount.Should().Be(1);
     }
 
     [AvaloniaTest]
@@ -603,7 +635,7 @@ public sealed class RepositoryHostPullRequestTests
         module.GetCurrentRemote().Returns("origin");
         module.GetRemotesAsync().Returns([]);
         using ViewPullRequestsForm form = CreateForm(host, module);
-        ViewPullRequestsForm.TestAccessor accessor = form.GetTestAccessor();
+        ViewPullRequestsFormTestSupport.Accessor accessor = form.GetTestAccessor();
 
         form.Show();
         Dispatcher.UIThread.RunJobs();
@@ -656,7 +688,7 @@ public sealed class RepositoryHostPullRequestTests
         Grid header = (Grid)form.FindControl<ContentControl>("columnHeaderId")!.Parent!;
         double initialOwnerWidth = header.ColumnDefinitions[2].Width.Value;
         header.ColumnDefinitions[4].Width.IsStar.Should().BeTrue();
-        ViewPullRequestsForm.TestAccessor accessor = form.GetTestAccessor();
+        ViewPullRequestsFormTestSupport.Accessor accessor = form.GetTestAccessor();
 
         await accessor.InitializeAsync().WaitAsync(TimeSpan.FromSeconds(5));
         await accessor.JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
@@ -684,7 +716,7 @@ public sealed class RepositoryHostPullRequestTests
         module.GetCurrentRemote().Returns("origin");
         module.GetRemotesAsync().Returns([]);
         using ViewPullRequestsForm form = CreateForm(host, module);
-        ViewPullRequestsForm.TestAccessor accessor = form.GetTestAccessor();
+        ViewPullRequestsFormTestSupport.Accessor accessor = form.GetTestAccessor();
 
         await accessor.InitializeAsync().WaitAsync(TimeSpan.FromSeconds(5));
         await accessor.JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
@@ -705,7 +737,7 @@ public sealed class RepositoryHostPullRequestTests
         module.GetCurrentRemote().Returns("origin");
         module.GetRemotesAsync().Returns([]);
         using ViewPullRequestsForm form = CreateForm(host, module);
-        ViewPullRequestsForm.TestAccessor accessor = form.GetTestAccessor();
+        ViewPullRequestsFormTestSupport.Accessor accessor = form.GetTestAccessor();
 
         await accessor.InitializeAsync().WaitAsync(TimeSpan.FromSeconds(5));
         await accessor.JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
@@ -740,7 +772,7 @@ public sealed class RepositoryHostPullRequestTests
         module.GetCurrentRemote().Returns("origin");
         module.GetRemotesAsync().Returns([]);
         using ViewPullRequestsForm form = CreateForm(host, module);
-        ViewPullRequestsForm.TestAccessor accessor = form.GetTestAccessor();
+        ViewPullRequestsFormTestSupport.Accessor accessor = form.GetTestAccessor();
 
         await accessor.InitializeAsync().WaitAsync(TimeSpan.FromSeconds(5));
         await firstLoadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -765,7 +797,7 @@ public sealed class RepositoryHostPullRequestTests
         module.GetCurrentRemote().Returns("origin");
         module.GetRemotesAsync().Returns([]);
         using ViewPullRequestsForm form = CreateForm(host, module);
-        ViewPullRequestsForm.TestAccessor accessor = form.GetTestAccessor();
+        ViewPullRequestsFormTestSupport.Accessor accessor = form.GetTestAccessor();
 
         await accessor.InitializeAsync().WaitAsync(TimeSpan.FromSeconds(5));
         await accessor.JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
@@ -785,7 +817,7 @@ public sealed class RepositoryHostPullRequestTests
         using ViewPullRequestsForm form = CreateForm(
             Substitute.For<IRepositoryHostPlugin>(),
             Substitute.For<IGitModule>());
-        ViewPullRequestsForm.TestAccessor accessor = form.GetTestAccessor();
+        ViewPullRequestsFormTestSupport.Accessor accessor = form.GetTestAccessor();
 
         accessor.SelectPullRequest(pullRequest);
         await accessor.JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
@@ -794,6 +826,33 @@ public sealed class RepositoryHostPullRequestTests
         accessor.Discussion.ItemCount.Should().Be(1);
         discussion.DidNotReceive().ForceReload();
         pullRequest.HeadRepo.Received().CloneProtocol = GitProtocol.Https;
+    }
+
+    [AvaloniaTest]
+    public async Task ViewPullRequestsForm_should_display_escaped_discussion_text_as_plain_text()
+    {
+        IPullRequestInformation pullRequest = CreatePullRequest();
+        IPullRequestDiscussion discussion = pullRequest.GetDiscussion();
+        ICommitDiscussionEntry commit = Substitute.For<ICommitDiscussionEntry>();
+        commit.Author.Returns("Contributor &lt;author@example.test&gt;");
+        commit.Body.Returns("Build &amp; review\n&lt;details&gt;");
+        commit.Sha.Returns(HeadSha);
+        discussion.Entries.Returns([commit]);
+        using ViewPullRequestsForm form = CreateForm(
+            Substitute.For<IRepositoryHostPlugin>(),
+            Substitute.For<IGitModule>());
+        form.Show();
+        ViewPullRequestsFormTestSupport.Accessor accessor = form.GetTestAccessor();
+        accessor.SelectPullRequest(pullRequest);
+        await accessor.JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        form.FindControl<TabControl>("tabControl1")!.SelectedIndex = 1;
+        Dispatcher.UIThread.RunJobs();
+
+        ListBoxItem item = accessor.Discussion.ContainerFromIndex(0)
+            .Should().BeOfType<ListBoxItem>().Which;
+        string?[] labels = item.GetVisualDescendants().OfType<TextBlock>().Select(text => text.Text).ToArray();
+        labels.Should().Contain("Contributor <author@example.test>");
+        labels.Should().Contain("Build & review\n<details>");
     }
 
     [AvaloniaTest]
@@ -810,7 +869,7 @@ public sealed class RepositoryHostPullRequestTests
             Substitute.For<IRepositoryHostPlugin>(),
             Substitute.For<IGitModule>());
         form.Show();
-        ViewPullRequestsForm.TestAccessor accessor = form.GetTestAccessor();
+        ViewPullRequestsFormTestSupport.Accessor accessor = form.GetTestAccessor();
 
         accessor.SelectPullRequest(pullRequest);
         await accessor.JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
@@ -840,21 +899,37 @@ public sealed class RepositoryHostPullRequestTests
         TaskCompletionSource releaseLoad = new(TaskCreationOptions.RunContinuationsAsynchronously);
         IPullRequestInformation pullRequest = CreatePullRequest();
         IPullRequestDiscussion discussion = Substitute.For<IPullRequestDiscussion>();
+        IDiscussionEntry staleEntry = Substitute.For<IDiscussionEntry>();
+        staleEntry.Body.Returns("This comment belongs to the previous selection.");
+        discussion.Entries.Returns([staleEntry]);
         pullRequest.GetDiscussion().Returns(_ =>
         {
             loadStarted.TrySetResult();
             releaseLoad.Task.GetAwaiter().GetResult();
             return discussion;
         });
-        using ViewPullRequestsForm form = CreateForm(
-            Substitute.For<IRepositoryHostPlugin>(),
-            Substitute.For<IGitModule>());
-        ViewPullRequestsForm.TestAccessor accessor = form.GetTestAccessor();
+        IHostedRemote remote = CreateRemote("origin", CreateRepository(pullRequest));
+        IRepositoryHostPlugin host = Substitute.For<IRepositoryHostPlugin>();
+        host.GetHostedRemotesForModule().Returns([remote]);
+        IGitModule module = Substitute.For<IGitModule>();
+        module.GetCurrentRemote().Returns("origin");
+        module.GetRemotesAsync().Returns([]);
+        using ViewPullRequestsForm form = CreateForm(host, module);
+        ViewPullRequestsFormTestSupport.Accessor accessor = form.GetTestAccessor();
 
-        accessor.SelectPullRequest(pullRequest);
-        await loadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
-        accessor.ClearHostedRepositorySelection();
-        releaseLoad.TrySetResult();
+        Task initialize = accessor.InitializeAsync();
+        try
+        {
+            await loadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            accessor.HostedRepositories.SelectedIndex.Should().Be(0);
+            accessor.ClearHostedRepositorySelection();
+        }
+        finally
+        {
+            releaseLoad.TrySetResult();
+        }
+
+        await initialize.WaitAsync(TimeSpan.FromSeconds(5));
         await accessor.JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
 
         accessor.Discussion.ItemCount.Should().Be(0);
@@ -872,7 +947,7 @@ public sealed class RepositoryHostPullRequestTests
         using ViewPullRequestsForm form = CreateForm(
             Substitute.For<IRepositoryHostPlugin>(),
             Substitute.For<IGitModule>());
-        ViewPullRequestsForm.TestAccessor accessor = form.GetTestAccessor();
+        ViewPullRequestsFormTestSupport.Accessor accessor = form.GetTestAccessor();
 
         accessor.FetchEnabled.Should().BeTrue();
         accessor.AddAndFetchEnabled.Should().BeTrue();
@@ -890,7 +965,7 @@ public sealed class RepositoryHostPullRequestTests
         using ViewPullRequestsForm form = CreateForm(
             Substitute.For<IRepositoryHostPlugin>(),
             Substitute.For<IGitModule>());
-        ViewPullRequestsForm.TestAccessor accessor = form.GetTestAccessor();
+        ViewPullRequestsFormTestSupport.Accessor accessor = form.GetTestAccessor();
 
         accessor.SelectPullRequest(pullRequest);
         accessor.ClearPullRequestSelection();
@@ -910,7 +985,7 @@ public sealed class RepositoryHostPullRequestTests
         using ViewPullRequestsForm form = CreateForm(
             Substitute.For<IRepositoryHostPlugin>(),
             Substitute.For<IGitModule>());
-        ViewPullRequestsForm.TestAccessor accessor = form.GetTestAccessor();
+        ViewPullRequestsFormTestSupport.Accessor accessor = form.GetTestAccessor();
 
         accessor.SelectPullRequest(pullRequest);
         await accessor.JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
@@ -930,7 +1005,7 @@ public sealed class RepositoryHostPullRequestTests
         using ViewPullRequestsForm form = CreateForm(
             Substitute.For<IRepositoryHostPlugin>(),
             Substitute.For<IGitModule>());
-        ViewPullRequestsForm.TestAccessor accessor = form.GetTestAccessor();
+        ViewPullRequestsFormTestSupport.Accessor accessor = form.GetTestAccessor();
         accessor.SelectPullRequest(pullRequest);
         await accessor.JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
 
@@ -949,7 +1024,7 @@ public sealed class RepositoryHostPullRequestTests
         using ViewPullRequestsForm form = CreateForm(
             Substitute.For<IRepositoryHostPlugin>(),
             Substitute.For<IGitModule>());
-        ViewPullRequestsForm.TestAccessor accessor = form.GetTestAccessor();
+        ViewPullRequestsFormTestSupport.Accessor accessor = form.GetTestAccessor();
         accessor.SelectPullRequest(pullRequest);
         await accessor.JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
 
@@ -969,7 +1044,7 @@ public sealed class RepositoryHostPullRequestTests
         using ViewPullRequestsForm form = CreateForm(
             Substitute.For<IRepositoryHostPlugin>(),
             Substitute.For<IGitModule>());
-        ViewPullRequestsForm.TestAccessor accessor = form.GetTestAccessor();
+        ViewPullRequestsFormTestSupport.Accessor accessor = form.GetTestAccessor();
 
         accessor.SelectPullRequest(pullRequest);
         await accessor.JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
@@ -997,7 +1072,7 @@ public sealed class RepositoryHostPullRequestTests
                 .Returns(call => targetModule.GitExecutable.RunCommand(call.ArgAt<ArgumentString>(1)));
             IPullRequestInformation pullRequest = CreatePullRequest(sourceDirectory);
             using ViewPullRequestsForm form = new(commands, Substitute.For<IRepositoryHostPlugin>());
-            ViewPullRequestsForm.TestAccessor accessor = form.GetTestAccessor();
+            ViewPullRequestsFormTestSupport.Accessor accessor = form.GetTestAccessor();
             accessor.SelectPullRequest(pullRequest);
             await accessor.JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
             accessor.FetchEnabled.Should().BeTrue();
@@ -1033,7 +1108,7 @@ public sealed class RepositoryHostPullRequestTests
                 .Returns(call => targetModule.GitExecutable.RunCommand(call.ArgAt<ArgumentString>(1)));
             IPullRequestInformation pullRequest = CreatePullRequest(sourceDirectory);
             using ViewPullRequestsForm form = new(commands, Substitute.For<IRepositoryHostPlugin>());
-            ViewPullRequestsForm.TestAccessor accessor = form.GetTestAccessor();
+            ViewPullRequestsFormTestSupport.Accessor accessor = form.GetTestAccessor();
             accessor.SelectPullRequest(pullRequest);
             await accessor.JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
             accessor.AddAndFetchEnabled.Should().BeTrue();
@@ -1067,7 +1142,7 @@ public sealed class RepositoryHostPullRequestTests
                 Arg.Any<ArgumentString>())
             .Returns(false);
         using ViewPullRequestsForm form = new(commands, Substitute.For<IRepositoryHostPlugin>());
-        ViewPullRequestsForm.TestAccessor accessor = form.GetTestAccessor();
+        ViewPullRequestsFormTestSupport.Accessor accessor = form.GetTestAccessor();
         accessor.SelectPullRequest(CreatePullRequest());
         await accessor.JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
 
@@ -1085,7 +1160,7 @@ public sealed class RepositoryHostPullRequestTests
         ILockableNotifier notifier = Substitute.For<ILockableNotifier>();
         IGitUICommands commands = CreateCommands(module, notifier);
         using ViewPullRequestsForm form = new(commands, Substitute.For<IRepositoryHostPlugin>());
-        ViewPullRequestsForm.TestAccessor accessor = form.GetTestAccessor();
+        ViewPullRequestsFormTestSupport.Accessor accessor = form.GetTestAccessor();
         accessor.SelectPullRequest(CreatePullRequest());
         await accessor.JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
 
@@ -1103,7 +1178,7 @@ public sealed class RepositoryHostPullRequestTests
     [Test]
     public void ViewPullRequestsForm_should_split_provider_diff_into_file_rows()
     {
-        IReadOnlyList<GitItemStatus> items = ViewPullRequestsForm.TestAccessor.ParseDiffForTesting(
+        IReadOnlyList<GitItemStatus> items = ViewPullRequestsFormTestSupport.Accessor.ParseDiffForTesting(
             Diff,
             BaseSha,
             HeadSha);
@@ -1117,7 +1192,7 @@ public sealed class RepositoryHostPullRequestTests
     [Test]
     public void ViewPullRequestsForm_should_reject_an_invalid_head_revision()
     {
-        Action action = () => ViewPullRequestsForm.TestAccessor.ParseDiffForTesting(
+        Action action = () => ViewPullRequestsFormTestSupport.Accessor.ParseDiffForTesting(
             Diff,
             BaseSha,
             "not-an-object-id");
@@ -1130,7 +1205,7 @@ public sealed class RepositoryHostPullRequestTests
     {
         const string malformedDiff = "diff --git this is not a file header with enough content";
 
-        Action action = () => ViewPullRequestsForm.TestAccessor.ParseDiffForTesting(
+        Action action = () => ViewPullRequestsFormTestSupport.Accessor.ParseDiffForTesting(
             malformedDiff,
             BaseSha,
             HeadSha);
@@ -1151,16 +1226,16 @@ public sealed class RepositoryHostPullRequestTests
         commit.Body.Returns((string?)null);
         commit.Sha.Returns((string?)null);
 
-        IReadOnlyList<DiscussionHtmlCreator.DiscussionEntryPresentation> rows =
+        IReadOnlyList<DiscussionRow> rows =
             DiscussionHtmlCreator.CreateFor([comment, commit]);
 
         rows.Should().Equal(
-            new DiscussionHtmlCreator.DiscussionEntryPresentation(
+            new DiscussionRow(
                 "[UNKNOWN]",
                 comment.Created.ToString(),
                 "First line\nSecond line",
                 null),
-            new DiscussionHtmlCreator.DiscussionEntryPresentation(
+            new DiscussionRow(
                 "Contributor",
                 commit.Created.ToString(),
                 "[UNKNOWN]",
@@ -1184,6 +1259,7 @@ public sealed class RepositoryHostPullRequestTests
     {
         IGitUICommands commands = Substitute.For<IGitUICommands>();
         commands.Module.Returns(module);
+        commands.GetService(typeof(IHotkeySettingsLoader)).Returns(Substitute.For<IHotkeySettingsLoader>());
         return new ViewPullRequestsForm(commands, host);
     }
 

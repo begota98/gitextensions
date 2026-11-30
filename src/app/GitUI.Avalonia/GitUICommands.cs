@@ -241,7 +241,9 @@ public sealed class GitUICommands : IGitUICommands
     {
         bool Action()
         {
-            ArgumentString arguments = Commands.StashSave(includeUntrackedFiles, keepIndex, message, selectedFiles);
+            // Git treats selected status names as pathspecs unless each operand is explicitly literal.
+            string[]? literalFiles = selectedFiles?.Select(file => $":(literal){file}").ToArray();
+            ArgumentString arguments = Commands.StashSave(includeUntrackedFiles, keepIndex, message, literalFiles);
             FormProcess.ShowDialog(owner, this, arguments, Module.WorkingDir, input: null, useDialogSettings: true);
 
             // git-stash may have changed commits also if aborted, the grid must be refreshed
@@ -309,8 +311,8 @@ public sealed class GitUICommands : IGitUICommands
     {
         // The main worktree holds the repository in a ".git" directory, while a linked worktree only
         // has a ".git" file pointing into it, so deleting the former destroys the repository - which
-        // is why git refuses to remove it even with --force. Deleting is done by removing the
-        // directory rather than by "git worktree remove", so that refusal has to be repeated here.
+        // is why git refuses to remove it even with --force. Where git refuses, the directory is
+        // deleted directly instead (e.g. for a locked worktree), so that refusal has to be repeated here.
         // This does not compare paths and therefore also holds where the current worktree is not
         // recognised, e.g. when the repository is opened through a junction or a mount point.
         if (Directory.Exists(Path.Combine(worktreePath, ".git")))
@@ -326,8 +328,14 @@ public sealed class GitUICommands : IGitUICommands
             return false;
         }
 
+        if (WorktreePath.IsCurrent(Module, worktreePath))
+        {
+            return false;
+        }
+
         return DoActionOnRepo(owner, action: () =>
         {
+            string? gitDirectory = WorktreePath.GetLinkedGitDirectory(worktreePath);
             TaskDialogButton result = TaskDialog.ShowDialog(owner!, new TaskDialogPage
             {
                 Text = string.Format(TranslatedStrings.DeleteWorktreeConfirmation, worktreePath),
@@ -343,7 +351,14 @@ public sealed class GitUICommands : IGitUICommands
                 return false;
             }
 
-            if (!worktreePath.TryDeleteDirectory(out string? errorMessage))
+            // The shared fallback deletes the directory directly. Recheck its registered Git directory after confirmation.
+            bool isRegisteredCheckout = gitDirectory is not null
+                && WorktreePath.AreEqual(gitDirectory, WorktreePath.GetLinkedGitDirectory(worktreePath))
+                && WorktreePath.AreEqual(
+                    Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(gitDirectory)),
+                    Path.Combine(Module.GitCommonDirectory, "worktrees"));
+            string? errorMessage = null;
+            if (!isRegisteredCheckout || !Module.TryRemoveWorktree(worktreePath, out errorMessage))
             {
                 TaskDialog.ShowDialog(owner!, new TaskDialogPage
                 {
@@ -356,13 +371,9 @@ public sealed class GitUICommands : IGitUICommands
                 return false;
             }
 
-            StartCommandLineProcessDialog(owner, command: null, "worktree prune");
             return true;
         });
     }
-
-    private static NotImplementedException NotPorted(string member)
-        => new($"{member} is not ported to the Avalonia UI yet.");
 
     public bool WorktreeSwitch(IWin32Window? owner, string worktreePath)
     {
@@ -443,7 +454,36 @@ public sealed class GitUICommands : IGitUICommands
         return null;
     }
 
-    public void ShowModelessForm(IWin32Window? owner, bool requiresValidWorkingDir, EventHandler<GitUIEventArgs>? preEvent, EventHandler<GitUIPostActionEventArgs>? postEvent, Func<Form> provideForm) => throw NotPorted(nameof(ShowModelessForm));
+    public void ShowModelessForm(IWin32Window? owner, bool requiresValidWorkingDir,
+        EventHandler<GitUIEventArgs>? preEvent, EventHandler<GitUIPostActionEventArgs>? postEvent, Func<Form> provideForm)
+    {
+        if (requiresValidWorkingDir && !RequiresValidWorkingDir(owner))
+        {
+            return;
+        }
+
+        if (!InvokeEvent(owner, preEvent))
+        {
+            return;
+        }
+
+        // The shared plugin interface still returns a shim Form on the portable target.
+        Window form = provideForm() is ModelessForm native
+            ? native.Window
+            : throw new ArgumentException("The form factory must supply a ModelessForm.", nameof(provideForm));
+
+        void FormClosed(object? sender, EventArgs e)
+        {
+            form.Closed -= FormClosed;
+            InvokePostEvent(owner, true, postEvent);
+        }
+
+        form.Closed += FormClosed;
+        form.ShowInTaskbar = true;
+
+        // The first native window adopts the desktop lifetime instead of blocking the startup dispatcher.
+        ShowModelessWindow(form, owner: null);
+    }
 
     private async Task AddUpstreamRemoteAsync(
         IWin32Window? owner,
@@ -610,6 +650,27 @@ public sealed class GitUICommands : IGitUICommands
         {
             using CommandsDialogs.FormLog form = new(this);
             return form.ShowDialog(owner) == DialogResult.OK;
+        }
+
+        return DoActionOnRepo(owner, Action);
+    }
+
+    /// <summary>
+    ///  Shows the dialog that compares <paramref name="firstId"/> (BASE) to <paramref name="secondId"/> (Compare).
+    /// </summary>
+    /// <param name="owner">The owner of the dialog.</param>
+    /// <param name="firstId">The revision shown as BASE.</param>
+    /// <param name="secondId">The revision shown as Compare.</param>
+    /// <param name="firstDisplayStr">The text shown for the BASE revision.</param>
+    /// <param name="secondDisplayStr">The text shown for the Compare revision.</param>
+    /// <returns><see langword="true"/> if the dialog was shown; otherwise <see langword="false"/>.</returns>
+    public bool StartCompareRevisionsDialog(IWin32Window? owner, ObjectId firstId, ObjectId secondId, string firstDisplayStr, string secondDisplayStr)
+    {
+        bool Action()
+        {
+            using FormDiff form = new(this, firstId, secondId, firstDisplayStr, secondDisplayStr);
+            form.ShowDialog(owner);
+            return true;
         }
 
         return DoActionOnRepo(owner, Action);
@@ -942,11 +1003,16 @@ public sealed class GitUICommands : IGitUICommands
     /// <returns><see langword="false"/> if cancelled or if no items match.</returns>
     private bool StartResetChangesDialog(string[] names)
     {
-        ImmutableHashSet<string> relativeFilePaths = [.. names.Select(fileName => Path.GetRelativePath(Module.WorkingDir, fileName).ToPosixPath())];
+        ImmutableHashSet<string> relativeFilePaths = [.. names.Select(fileName =>
+            Path.TrimEndingDirectorySeparator(Path.GetRelativePath(Module.WorkingDir, fileName)).ToPosixPath())];
         ImmutableHashSet<string> relativeFolderPaths = [.. relativeFilePaths.Where(name => Directory.Exists(Path.Join(Module.WorkingDir, name)))];
         bool allItems = relativeFolderPaths.Contains(".");
+
+        // A selected directory is either the item's directory or a complete Git path segment.
         GitItemStatus[] selectedItems = [.. Module.GetAllChangedFilesWithSubmodulesStatus(cancellationToken: default)
-            .Where(item => allItems || relativeFilePaths.Contains(item.Name) || relativeFolderPaths.Any(folder => item.Path.Value.StartsWith(folder)))];
+            .Where(item => allItems || relativeFilePaths.Contains(item.Name)
+                || relativeFolderPaths.Any(folder => item.Path.Value.StartsWith(folder, StringComparison.Ordinal)
+                    && (item.Path.Value.Length == folder.Length || item.Path.Value[folder.Length] == '/')))];
 
         // Show a form asking the user if they want to reset the changes.
         FormResetChanges.ActionEnum resetType = FormResetChanges.ShowResetDialog(
@@ -974,7 +1040,9 @@ public sealed class GitUICommands : IGitUICommands
                 return false;
             }
 
-            Module.ResetChanges(
+            // A scoped reset passes the exact Git status names through the portable reset operation.
+            GitResetChanges.ResetChanges(
+                Module,
                 resetId: default,
                 selectedItems,
                 resetAndDelete: resetType == FormResetChanges.ActionEnum.ResetAndDelete,
@@ -1723,6 +1791,8 @@ public sealed class GitUICommands : IGitUICommands
                 return RunCloneCommand(args);
             case "commit":      // [--quiet]
                 return Commit(arguments);
+            case "compare":     // first second
+                return RunCompareCommand(args);
             case "difftool":    // filename
                 if (args.Count <= 2)
                 {
@@ -1742,14 +1812,18 @@ public sealed class GitUICommands : IGitUICommands
             case BlameHistoryCommand:
             case FileHistoryCommand:
                 // filename [revision [--filter-by-revision]]
-                string modulePath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Module.WorkingDir));
-                string requestedPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(args[2]));
-                StringComparison pathComparison = OperatingSystem.IsWindows()
-                    ? StringComparison.OrdinalIgnoreCase
-                    : StringComparison.Ordinal;
-                if (string.Equals(modulePath, requestedPath, pathComparison) && Module.SuperprojectModule is not null)
+                // A portable module without a repository has an empty path that Path.GetFullPath rejects.
+                if (!string.IsNullOrWhiteSpace(args[2]) && Module.SuperprojectModule is IGitModule superproject)
                 {
-                    Module = Module.SuperprojectModule;
+                    string modulePath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Module.WorkingDir));
+                    string requestedPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(args[2]));
+                    StringComparison pathComparison = OperatingSystem.IsWindows()
+                        ? StringComparison.OrdinalIgnoreCase
+                        : StringComparison.Ordinal;
+                    if (string.Equals(modulePath, requestedPath, pathComparison))
+                    {
+                        Module = superproject;
+                    }
                 }
 
                 return RunFileHistoryCommand(args, showBlame: command == BlameHistoryCommand);
@@ -1919,6 +1993,37 @@ public sealed class GitUICommands : IGitUICommands
         }
     }
 
+    private bool RunCompareCommand(IReadOnlyList<string> args)
+    {
+        // ge.exe compare <first> <second>
+        const int expectedArgCount = 4;
+
+        if (args.Count != expectedArgCount)
+        {
+            Console.Error.WriteLine("Usage: compare <first> <second>");
+            return false;
+        }
+
+        string first = args[2];
+        string second = args[3];
+
+        // "^{commit}" makes git verify the revision, even a full hash (which RevParse would otherwise accept as is),
+        // and rejects objects that are not commits.
+        ObjectId firstId = Module.RevParse($"{first}^{{commit}}");
+        ObjectId secondId = Module.RevParse($"{second}^{{commit}}");
+        if (firstId.IsZero || secondId.IsZero)
+        {
+            Console.Error.WriteLine($"No commit found matching: {(firstId.IsZero ? first : second)}");
+            return false;
+        }
+
+        return StartCompareRevisionsDialog(owner: null, firstId, secondId, GetDisplayString(first, firstId), GetDisplayString(second, secondId));
+
+        // A hash typed on the command line is shown abbreviated, whereas a ref name or expression is more readable as typed.
+        static string GetDisplayString(string revision, ObjectId objectId)
+            => objectId.ToString().StartsWith(revision, StringComparison.OrdinalIgnoreCase) ? objectId.ToShortString() : revision;
+    }
+
     private static string GetParameterOrEmptyStringAsDefault(IReadOnlyList<string> args, string paramName)
     {
         string withEquals = paramName + "=";
@@ -1939,8 +2044,9 @@ public sealed class GitUICommands : IGitUICommands
         IGitUICommands commands = this;
         if (args.Count > 2 && File.Exists(args[2]))
         {
-            string? path = File.ReadAllText(args[2]).Trim().LazySplit('\n').FirstOrDefault();
-            if (Directory.Exists(path))
+            // A portable repository file can name an existing directory with literal whitespace.
+            string? path = RecentRepositoryFile.ReadWorkingDirectory(args[2]);
+            if (path is not null)
             {
                 commands = WithWorkingDirectory(path);
             }
@@ -2021,22 +2127,25 @@ public sealed class GitUICommands : IGitUICommands
         {
             // NOTE: fileHistoryFileName doesn't need to be quoted, as it the filter will get quoted
             // when the filter gets set.
-            return StartBrowseDialog(owner: null, new BrowseArguments
-            {
-                RevFilter = filterByRevision ? revision?.ObjectId.ToString() : null,
-                PathFilter = fileName,
-                SelectedId = revision?.ObjectId ?? default,
-                IsFileHistoryMode = true
-            });
-        }
 
-        return DoActionOnRepo(owner: null, action: () =>
+            ShowModelessForm(owner: null, requiresValidWorkingDir: true, preEvent: null, postEvent: null,
+                () => new ModelessForm(new FormBrowse(commands: this, new BrowseArguments
+                {
+                    RevFilter = filterByRevision ? revision?.ObjectId.ToString() : null,
+                    PathFilter = fileName,
+                    SelectedId = revision?.ObjectId ?? default,
+                    IsFileHistoryMode = true
+                })));
+        }
+        else
         {
             // NOTE: fileHistoryFileName must be quoted.
-            FormFileHistory form = new(this, fileName.QuoteNE(), revision, filterByRevision, showBlame);
-            ShowModelessWindow(form, owner: null);
-            return true;
-        }, changesRepo: false);
+
+            ShowModelessForm(owner: null, requiresValidWorkingDir: true, preEvent: null, postEvent: null,
+                () => new ModelessForm(new FormFileHistory(this, fileName.QuoteNE(), revision, filterByRevision, showBlame)));
+        }
+
+        return true;
     }
 
     private bool RunCloneCommand(IReadOnlyList<string> args)
@@ -2166,7 +2275,16 @@ public sealed class GitUICommands : IGitUICommands
     /// <param name="workingDirectory">The git repository working directory.</param>
     /// <returns>A new instance of <see cref="IGitUICommands"/>.</returns>
     public IGitUICommands WithWorkingDirectory(string? workingDirectory)
-        => new GitUICommands(_serviceProvider, new GitModule(this.GetRequiredService<IGitExecutorProvider>(), workingDirectory));
+    {
+        // The shared path normalizer uses a URI, which trims terminal whitespace before decoding a Unix path.
+        if (!OperatingSystem.IsWindows() && workingDirectory is { Length: > 0 }
+            && char.IsWhiteSpace(workingDirectory[^1]) && Directory.Exists(workingDirectory))
+        {
+            workingDirectory = Path.GetFullPath(workingDirectory).EnsureTrailingPathSeparator();
+        }
+
+        return new GitUICommands(_serviceProvider, new GitModule(this.GetRequiredService<IGitExecutorProvider>(), workingDirectory));
+    }
 
     #region Nested class: GitRemoteCommand
 
@@ -2240,5 +2358,8 @@ public sealed class GitUICommands : IGitUICommands
 
         internal bool RunCommandBasedOnArgument(string[] args)
             => _commands.RunCommandBasedOnArgument(args, InitializeArguments(args));
+
+        internal readonly void ShowFileHistoryDialog(string fileName)
+            => _commands.RunFileHistoryCommand(args: ["", "", fileName], showBlame: false);
     }
 }

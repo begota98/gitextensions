@@ -51,6 +51,19 @@ public sealed class BugReportFormTests
     }
 
     [AvaloniaTest]
+    public void TranslateItem_should_apply_the_reporter_catalog_to_a_native_button()
+    {
+        using AppSettingsTestScope settings = new();
+        using TranslationTestScope translation = new("German");
+        using SingleItemBugReportForm form = new();
+        Button button = new() { Content = "_Copy" };
+
+        form.TranslateCreatedItem("btnCopy", button);
+
+        button.Content.Should().Be("_Kopieren");
+    }
+
+    [AvaloniaTest]
     [TestCase("send", false)]
     [TestCase("quit", false)]
     [TestCase("ignore", false)]
@@ -75,9 +88,9 @@ public sealed class BugReportFormTests
             .ToDictionary(field => field, field => field.GetValue(null));
         var oldDefaultFont = WinFormsShims.SystemFonts.DefaultFont;
         var oldMessageFont = WinFormsShims.SystemFonts.MessageBoxFont;
-        var oldPresenter = UIReporter.TestAccessor.TaskDialogPresenter;
-        var oldEnvironment = UIReporter.TestAccessor.EnvironmentInformationProvider;
-        var oldExit = UIReporter.TestAccessor.ExitApplication;
+        var oldPresenter = GitExtensionsTests.BugReportTestSupport.TaskDialogPresenter;
+        var oldEnvironment = GitExtensionsTests.BugReportTestSupport.EnvironmentInformationProvider;
+        var oldExit = GitExtensionsTests.BugReportTestSupport.ExitApplication;
         WinFormsShims.IOsShell shell = Substitute.For<WinFormsShims.IOsShell>();
         IClipboard? reportClipboard = null;
         string? oldClipboardText = null;
@@ -233,9 +246,9 @@ public sealed class BugReportFormTests
         {
             WinFormsShims.ShimHost.OsShell = shell;
             WinFormsShims.ShimHost.MessageBoxHost = messages;
-            UIReporter.TestAccessor.TaskDialogPresenter = TaskDialog.ShowDialog;
-            UIReporter.TestAccessor.EnvironmentInformationProvider = () => "OS: test";
-            UIReporter.TestAccessor.ExitApplication = exits.Add;
+            GitExtensionsTests.BugReportTestSupport.TaskDialogPresenter = TaskDialog.ShowDialog;
+            GitExtensionsTests.BugReportTestSupport.EnvironmentInformationProvider = () => "OS: test";
+            GitExtensionsTests.BugReportTestSupport.ExitApplication = exits.Add;
 
             AvaloniaBugReportProcess.TestAccessor.StartProcess = start =>
             {
@@ -279,9 +292,9 @@ public sealed class BugReportFormTests
             settings.Dispose();
             AvaloniaThemeSettings.ApplyAppSettings();
             AvaloniaFontSettings.ApplyAppSettings();
-            UIReporter.TestAccessor.TaskDialogPresenter = oldPresenter;
-            UIReporter.TestAccessor.EnvironmentInformationProvider = oldEnvironment;
-            UIReporter.TestAccessor.ExitApplication = oldExit;
+            GitExtensionsTests.BugReportTestSupport.TaskDialogPresenter = oldPresenter;
+            GitExtensionsTests.BugReportTestSupport.EnvironmentInformationProvider = oldEnvironment;
+            GitExtensionsTests.BugReportTestSupport.ExitApplication = oldExit;
             shellField.SetValue(null, oldShell);
             messageField.SetValue(null, oldMessages);
             if (reportClipboard is not null)
@@ -301,6 +314,11 @@ public sealed class BugReportFormTests
                 });
             }
         }
+    }
+
+    private sealed class SingleItemBugReportForm : BugReportForm
+    {
+        public void TranslateCreatedItem(string itemName, object item) => TranslateItem(itemName, item);
     }
 
     private static bool RequestNativeClose(Window window)

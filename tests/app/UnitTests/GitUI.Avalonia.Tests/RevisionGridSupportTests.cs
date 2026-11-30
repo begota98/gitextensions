@@ -5,6 +5,7 @@ using Avalonia.Interactivity;
 using Avalonia.Media;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using CommonTestUtils;
 using GitCommands;
 using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Extensions;
@@ -189,6 +190,87 @@ public sealed class RevisionGridSupportTests
             control.GetNativeTestAccessor().JoinBackgroundOperations();
             loadingCount.Should().Be(2);
             control.GetNativeTestAccessor().PendingSelectedObjectId.Should().Be(requestedSelection);
+        }
+        finally
+        {
+            control.CancelBackgroundTasks();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Refresh_should_ignore_a_superseded_repository_readers_late_error()
+    {
+        using AppSettingsTestScope settings = new();
+        using ReferenceRepository previous = new();
+        using ReferenceRepository next = new();
+        previous.CreateCommit("Previous repository");
+        next.CreateCommit("Replacement repository");
+        ObjectId previousCommit = previous.Module.GetCurrentCheckout();
+        ObjectId nextCommit = next.Module.GetCurrentCheckout();
+        IGitUICommandsSource source = CreateUICommandsSource();
+        source.UICommands.Module.Returns(previous.Module);
+        RevisionGridControl control = new() { UICommandsSource = source };
+        TaskCompletionSource oldReaderStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using ManualResetEventSlim releaseOldReader = new();
+        TaskCompletionSource<IGitModule> revisionsLoaded = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        control.RevisionsLoaded += (_, e) => revisionsLoaded.TrySetResult(e.GitModule);
+        try
+        {
+            control.PerformRefreshRevisions(_ =>
+            {
+                oldReaderStarted.TrySetResult();
+                if (!releaseOldReader.Wait(TimeSpan.FromSeconds(20)))
+                {
+                    throw new TimeoutException("The superseded reader was not released.");
+                }
+
+                throw new InvalidOperationException("Late failure from the previous repository.");
+            });
+            await oldReaderStarted.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            control.GetTestAccessor().IsDataLoadComplete.Should().BeFalse();
+
+            IGitUICommands replacementCommands = CreateUICommandsSource().UICommands;
+            replacementCommands.Module.Returns(next.Module);
+            source.UICommands.Returns(replacementCommands);
+            control.OnRepositoryChanged();
+            control.PerformRefreshRevisions(next.Module.GetRefs);
+            IGitModule publishedModule = await revisionsLoaded.Task.WaitAsync(TimeSpan.FromSeconds(15));
+            publishedModule.Should().BeSameAs(next.Module);
+
+            releaseOldReader.Set();
+            control.GetNativeTestAccessor().JoinBackgroundOperations();
+            Dispatcher.UIThread.RunJobs();
+
+            control.GetTestAccessor().IsDataLoadComplete.Should().BeTrue();
+            control.GetRevision(nextCommit).Should().NotBeNull();
+            control.GetRevision(previousCommit).Should().BeNull();
+            control.revisionPage.Content.Should().BeSameAs(control._gridView);
+        }
+        finally
+        {
+            releaseOldReader.Set();
+            control.CancelBackgroundTasks();
+        }
+    }
+
+    [AvaloniaTest]
+    public void Refresh_should_not_reenter_during_synchronous_loading_callbacks()
+    {
+        RevisionGridControl control = new() { UICommandsSource = CreateUICommandsSource() };
+        int loadingCount = 0;
+        control.RevisionsLoading += (_, _) =>
+        {
+            loadingCount++;
+            if (loadingCount == 1)
+            {
+                control.PerformRefreshRevisions(_ => []);
+            }
+        };
+
+        try
+        {
+            control.PerformRefreshRevisions(_ => []);
+            loadingCount.Should().Be(1);
         }
         finally
         {
@@ -760,6 +842,7 @@ public sealed class RevisionGridSupportTests
         provider.SetTruncation(columnIndex: 1, rowIndex: 2, truncated: true);
         provider.Clear();
         provider.Hide().Should().BeFalse();
+        provider.GetTestAccessor().PreviousRowIndex.Should().Be(-1);
     }
 
     [AvaloniaTest]
@@ -800,6 +883,47 @@ public sealed class RevisionGridSupportTests
 
         ToolTip.GetTip(cell).Should().BeNull();
         ToolTip.GetIsOpen(cell).Should().BeFalse();
+    }
+
+    [AvaloniaTest]
+    public async Task Revision_grid_tooltip_should_close_after_the_source_auto_pop_delay()
+    {
+        RevisionGridToolTipProvider provider = new(new RevisionGridControl());
+        TextBlock cell = new() { Text = "commit subject" };
+        Window window = new() { Content = cell, Width = 280, Height = 110 };
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            provider.UpdateCell(cell, 1, 0, new GitRevision(ObjectId.Parse("1111111111111111111111111111111111111111")));
+            ToolTip.SetTip(cell, "Commit subject with detail");
+            ToolTip.SetIsOpen(cell, true);
+            ToolTip.GetIsOpen(cell).Should().BeTrue();
+            RevisionGridToolTipProvider.TestAccessor accessor = provider.GetTestAccessor();
+            accessor.ToolTip.Should().BeSameAs(cell);
+            accessor.GetToolTipText().Should().Be("Commit subject with detail");
+            System.Reflection.FieldInfo timerField = typeof(RevisionGridToolTipProvider)
+                .GetField("_autoPopTimer", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!;
+            DispatcherTimer timer = (DispatcherTimer)timerField.GetValue(provider)!;
+            timer.Interval.Should().Be(TimeSpan.FromMilliseconds(short.MaxValue));
+            timer.IsEnabled.Should().BeTrue();
+
+            ToolTip.SetIsOpen(cell, false);
+            timer.IsEnabled.Should().BeFalse();
+            ToolTip.SetIsOpen(cell, true);
+            timer.IsEnabled.Should().BeTrue();
+
+            await Task.Delay(TimeSpan.FromMilliseconds(short.MaxValue) + TimeSpan.FromSeconds(1));
+            Dispatcher.UIThread.RunJobs();
+
+            timer.IsEnabled.Should().BeFalse();
+            ToolTip.GetIsOpen(cell).Should().BeFalse();
+        }
+        finally
+        {
+            provider.Clear();
+            window.Close();
+        }
     }
 
     [AvaloniaTest]

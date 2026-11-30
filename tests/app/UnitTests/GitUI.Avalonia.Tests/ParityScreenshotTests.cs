@@ -360,12 +360,11 @@ public sealed partial class ParityScreenshotTests
             }
             else if (view is FileStatusList fileStatusList)
             {
-                FileStatusList.TestAccessor accessor = fileStatusList.GetTestAccessor();
                 ListBox fileList = fileStatusList.FindControl<ListBox>("lstFiles")!;
                 TreeView fileTree = fileStatusList.FindControl<TreeView>("tvFiles")!;
                 if (fileList.IsVisible)
                 {
-                    accessor.UpdateContextMenu();
+                    fileStatusList.UpdateContextMenu();
                     fileStatusList.FindControl<ContextMenu>("ItemContextMenu")!.Open(fileList);
                     Dispatcher.UIThread.RunJobs();
                 }
@@ -980,10 +979,10 @@ public sealed partial class ParityScreenshotTests
 
         if (viewType == typeof(FormEdit))
         {
-            FormEdit form = new();
-            form.GetTestAccessor().LoadText(
-                "recovered.cs",
-                "namespace Recovered;\n\npublic static class LostObject\n{\n    public static string Restore() => \"Recovered content\";\n}\n");
+            FormEdit form = new(
+                context.Commands,
+                "namespace Recovered;\n\npublic static class LostObject\n{\n    public static string Restore() => \"Recovered content\";\n}\n",
+                "recovered.cs");
             form.IsReadOnly = true;
             return form;
         }
@@ -991,7 +990,7 @@ public sealed partial class ParityScreenshotTests
         if (viewType == typeof(FormEditor))
         {
             FormEditor form = new();
-            form.GetTestAccessor().LoadText(
+            form.GetEditorTestAccessor().LoadText(
                 "COMMIT_EDITMSG",
                 "Port the file editor command\n\nPreserve the original encoding and preamble.\n",
                 hasChanges: true);
@@ -1002,7 +1001,7 @@ public sealed partial class ParityScreenshotTests
         if (viewType == typeof(FormVerify))
         {
             FormVerify form = new();
-            FormVerify.TestAccessor accessor = form.GetTestAccessor();
+            FormVerifyTestSupport.Accessor accessor = form.GetTestAccessor();
             accessor.SetPreviewRows();
             accessor.ShowOther.IsChecked = true;
             return form;
@@ -1320,7 +1319,8 @@ public sealed partial class ParityScreenshotTests
         if (root is HotkeysSettingsPage hotkeysSettingsPage)
         {
             hotkeysSettingsPage.LoadSettings();
-            hotkeysSettingsPage.GetTestAccessor().Hotkeys.Settings.SelectedIndex = 0;
+            ControlHotkeys hotkeys = hotkeysSettingsPage.FindControl<ControlHotkeys>("controlHotkeys")!;
+            hotkeys.FindControl<ListBox>("cmbSettings")!.SelectedIndex = 0;
         }
 
         if (root is AdvancedSettingsPage advancedSettingsPage)
@@ -1401,9 +1401,8 @@ public sealed partial class ParityScreenshotTests
 
         if (root is FormAddSubmodule formAddSubmodule)
         {
-            FormAddSubmodule.TestAccessor accessor = formAddSubmodule.GetTestAccessor();
-            accessor.Directory.Text = "https://github.com/AvaloniaUI/Avalonia.git";
-            accessor.Branch.Text = "master";
+            formAddSubmodule.FindControl<ComboBox>("Directory")!.Text = "https://github.com/AvaloniaUI/Avalonia.git";
+            formAddSubmodule.FindControl<ComboBox>("Branch")!.Text = "master";
         }
 
         if (root is FormManageWorktree formManageWorktree)
@@ -1417,7 +1416,7 @@ public sealed partial class ParityScreenshotTests
 
         if (root is FormReflog formReflog)
         {
-            FormReflog.TestAccessor accessor = formReflog.GetTestAccessor();
+            FormReflogTestSupport.Accessor accessor = formReflog.GetTestAccessor();
             accessor.Branches.ItemsSource = new[] { "HEAD", MainBranchName, $"{RemoteName}/{MainBranchName}" };
             accessor.Branches.SelectedIndex = 0;
             accessor.CurrentBranch.Content = $"current branch ({MainBranchName})";
@@ -1506,7 +1505,7 @@ public sealed partial class ParityScreenshotTests
         {
             caseSensitiveComboBox.ItemsSource = new[] { "Main", "main", "release/1.0" };
             caseSensitiveComboBox.Text = "main";
-            caseSensitiveComboBox.NotifyAutoCompleteForTest();
+            caseSensitiveComboBox.RaiseEvent(new Avalonia.Input.FocusChangedEventArgs(Avalonia.Input.InputElement.LostFocusEvent));
             return;
         }
 
@@ -1566,7 +1565,7 @@ public sealed partial class ParityScreenshotTests
                 isFileTreeMode: true);
             revisionFileTree.FileStatusList.SelectFileOrFolder(RelativePath.From(AppSourcePath));
             FileStatusItem fileStatusItem = revisionFileTree.FileStatusList.SelectedFileStatusItem!;
-            await revisionFileTree.FileViewer.ViewGitItemAsync(fileStatusItem);
+            await revisionFileTree.FileViewer.ViewGitItemAsync(fileStatusItem, line: null, openWithDifftool: null);
             return;
         }
 
@@ -1715,7 +1714,7 @@ public sealed partial class ParityScreenshotTests
             .ReplaceLineEndings("\n")
             .TrimEnd('\n')
             .Split('\n');
-        BlameControl.TestAccessor accessor = blame.GetTestAccessor();
+        BlameControlTestSupport.Accessor accessor = blame.GetBlameTestAccessor();
         IReadOnlyList<System.Drawing.Color> colors = accessor.GetAgeBucketGradientColors();
         byte[] avatar = (await new InitialsAvatarProvider().GetAvatarAsync(
             "avalonia.contributor@example.com",
@@ -1850,7 +1849,7 @@ public sealed partial class ParityScreenshotTests
 
         if (root is CreatePullRequestForm createPullRequestForm)
         {
-            CreatePullRequestForm.TestAccessor accessor = createPullRequestForm.GetTestAccessor();
+            CreatePullRequestFormTestSupport.Accessor accessor = createPullRequestForm.GetTestAccessor();
             if (state?.Id == "initial.loading")
             {
                 Stopwatch loadingStopwatch = Stopwatch.StartNew();
@@ -1899,7 +1898,7 @@ public sealed partial class ParityScreenshotTests
 
         if (root is ForkAndCloneForm forkAndCloneForm)
         {
-            ForkAndCloneForm.TestAccessor accessor = forkAndCloneForm.GetTestAccessor();
+            ForkAndCloneFormTestSupport.Accessor accessor = forkAndCloneForm.GetTestAccessor();
             if (state?.Id == "initial.loading")
             {
                 Stopwatch loadingStopwatch = Stopwatch.StartNew();
@@ -1949,7 +1948,7 @@ public sealed partial class ParityScreenshotTests
         {
             // parity-scaffolding: Wait for the selected provider's pull request, diff, selected-file,
             // and discussion loaders so the capture cannot record a settled row over an empty viewer.
-            ViewPullRequestsForm.TestAccessor accessor = viewPullRequestsForm.GetTestAccessor();
+            ViewPullRequestsFormTestSupport.Accessor accessor = viewPullRequestsForm.GetTestAccessor();
             ListBox pullRequests = GetRequiredControl<ListBox>(root, "_pullRequestsList");
             ListBox discussion = GetRequiredControl<ListBox>(root, "_discussionWB");
             if (state?.Id == "initial.loading")
@@ -2040,7 +2039,7 @@ public sealed partial class ParityScreenshotTests
         if (root is FormDiff formDiff)
         {
             // parity-scaffolding: Wait for the diff list and selected-file viewer to settle.
-            FormDiff.TestAccessor accessor = formDiff.GetTestAccessor();
+            WorkflowViewTestSupport.DiffAccessor accessor = formDiff.GetDiffTestAccessor();
             Stopwatch diffStopwatch = Stopwatch.StartNew();
             while ((accessor.DiffFiles.AllItemsCount == 0 || string.IsNullOrEmpty(accessor.DiffText.TextEditor.Text))
                    && diffStopwatch.Elapsed < TimeSpan.FromSeconds(15))
@@ -2056,7 +2055,7 @@ public sealed partial class ParityScreenshotTests
         if (root is FormBlame formBlame)
         {
             // parity-scaffolding: Wait for repository-backed blame text before capturing the editor surface.
-            BlameControl.TestAccessor accessor = formBlame.GetTestAccessor().BlameControl.GetTestAccessor();
+            BlameControl.TestAccessor accessor = formBlame.FindControl<BlameControl>("blameControl1")!.GetTestAccessor();
             Stopwatch blameStopwatch = Stopwatch.StartNew();
             while (string.IsNullOrEmpty(accessor.BlameFile.TextEditor.Text)
                    && blameStopwatch.Elapsed < TimeSpan.FromSeconds(15))
@@ -2071,7 +2070,7 @@ public sealed partial class ParityScreenshotTests
         if (root is FormLog formLog)
         {
             // parity-scaffolding: Wait for the selected revision's file list and viewer to settle together.
-            FormLog.TestAccessor accessor = formLog.GetTestAccessor();
+            DialogTestSupport.LogAccessor accessor = formLog.GetTestAccessor();
             TextBlock loadingStatus = GetRequiredControl<TextBlock>(accessor.RevisionGrid, "lblLoadingStatus");
             Stopwatch revisionStopwatch = Stopwatch.StartNew();
             while (!IsLoadingComplete(loadingStatus.Text)
@@ -2103,13 +2102,13 @@ public sealed partial class ParityScreenshotTests
         {
             // parity-scaffolding: The headless dispatcher does not complete AsyncLoader's delayed
             // main-thread continuation; publish the same repository query through the product boundary.
-            FormAddToGitIgnore.TestAccessor accessor = formAddToGitIgnore.GetTestAccessor();
+            ListBox preview = formAddToGitIgnore.FindControl<ListBox>("_NO_TRANSLATE_Preview")!;
             await Task.Delay(350);
             Dispatcher.UIThread.RunJobs();
-            accessor.UpdatePreview(context.Module.GetIgnoredFiles(["src/*.cs"]));
+            formAddToGitIgnore.UpdateIgnorePreview(context.Module.GetIgnoredFiles(["src/*.cs"]));
 
-            accessor.Preview.IsEnabled.Should().BeTrue();
-            accessor.Preview.ItemCount.Should().BeGreaterThan(0);
+            preview.IsEnabled.Should().BeTrue();
+            preview.ItemCount.Should().BeGreaterThan(0);
         }
 
         if (root is FormGitIgnore formGitIgnore)
@@ -3082,7 +3081,7 @@ public sealed partial class ParityScreenshotTests
         if (control is ForkAndCloneForm forkAndCloneForm
             && state.Id is "protocol.open" or "clone.hover" or "clone.pressed")
         {
-            ForkAndCloneForm.TestAccessor accessor = forkAndCloneForm.GetTestAccessor();
+            ForkAndCloneFormTestSupport.Accessor accessor = forkAndCloneForm.GetTestAccessor();
             accessor.SelectMyRepository(0);
             Dispatcher.UIThread.RunJobs();
             forkAndCloneForm.FindControl<ListBox>("myReposLV")!.Focus();

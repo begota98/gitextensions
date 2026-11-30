@@ -1,9 +1,12 @@
-﻿using System.ComponentModel.Design;
+using System.ComponentModel.Design;
 using System.Reflection;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
+using Avalonia.Input;
+using Avalonia.Interactivity;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using GitCommands;
@@ -13,6 +16,7 @@ using GitCommands.UserRepositoryHistory;
 using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
 using GitExtensions.Extensibility.Translations;
+using GitExtensions.Extensibility.Translations.Xliff;
 using GitExtUtils;
 using GitUI;
 using GitUI.CommandsDialogs;
@@ -146,6 +150,7 @@ public sealed class FormPullTests
         translation.Received(1).AddTranslationItem(nameof(FormPull), "PullFromUrl", "Tooltip", "Url to pull from");
         translation.Received(1).AddTranslationItem(nameof(FormPull), "lblLocalBranch", "Tooltip", "Local branch to create or reset to the remote branch selected.");
         translation.Received(1).AddTranslationItem(nameof(FormPull), "lblRemoteBranch", "Tooltip", "Remote branch to pull. Leave empty to pull all branches.");
+        translation.Received(1).AddTranslationItem(nameof(FormPull), "Pull", "Text", "Pull");
         translation.Received(1).AddTranslationItem(nameof(FormPull), "_buttonFetch", "Text", "&Fetch");
         translation.Received(1).AddTranslationItem(nameof(FormPull), "_buttonPull", "Text", "&Pull");
         translation.Received(1).AddTranslationItem(nameof(FormPull), "_formTitleFetch", "Text", "Fetch ({0})");
@@ -159,6 +164,26 @@ public sealed class FormPullTests
         emittedKeys.Distinct(StringComparer.Ordinal).Count().Should().Be(
             emittedKeys.Length,
             "each field must be routed through exactly one translation path");
+    }
+
+    [AvaloniaTest]
+    public void FormPull_should_register_its_authored_title_before_the_repository_caption()
+    {
+        GitModule module = CreateRepositoryWithNewRemoteCommit(out _);
+        const string language = "Pull-caption-source-order";
+        using TranslationTestScope translationScope = new(language);
+        TranslationFile catalog = new("en", "test");
+        typeof(Translator).GetField("_translation", BindingFlags.Static | BindingFlags.NonPublic)!
+            .SetValue(null, new Dictionary<string, TranslationFile> { [string.Empty] = catalog });
+        typeof(Translator).GetField("_name", BindingFlags.Static | BindingFlags.NonPublic)!.SetValue(null, language);
+
+        using FormPull runtime = new(new GitUICommands(_serviceContainer, module), defaultRemoteBranch: null, defaultRemote: null, GitPullAction.Merge);
+        runtime.Title.Should().StartWith("Pull (");
+
+        using FormPull sourceDefaults = new();
+        ITranslation emitted = Substitute.For<ITranslation>();
+        sourceDefaults.AddTranslationItems(emitted);
+        emitted.Received(1).AddTranslationItem(nameof(FormPull), "$this", "Text", "Pull");
     }
 
     [AvaloniaTest]
@@ -247,6 +272,66 @@ public sealed class FormPullTests
         string text = checkBox.Content as string ?? string.Empty;
         text = AvaloniaTranslationUtils.RemoveAvaloniaMnemonics(text);
         return Math.Ceiling(WinFormsTextMeasurer.MeasureSize(checkBox, text).Width + 26);
+    }
+
+    [AvaloniaTest]
+    public void FormPull_should_use_the_exact_configured_or_selected_remote([Values] bool selectExplicitly)
+    {
+        GitModule module = CreateRepositoryWithNewRemoteCommit(out _);
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("remote") { "add", "Origin", _bareRemoteDirectory.Quote() }).Should().BeTrue();
+        module.SetSetting($"branch.{module.GetSelectedBranch()}.remote", selectExplicitly ? "origin" : "Origin");
+
+        using FormPull form = new(new GitUICommands(_serviceContainer, module), defaultRemoteBranch: null, defaultRemote: null, GitPullAction.Fetch);
+        form.Show();
+        ComboBox remotes = form.FindControl<ComboBox>("_NO_TRANSLATE_Remotes")!;
+        if (selectExplicitly)
+        {
+            remotes.SelectedItem = remotes.Items.Cast<string>().Single(remote => remote == "Origin");
+            Dispatcher.UIThread.RunJobs();
+        }
+
+        remotes.Text.Should().Be("Origin");
+        remotes.SelectedItem.Should().Be("Origin");
+    }
+
+    [AvaloniaTest]
+    public void FormPull_should_offer_only_branches_of_the_selected_remote()
+    {
+        GitModule module = CreateRepositoryWithNewRemoteCommit(out _);
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("remote") { "add", "team/review", _bareRemoteDirectory.Quote() }).Should().BeTrue();
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("remote") { "add", "team/reviewer", _bareRemoteDirectory.Quote() }).Should().BeTrue();
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("update-ref") { "refs/remotes/team/review/topic/first", "HEAD" }).Should().BeTrue();
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("update-ref") { "refs/remotes/team/reviewer/other", "HEAD" }).Should().BeTrue();
+
+        using FormPull form = new(new GitUICommands(_serviceContainer, module), defaultRemoteBranch: null, defaultRemote: "team/review", GitPullAction.Fetch);
+        form.Show();
+        ComboBox branch = form.FindControl<ComboBox>("Branches")!;
+        branch.IsDropDownOpen = true;
+
+        branch.Items.Cast<string>().Should().Equal(string.Empty, "topic/first");
+    }
+
+    [AvaloniaTest]
+    public void FormPull_should_validate_an_empty_URL_when_the_user_clicks_Pull()
+    {
+        GitModule module = CreateRepositoryWithNewRemoteCommit(out _);
+        using FormPull form = new(new GitUICommands(_serviceContainer, module), module.GetSelectedBranch(), "origin", GitPullAction.Merge);
+        form.Show();
+        try
+        {
+            form.FindControl<RadioButton>("PullFromUrl")!.IsChecked = true;
+            form.FindControl<ComboBox>("comboBoxPullSource")!.Text = string.Empty;
+            Button pull = form.FindControl<Button>("Pull")!;
+            Point point = pull.TranslatePoint(new Rect(pull.Bounds.Size).Center, form)!.Value;
+            form.MouseDown(point, MouseButton.Left);
+            form.MouseUp(point, MouseButton.Left);
+
+            _messageBoxes.Messages.Should().Contain("Please select a source directory");
+        }
+        finally
+        {
+            form.Close();
+        }
     }
 
     [AvaloniaTest]
@@ -359,6 +444,10 @@ public sealed class FormPullTests
     public void FormPull_should_build_rebase_and_complete_fetch_arguments()
     {
         GitModule module = CreateRepositoryWithNewRemoteCommit(out _);
+        TestConsoleCommandRecorder recorder = TestConsoleCommandRecorder.Install(_serviceContainer);
+        AppSettings.CloseProcessDialog = true;
+        AppSettings.AutoStash = false;
+        AppSettings.UpdateSubmodulesOnCheckout = false;
         FormPull form = new(new GitUICommands(_serviceContainer, module), module.GetSelectedBranch(), "origin", GitPullAction.Merge);
         try
         {
@@ -370,23 +459,25 @@ public sealed class FormPullTests
             accessor.Rebase.IsChecked = true;
             noTags.IsChecked = true;
             unshallow.IsChecked = true;
-            using (FormProcess rebase = accessor.CreateFormProcess("origin", module.GetSelectedBranch(), module.GetSelectedBranch()))
-            {
-                rebase.ProcessArguments.Should().Contain("pull");
-                rebase.ProcessArguments.Should().Contain("--rebase");
-                rebase.ProcessArguments.Should().Contain("--no-tags");
-                rebase.ProcessArguments.Should().Contain("--unshallow");
-            }
+            form.PullChanges(form).Should().Be(WinFormsShims.DialogResult.OK);
+            string rebaseArguments = recorder.Arguments.Should().ContainSingle().Which;
+            rebaseArguments.Should().Contain("pull");
+            rebaseArguments.Should().Contain("--rebase");
+            rebaseArguments.Should().Contain("--no-tags");
+            rebaseArguments.Should().Contain("--unshallow");
 
             accessor.Fetch.IsChecked = true;
             allTags.IsChecked = true;
             accessor.PruneTags.IsChecked = true;
-            using FormProcess fetch = accessor.CreateFormProcess("origin", localBranch: null, remoteBranch: null);
-            fetch.ProcessArguments.Should().Contain("fetch");
-            fetch.ProcessArguments.Should().Contain("--tags");
-            fetch.ProcessArguments.Should().Contain("--unshallow");
-            fetch.ProcessArguments.Should().Contain("--prune");
-            fetch.ProcessArguments.Should().Contain("--prune-tags");
+            form.FindControl<ComboBox>("Branches")!.Text = string.Empty;
+            form.PullChanges(form).Should().Be(WinFormsShims.DialogResult.OK);
+            recorder.Arguments.Should().HaveCount(2);
+            string fetchArguments = recorder.Arguments[1];
+            fetchArguments.Should().Contain("fetch");
+            fetchArguments.Should().Contain("--tags");
+            fetchArguments.Should().Contain("--unshallow");
+            fetchArguments.Should().Contain("--prune");
+            fetchArguments.Should().Contain("--prune-tags");
         }
         finally
         {
@@ -450,6 +541,44 @@ public sealed class FormPullTests
     }
 
     [AvaloniaTest]
+    public void FormPull_should_restore_its_own_stash_when_a_newer_one_appears_during_confirmation()
+    {
+        AppSettings.CloseProcessDialog = true;
+        AppSettings.AutoPopStashAfterPull = null;
+        using TranslationTestScope translation = new("");
+        GitModule module = CreateRepositoryWithNewRemoteCommit(out ObjectId remoteCommit);
+        string localFile = Path.Combine(_workingDirectory, "local.txt");
+        File.WriteAllText(localFile, "changes from pull\n");
+        ObjectId newer = default;
+        using UpstreamTaskDialogObserver confirmation = new(window =>
+        {
+            File.WriteAllText(localFile, "newer stash\n");
+            module.GitExecutable.RunCommand("stash push -m newer-stash").Should().BeTrue();
+            newer = module.RevParse("refs/stash");
+            UpstreamTaskDialogObserver.Click(window, "Yes");
+        });
+        using FormPull form = new(new GitUICommands(_serviceContainer, module), module.GetSelectedBranch(), "origin", GitPullAction.Merge);
+        try
+        {
+            form.GetTestAccessor().AutoStash.IsChecked = true;
+
+            form.PullChanges(form).Should().Be(WinFormsShims.DialogResult.OK);
+
+            form.ErrorOccurred.Should().BeFalse();
+            confirmation.Count.Should().Be(1);
+            confirmation.Failure.Should().BeNull();
+            module.GetCurrentCheckout().Should().Be(remoteCommit);
+            File.ReadAllLines(localFile).Should().Equal("changes from pull");
+            module.GetStashes().Should().ContainSingle();
+            module.RevParse("refs/stash").Should().Be(newer);
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
     [TestCase("cancel")]
     [TestCase("No")]
     public void FormPull_should_not_persist_a_dismissed_verified_auto_pop_stash_prompt(string answer)
@@ -473,7 +602,7 @@ public sealed class FormPullTests
             });
             MethodInfo popStash = typeof(FormPull).GetMethod("PopStash", BindingFlags.Instance | BindingFlags.NonPublic)
                 ?? throw new InvalidOperationException("The source auto-pop stash route is absent.");
-            popStash.Invoke(form, [form]);
+            popStash.Invoke(form, [form, default(ObjectId)]);
 
             observer.Count.Should().Be(1);
             observer.Failure.Should().BeNull();
@@ -490,8 +619,10 @@ public sealed class FormPullTests
     public void FormPull_should_offer_conflict_recovery_after_a_failed_merge()
     {
         AppSettings.DontConfirmResolveConflicts.Value = false;
+        AppSettings.AutoStash = false;
+        TestScriptEventRecorder scripts = TestScriptEventRecorder.Install(_serviceContainer);
         bool confirmationPresented = false;
-        GitUI.MessageBoxes.TestAccessor.TaskDialogPresenter = (_, _) =>
+        MessageBoxTestSupport.TaskDialogPresenter = (_, _) =>
         {
             confirmationPresented = true;
             return TaskDialogButton.No;
@@ -503,29 +634,49 @@ public sealed class FormPullTests
         FormPull form = new(new GitUICommands(_serviceContainer, module), module.GetSelectedBranch(), "origin", GitPullAction.Merge);
         try
         {
-            FormPull.TestAccessor accessor = form.GetTestAccessor();
-            using FormProcess process = accessor.CreateFormProcess("origin", module.GetSelectedBranch(), module.GetSelectedBranch());
-            process.Show();
-            DateTime timeout = DateTime.UtcNow.AddSeconds(30);
-            while (!process.Ok.IsEnabled && DateTime.UtcNow < timeout)
+            FormProcess? observed = null;
+            bool completed = false;
+            using IDisposable opened = Window.WindowOpenedEvent.AddClassHandler<Window>((window, _) =>
             {
-                Dispatcher.UIThread.RunJobs();
-                Thread.Sleep(25);
-            }
+                if (window is FormProcess process)
+                {
+                    observed = process;
+                }
+            });
+            DateTime timeout = DateTime.UtcNow.AddSeconds(30);
+            using IDisposable closeProcess = DispatcherTimer.Run(() =>
+            {
+                if (observed is not { IsVisible: true } process)
+                {
+                    return true;
+                }
 
-            process.Ok.IsEnabled.Should().BeTrue("the conflicting pull process should finish");
-            process.ErrorOccurred().Should().BeTrue();
-            process.Close();
+                if (process.GetOkButton().IsEnabled)
+                {
+                    completed = true;
+                    process.GetOkButton().RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                }
+                else if (DateTime.UtcNow >= timeout)
+                {
+                    process.GetAbortButton().RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                }
+
+                return true;
+            }, TimeSpan.FromMilliseconds(25));
+
+            form.PullChanges(form).Should().Be(WinFormsShims.DialogResult.OK);
+            completed.Should().BeTrue("the conflicting pull process should finish");
+            form.ErrorOccurred.Should().BeTrue();
             module.InTheMiddleOfConflictedMerge().Should().BeTrue(
                 "the pull should fail because of the expected content conflict, but its output was:{0}{1}",
                 Environment.NewLine,
-                process.GetOutputString());
-            accessor.CheckMergeConflictsOnError(form).Should().BeTrue();
+                observed?.GetOutputString());
+            scripts.Events.Should().Equal(ScriptEvent.BeforePull, ScriptEvent.BeforeFetch, ScriptEvent.AfterFetch, ScriptEvent.AfterPull);
             confirmationPresented.Should().BeTrue("the failed pull should offer the shared conflict-resolution flow");
         }
         finally
         {
-            GitUI.MessageBoxes.TestAccessor.TaskDialogPresenter = TaskDialog.ShowDialog;
+            MessageBoxTestSupport.TaskDialogPresenter = TaskDialog.ShowDialog;
             form.Close();
         }
     }

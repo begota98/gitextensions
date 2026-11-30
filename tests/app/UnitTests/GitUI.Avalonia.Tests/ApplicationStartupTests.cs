@@ -2,6 +2,7 @@
 using Avalonia.Headless.NUnit;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
+using CommonTestUtils;
 using GitCommands;
 using GitExtensions;
 using GitUI.Compat;
@@ -14,6 +15,10 @@ namespace GitExtensionsTests;
 [NonParallelizable]
 public sealed class ApplicationStartupTests
 {
+    internal static Func<string[], string?> GetWorkingDir { get; } =
+        typeof(Program).GetMethod("GetWorkingDir", System.Reflection.BindingFlags.NonPublic | System.Reflection.BindingFlags.Static)!
+            .CreateDelegate<Func<string[], string?>>();
+
     [Test]
     public void Entry_point_should_supply_the_original_STA_apartment_for_the_Windows_clipboard()
     {
@@ -33,6 +38,62 @@ public sealed class ApplicationStartupTests
         bool expected)
     {
         Program.ShouldUseWayland(isLinux, waylandDisplay).Should().Be(expected);
+    }
+
+    [Test]
+    public void GetWorkingDir_should_resolve_compare_from_the_current_directory()
+    {
+        using GitModuleTestHelper current = new("compare-current");
+        using GitModuleTestHelper other = new("compare-argument");
+        string previousDirectory = Environment.CurrentDirectory;
+        try
+        {
+            Environment.CurrentDirectory = current.Module.WorkingDir;
+
+            string? workingDir = GetWorkingDir(["ge", "compare", other.Module.WorkingDir, "HEAD"]);
+
+            workingDir.Should().NotBeNull();
+            Path.TrimEndingDirectorySeparator(Path.GetFullPath(workingDir!))
+                .Should().Be(Path.TrimEndingDirectorySeparator(Path.GetFullPath(current.Module.WorkingDir)));
+        }
+        finally
+        {
+            Environment.CurrentDirectory = previousDirectory;
+        }
+    }
+
+    [Test]
+    public void GetWorkingDir_should_apply_the_trailing_quote_workaround_only_on_windows()
+    {
+        bool windows = OperatingSystem.IsWindows();
+        using GitModuleTestHelper repository = new(windows ? "quoted-argument" : "quoted-argument\"");
+        string workingDirectory = Path.TrimEndingDirectorySeparator(repository.Module.WorkingDir);
+        string argument = windows ? workingDirectory + '"' : workingDirectory;
+
+        string? resolved = GetWorkingDir(["ge", "browse", argument]);
+        resolved.Should().NotBeNull();
+        Path.TrimEndingDirectorySeparator(resolved!).Should().Be(workingDirectory);
+    }
+
+    [Platform("Linux")]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void GetWorkingDir_should_preserve_a_literal_repository_path_with_trailing_whitespace(bool restoreRecent)
+    {
+        using GitModuleTestHelper root = new("startup-path-root");
+        root.Module.GitExecutable.RunCommand("init --quiet candidate").Should().BeTrue();
+        root.Module.GitExecutable.RunCommand("init --quiet \"candidate \"").Should().BeTrue();
+        string literal = Path.Combine(root.Module.WorkingDir, "candidate ");
+        Directory.Exists(Path.Combine(literal, ".git")).Should().BeTrue();
+        using AppSettingsTestScope settings = new();
+        AppSettings.StartWithRecentWorkingDir = true;
+        AppSettings.RecentWorkingDir = literal;
+
+        string? resolved = GetWorkingDir(restoreRecent ? ["ge"] : ["ge", "browse", literal]);
+
+        resolved.Should().NotBeNull();
+        Path.TrimEndingDirectorySeparator(resolved!).Should().Be(literal);
+        Path.EndsInDirectorySeparator(resolved!).Should().BeTrue();
     }
 
     [Test]
@@ -58,9 +119,9 @@ public sealed class ApplicationStartupTests
     public void Dispatcher_should_keep_the_window_usable_after_the_user_ignores_a_UI_exception()
     {
         const string failure = "Recoverable dispatcher failure";
-        Func<WinFormsShims.IWin32Window?, TaskDialogPage, TaskDialogButton> previousPresenter = UIReporter.TestAccessor.TaskDialogPresenter;
+        Func<WinFormsShims.IWin32Window?, TaskDialogPage, TaskDialogButton> previousPresenter = GitExtensionsTests.BugReportTestSupport.TaskDialogPresenter;
         int reports = 0;
-        UIReporter.TestAccessor.TaskDialogPresenter = (_, page) =>
+        GitExtensionsTests.BugReportTestSupport.TaskDialogPresenter = (_, page) =>
         {
             reports++;
             page.Heading.Should().Be(failure);
@@ -90,7 +151,7 @@ public sealed class ApplicationStartupTests
         finally
         {
             window.Close();
-            UIReporter.TestAccessor.TaskDialogPresenter = previousPresenter;
+            GitExtensionsTests.BugReportTestSupport.TaskDialogPresenter = previousPresenter;
         }
     }
 

@@ -47,6 +47,8 @@ public sealed partial class FormAddSubmodule : GitModuleForm
         Browse.Click += BrowseClick;
         Add.Click += AddClick;
         Directory.SelectionChanged += DirectorySelectedIndexChanged;
+
+        // The native ComboBox raises a property change when the editable text changes.
         Directory.PropertyChanged += (sender, args) =>
         {
             if (args.Property == ComboBox.TextProperty)
@@ -91,8 +93,12 @@ public sealed partial class FormAddSubmodule : GitModuleForm
         using (WaitCursorScope.Enter())
         {
             ArgumentString command = Commands.AddSubmodule(directory, localPath, GetBranchText(), chkForce.IsChecked == true);
-            FormProcess.ShowDialog(this, UICommands, arguments: command, Module.WorkingDir, input: null, useDialogSettings: true);
-            Close();
+
+            // A rejected Git command leaves both entered paths available to retry.
+            if (FormProcess.ShowDialog(this, UICommands, arguments: command, Module.WorkingDir, input: null, useDialogSettings: true))
+            {
+                Close();
+            }
         }
     }
 
@@ -143,14 +149,8 @@ public sealed partial class FormAddSubmodule : GitModuleForm
                     .ToImmutableList();
     }
 
-    internal TestAccessor GetTestAccessor() => new(this);
-
-    internal readonly struct TestAccessor(FormAddSubmodule form)
+    internal readonly struct TestAccessor
     {
-        public ComboBox Directory => form.Directory;
-        public TextBox LocalPath => form.LocalPath;
-        public ComboBox Branch => form.Branch;
-
         public static IEnumerable<string> LoadRemoteRepoBranches(IExecutable gitExecutable, string url)
             => FormAddSubmodule.LoadRemoteRepoBranches(gitExecutable, url);
     }

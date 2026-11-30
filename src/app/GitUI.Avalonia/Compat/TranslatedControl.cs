@@ -1,5 +1,5 @@
 using Avalonia.Controls;
-using GitCommands;
+using Avalonia.Interactivity;
 using GitExtensions.Extensibility.Translations;
 using GitUI.Compat;
 
@@ -10,8 +10,49 @@ namespace ResourceManager;
 /// </summary>
 public class TranslatedControl : UserControl, ITranslate
 {
+    private readonly GitExtensionsControlInitialiser _initialiser;
+    private bool _runtimeLoadRaised;
+    private bool _disposed;
+
+    // Compiled AXAML preview constructs this root from another assembly.
+    public TranslatedControl()
+    {
+        _initialiser = new GitExtensionsControlInitialiser(this);
+    }
+
+    protected bool IsDesignMode => _initialiser.IsDesignMode;
+
     protected virtual void OnRuntimeLoad()
     {
+        // Several twins prepare their native content at an earlier attachment or command-source boundary.
+        _runtimeLoadRaised = true;
+    }
+
+    // Avalonia raises Loaded after layout. Keep the source Load callback after the native event subscribers.
+    protected override void OnLoaded(RoutedEventArgs e)
+    {
+        base.OnLoaded(e);
+        if (IsLoaded && !_runtimeLoadRaised && !IsDesignMode && IsRuntimeLoadReady)
+        {
+            OnLoad(e);
+        }
+    }
+
+    protected override void OnUnloaded(RoutedEventArgs e)
+    {
+        _runtimeLoadRaised = false;
+        base.OnUnloaded(e);
+    }
+
+    protected virtual bool IsRuntimeLoadReady => true;
+
+    protected virtual void OnLoad(EventArgs e)
+    {
+        if (!IsDesignMode)
+        {
+            _runtimeLoadRaised = true;
+            OnRuntimeLoad();
+        }
     }
 
     /// <summary>Performs post-initialisation tasks such as translation.</summary>
@@ -24,13 +65,17 @@ public class TranslatedControl : UserControl, ITranslate
     // the WinForms type and field names, so the existing language files apply unchanged.
     protected void InitializeComplete()
     {
-        Translator.Translate(this, AppSettings.CurrentTranslation);
-        AvaloniaTranslationUtils.RemoveTextBlockMnemonicMarkers(this);
-        InputAccessibility.Apply(this);
+        _initialiser.InitializeComplete();
     }
 
     void IDisposable.Dispose()
     {
+        if (_disposed)
+        {
+            return;
+        }
+
+        _disposed = true;
         Dispose(disposing: true);
         GC.SuppressFinalize(this);
     }

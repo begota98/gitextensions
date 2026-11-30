@@ -396,13 +396,13 @@ public sealed partial class ParityScreenshotTests
             TextValues = new Dictionary<string, string> { [editor.Name] = "Parity body" },
             States = [new CaptureStatePlan { Id = "normal", Kind = CaptureStateKind.Normal }],
         };
-        TextBox textBox = editor.GetTestAccessor().TextBox;
+        TextBox textBox = editor.GetSpellTestAccessor().TextBox;
         object? content = editor.Content;
 
         ApplyTextValues(editor, component);
 
         editor.Text.Should().Be("Parity body");
-        editor.GetTestAccessor().TextBox.Should().BeSameAs(textBox);
+        editor.GetSpellTestAccessor().TextBox.Should().BeSameAs(textBox);
         editor.Content.Should().BeSameAs(content);
     }
 
@@ -1078,7 +1078,7 @@ public sealed partial class ParityScreenshotTests
             };
             using (AvaloniaControlStateDriver.Apply(hostedEditorWindow, hostedFocusState))
             {
-                hostedEditor.GetTestAccessor().TextBox.IsFocused.Should().BeTrue();
+                hostedEditor.GetSpellTestAccessor().TextBox.IsFocused.Should().BeTrue();
             }
 
             CaptureStatePlan hostedTextBoxFocusState = new()
@@ -1089,7 +1089,7 @@ public sealed partial class ParityScreenshotTests
             };
             using (AvaloniaControlStateDriver.Apply(hostedEditorWindow, hostedTextBoxFocusState))
             {
-                hostedEditor.GetTestAccessor().TextBox.IsFocused.Should().BeTrue();
+                hostedEditor.GetSpellTestAccessor().TextBox.IsFocused.Should().BeTrue();
             }
         }
         finally
@@ -1580,7 +1580,7 @@ public sealed partial class ParityScreenshotTests
                 }
 
                 // parity-scaffolding: Apply the real opening contract after the paired selection has settled.
-                fileStatusList.GetTestAccessor().UpdateContextMenu().Should().BeFalse();
+                fileStatusList.UpdateContextMenu().Should().BeFalse();
             }
 
             Control? defaultFocusedControl = GetStandaloneDefaultFocusedControl(view);
@@ -1628,8 +1628,8 @@ public sealed partial class ParityScreenshotTests
                         + $"displayed revision={capturedBrowse.revisionDiff.DisplayedRevision?.ObjectId}, "
                         + $"selected revision={capturedBrowse.RevisionGrid.SelectedRevision?.ObjectId}, "
                         + $"items={capturedBrowse.revisionDiff.FileStatusList.AllItemsCount}, "
-                        + $"viewer mode={capturedBrowse.revisionDiff.FileViewer.GetTestAccessor().ViewMode}, "
-                        + $"preview link={capturedBrowse.revisionDiff.FileViewer.GetTestAccessor().ShowPreviewLink.IsVisible}, "
+                        + $"viewer mode={capturedBrowse.revisionDiff.FileViewer.GetAvaloniaTestAccessor().ViewMode}, "
+                        + $"preview link={capturedBrowse.revisionDiff.FileViewer.GetAvaloniaTestAccessor().ShowPreviewLink.IsVisible}, "
                         + $"first id={capturedBrowse.revisionDiff.FileStatusList.SelectedFileStatusItem?.FirstRevision?.ObjectId}, "
                         + $"second id={capturedBrowse.revisionDiff.FileStatusList.SelectedFileStatusItem?.SecondRevision.ObjectId}");
                 }
@@ -1988,7 +1988,7 @@ public sealed partial class ParityScreenshotTests
     private static Control? GetStandaloneDefaultFocusedControl(Control view)
         => view switch
         {
-            EditNetSpell editNetSpell => editNetSpell.GetTestAccessor().TextBox,
+            EditNetSpell editNetSpell => editNetSpell.GetSpellTestAccessor().TextBox,
             BlameViewerSettingsPage => view.FindControl<Control>("cbIgnoreWhitespace"),
             CommitDialogSettingsPage => view.FindControl<Control>("chkAutocomplete"),
             FormBrowseRepoSettingsPage => view.FindControl<Control>("cboTerminal"),

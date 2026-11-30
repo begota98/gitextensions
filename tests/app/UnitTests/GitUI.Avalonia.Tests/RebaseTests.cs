@@ -16,11 +16,13 @@ using GitExtensions.Extensibility.Translations;
 using GitExtUtils;
 using GitUI;
 using GitUI.CommandsDialogs;
+using GitUI.CommandsDialogs.BrowseDialog;
 using GitUI.HelperDialogs;
 using GitUI.UserControls;
 using GitUIPluginInterfaces;
 using Microsoft.VisualStudio.Threading;
 using NSubstitute;
+using WinFormsShims = GitExtensions.Shims.WinForms;
 
 namespace GitExtensionsTests;
 
@@ -77,6 +79,20 @@ public sealed class RebaseTests
         AppSettings.RevisionGraphShowArtificialCommits = _revisionGraphShowArtificialCommits;
         _serviceContainer.Dispose();
         TestDirectory.Delete(_workingDirectory);
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void FormRebase_should_use_the_advanced_options_setting_during_initialization(bool showAdvanced)
+    {
+        AppSettings.AlwaysShowAdvOpt = showAdvanced;
+        (IGitUICommands commands, _) = CreateCommands("main", "feature");
+        using FormRebase form = new(commands, defaultBranch: "main");
+
+        form.FindControl<Control>("flpnlOptionsPanelTop")!.IsVisible.Should().Be(showAdvanced);
+        form.FindControl<Control>("flpnlOptionsPanelBottom")!.IsVisible.Should().Be(showAdvanced);
+        form.FindControl<Control>("llblShowOptions")!.IsVisible.Should().Be(!showAdvanced);
     }
 
     [AvaloniaTest]
@@ -295,6 +311,117 @@ public sealed class RebaseTests
     }
 
     [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task FormRebase_should_use_the_selected_ref_when_a_branch_and_tag_share_a_name(bool selectTag)
+    {
+        AppSettings.CloseProcessDialog = true;
+        GitModule module = CreateDivergedRepository(out ObjectId mainId, out ObjectId featureId);
+        module.SetSetting("core.editor", "true");
+        module.GitExecutable.GetOutput("var GIT_EDITOR").Trim().Should().Be("true");
+        module.GitExecutable.RunCommand("tag main HEAD~").Should().BeTrue();
+        using FormRebase form = new(new GitUICommands(_serviceContainer, module), defaultBranch: null);
+        form.Show();
+
+        string selectedName = selectTag ? "refs/tags/main" : "refs/heads/main";
+        IGitRef selected = ((IEnumerable<IGitRef>)form.cboBranches.ItemsSource!).Single(gitRef => gitRef.CompleteName == selectedName);
+        form.cboBranches.SelectedItem = selected;
+        await WaitUntilAsync(() => ReferenceEquals(form.cboBranches.SelectedItem, selected));
+        form.btnRebase.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        await WaitUntilAsync(() => !form.IsVisible);
+
+        module.GetSelectedBranch().Should().Be("feature");
+        ObjectId currentHead = module.GetCurrentCheckout();
+        if (selectTag)
+        {
+            currentHead.Should().Be(featureId);
+        }
+        else
+        {
+            currentHead.Should().NotBe(featureId);
+            module.GetRevision(currentHead, shortFormat: true, loadRefs: false).FirstParentId.Should().Be(mainId);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task FormRebase_should_keep_the_dialog_open_after_a_rejected_command()
+    {
+        AppSettings.CloseProcessDialog = true;
+        GitModule module = CreateDivergedRepository(out ObjectId mainId, out ObjectId featureId);
+        module.SetSetting("core.editor", "true");
+        module.GitExecutable.GetOutput("var GIT_EDITOR").Trim().Should().Be("true");
+        using FormRebase form = new(new GitUICommands(_serviceContainer, module), "deleted-target");
+        FormProcess? rejectedProcess = null;
+        using IDisposable opened = Window.WindowOpenedEvent.AddClassHandler<Window>((window, _) =>
+        {
+            if (window is FormProcess process && rejectedProcess is null)
+            {
+                rejectedProcess = process;
+                Button ok = process.FindControl<Button>("Ok")!;
+                ok.PropertyChanged += (_, e) =>
+                {
+                    if (e.Property == Button.IsEnabledProperty && ok.IsEnabled && process.ErrorOccurred())
+                    {
+                        Dispatcher.UIThread.Post(process.Close);
+                    }
+                };
+                if (ok.IsEnabled && process.ErrorOccurred())
+                {
+                    Dispatcher.UIThread.Post(process.Close);
+                }
+            }
+        });
+
+        form.Show();
+        await WaitUntilAsync(() => form.cboBranches.Text == "deleted-target");
+        form.btnRebase.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+        rejectedProcess.Should().NotBeNull();
+        rejectedProcess!.ErrorOccurred().Should().BeTrue();
+        rejectedProcess.GetOutputString().Should().Contain("deleted-target");
+        module.GetCurrentCheckout().Should().Be(featureId);
+        form.IsVisible.Should().BeTrue();
+        form.cboBranches.Text.Should().Be("deleted-target");
+
+        form.cboBranches.Text = "main";
+        form.btnRebase.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        await WaitUntilAsync(() => !form.IsVisible);
+
+        module.GetRevision(module.GetCurrentCheckout(), shortFormat: true, loadRefs: false).FirstParentId.Should().Be(mainId);
+    }
+
+    [AvaloniaTest]
+    public async Task FormRebase_should_update_the_selected_range_branch_and_keep_it_checked_out()
+    {
+        AppSettings.CloseProcessDialog = true;
+        GitModule module = CreateDivergedRepository(out ObjectId mainId, out ObjectId featureId);
+        module.SetSetting("core.editor", "true");
+        module.GitExecutable.GetOutput("var GIT_EDITOR").Trim().Should().Be("true");
+        ObjectId firstParent = module.GetRevision(featureId, shortFormat: true, loadRefs: false).FirstParentId;
+        module.GitExecutable.RunCommand("switch main").Should().BeTrue();
+        using FormRebase form = new(
+            new GitUICommands(_serviceContainer, module),
+            from: firstParent.ToString(),
+            to: null,
+            defaultBranch: "main",
+            startRebaseImmediately: false);
+        form.Show();
+        await WaitUntilAsync(() => form.cboBranches.Text == "main");
+
+        IGitRef feature = ((IEnumerable<IGitRef>)form.cboTo.ItemsSource!).Single(gitRef => gitRef.CompleteName == "refs/heads/feature");
+        form.cboTo.SelectedItem = feature;
+        await WaitUntilAsync(() => ReferenceEquals(form.cboTo.SelectedItem, feature));
+        form.btnRebase.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+        await WaitUntilAsync(() => !form.IsVisible);
+
+        module.GetSelectedBranch().Should().Be("feature");
+        ObjectId updatedFeature = module.RevParse("refs/heads/feature");
+        updatedFeature.Should().Be(module.GetCurrentCheckout()).And.NotBe(featureId);
+        module.GetRevision(updatedFeature, shortFormat: true, loadRefs: false).FirstParentId.Should().Be(mainId);
+        module.RevParse("refs/heads/main").Should().Be(mainId);
+    }
+
+    [AvaloniaTest]
     public async Task FormRebase_should_run_a_real_interactive_rebase()
     {
         AppSettings.CloseProcessDialog = true;
@@ -454,6 +581,53 @@ public sealed class RebaseTests
         }
     }
 
+#if DEBUG
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void PatchGrid_should_diagnose_a_changed_patch_count_outside_rebase_management(bool isManagingRebase)
+    {
+        GitModule module = CreateLinearRepository(out _, out ObjectId applyingId, out ObjectId todoId);
+        string rebaseDirectory = Path.Combine(_workingDirectory, ".git", "rebase-merge");
+        Directory.CreateDirectory(rebaseDirectory);
+        string todoFile = Path.Combine(rebaseDirectory, "git-rebase-todo");
+        File.WriteAllText(todoFile, $"pick {applyingId} applying{Environment.NewLine}");
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(commands);
+        PatchGrid grid = new() { UICommandsSource = source, IsManagingRebase = isManagingRebase };
+        Window window = new() { Content = grid };
+        window.Show();
+        const string failFast = "GITEXTENSIONS_DEBUG_FAIL_FAST";
+        string? previous = Environment.GetEnvironmentVariable(failFast);
+        try
+        {
+            grid.PatchFiles.Should().ContainSingle();
+            File.AppendAllText(todoFile, $"pick {todoId} todo{Environment.NewLine}");
+            Environment.SetEnvironmentVariable(failFast, "1");
+
+            if (isManagingRebase)
+            {
+                grid.RefreshGrid();
+                grid.PatchFiles.Should().HaveCount(2);
+            }
+            else
+            {
+                Action refresh = grid.RefreshGrid;
+                refresh.Should().Throw<InvalidOperationException>().WithMessage(
+                    "PatchGrid: RefreshGrid: PatchFiles count 1 is different from updatedPatches count 2. This should not happen.");
+                grid.PatchFiles.Should().ContainSingle();
+            }
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(failFast, previous);
+            window.Close();
+        }
+    }
+#endif
+
     [AvaloniaTest]
     public async Task FormRebase_should_display_a_real_interactive_conflict()
     {
@@ -493,6 +667,87 @@ public sealed class RebaseTests
     }
 
     [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task FormRebase_should_mark_a_patch_skipped_only_after_Git_advances(bool anotherConflict)
+    {
+        AppSettings.CloseProcessDialog = true;
+        GitModule module = CreateConflictingRepository(secondConflict: anotherConflict);
+        module.SetSetting("core.hooksPath", Path.Combine(_workingDirectory, "unused-hooks"));
+        module.SetSetting("core.editor", "true");
+        module.GitExecutable.Execute("rebase -i main", throwOnErrorExit: false).ExitCode.Should().NotBe(0);
+        module.InTheMiddleOfRebase().Should().BeTrue();
+        ObjectId originalPatch = module.RevParse("REBASE_HEAD");
+        string indexLock = Path.Combine(_workingDirectory, ".git", "index.lock");
+
+        using FormRebase form = new(new GitUICommands(_serviceContainer, module), defaultBranch: null);
+        List<FormProcess> errors = [];
+        using IDisposable opened = Window.WindowOpenedEvent.AddClassHandler<FormProcess>((process, _) =>
+        {
+            Button ok = process.FindControl<Button>("Ok")!;
+            ok.PropertyChanged += (_, e) =>
+            {
+                if (e.Property == Button.IsEnabledProperty && ok.IsEnabled && process.ErrorOccurred())
+                {
+                    errors.Add(process);
+                    Dispatcher.UIThread.Post(process.Close);
+                }
+            };
+            if (ok.IsEnabled && process.ErrorOccurred())
+            {
+                errors.Add(process);
+                Dispatcher.UIThread.Post(process.Close);
+            }
+        });
+        try
+        {
+            form.Show();
+            await WaitUntilAsync(() => form.btnSkip.IsEffectivelyVisible && form.PatchGrid.PatchFiles?.Count == 2);
+            form.PatchGrid.PatchFiles!.Should().ContainSingle(patch => patch.IsNext && patch.ObjectId == originalPatch);
+
+            File.WriteAllText(indexLock, string.Empty);
+            form.btnSkip.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            errors.Should().ContainSingle();
+            errors[0].GetOutputString().Should().Contain("index.lock");
+            module.RevParse("REBASE_HEAD").Should().Be(originalPatch);
+            form.IsVisible.Should().BeTrue();
+            form.PatchGrid.PatchFiles!.Should().ContainSingle(patch =>
+                patch.IsNext && patch.ObjectId == originalPatch && !patch.IsSkipped);
+
+            File.Delete(indexLock);
+            form.btnSkip.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            if (anotherConflict)
+            {
+                errors.Should().HaveCount(2);
+                module.InTheMiddleOfRebase().Should().BeTrue();
+                ObjectId nextPatch = module.RevParse("REBASE_HEAD");
+                nextPatch.Should().NotBe(originalPatch);
+                form.PatchGrid.PatchFiles!.Should().ContainSingle(patch =>
+                    patch.ObjectId == originalPatch && patch.IsSkipped && !patch.IsNext);
+                form.PatchGrid.PatchFiles!.Should().ContainSingle(patch =>
+                    patch.ObjectId == nextPatch && patch.IsNext && !patch.IsSkipped);
+            }
+            else
+            {
+                errors.Should().ContainSingle();
+                await WaitUntilAsync(() => !form.IsVisible);
+                module.InTheMiddleOfRebase().Should().BeFalse();
+                File.ReadAllText(Path.Combine(_workingDirectory, "after.txt")).Trim().Should().Be("after");
+            }
+        }
+        finally
+        {
+            File.Delete(indexLock);
+            form.Close();
+            if (module.InTheMiddleOfRebase())
+            {
+                module.GitExecutable.RunCommand("rebase --abort");
+            }
+        }
+    }
+
+    [AvaloniaTest]
     public async Task FormChooseCommit_should_preselect_a_real_revision()
     {
         AppSettings.RevisionGraphShowArtificialCommits = true;
@@ -514,6 +769,56 @@ public sealed class RebaseTests
         finally
         {
             form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task FormChooseCommit_should_open_the_existing_go_to_commit_dialog()
+    {
+        GitModule module = CreateLinearRepository(out _, out ObjectId selectedId, out _);
+        GitUICommands commands = new(_serviceContainer, module);
+        FormChooseCommit form = new(commands, selectedId.ToString(), showCurrentBranchOnly: true);
+        FormGoToCommit? opened = null;
+        using IDisposable observer = Window.WindowOpenedEvent.AddClassHandler<FormGoToCommit>((dialog, _) =>
+        {
+            opened = dialog;
+            Dispatcher.UIThread.Post(() => dialog.Close());
+        });
+        WinFormsShims.IClipboard? previousClipboard = GetInstalledClipboard();
+        WinFormsShims.IClipboard clipboard = Substitute.For<WinFormsShims.IClipboard>();
+        clipboard.GetText().Returns(string.Empty);
+        WinFormsShims.ShimHost.Clipboard = clipboard;
+        form.Show();
+        try
+        {
+            await WaitUntilAsync(() => form.SelectedRevision?.ObjectId == selectedId);
+            if (form.FindControl<TextBox>("txtGotoCommit") is { } inlineCommit)
+            {
+                inlineCommit.Text = selectedId.ToString();
+            }
+
+            Button go = form.FindControl<Button>("buttonGotoCommit")!;
+            go.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, go));
+
+            opened.Should().NotBeNull();
+            form.SelectedRevision!.ObjectId.Should().Be(selectedId, "canceling the source chooser preserves selection");
+        }
+        finally
+        {
+            form.Close();
+            WinFormsShims.ShimHost.Clipboard = previousClipboard!;
+        }
+
+        static WinFormsShims.IClipboard? GetInstalledClipboard()
+        {
+            try
+            {
+                return WinFormsShims.ShimHost.Clipboard;
+            }
+            catch (InvalidOperationException)
+            {
+                return null;
+            }
         }
     }
 
@@ -684,7 +989,7 @@ public sealed class RebaseTests
         }
     }
 
-    private GitModule CreateConflictingRepository()
+    private GitModule CreateConflictingRepository(bool secondConflict = false)
     {
         GitModule module = new(_serviceContainer.GetRequiredService<IGitExecutorProvider>(), _workingDirectory);
         module.GitExecutable.RunCommand(new GitArgumentBuilder("init") { "--quiet" });
@@ -703,8 +1008,9 @@ public sealed class RebaseTests
         module.GitExecutable.RunCommand(new GitArgumentBuilder("checkout") { "--quiet", "feature" });
         File.WriteAllText(Path.Combine(_workingDirectory, "conflict.txt"), "feature\n");
         Commit("feature conflict", "conflict.txt");
-        File.WriteAllText(Path.Combine(_workingDirectory, "after.txt"), "after\n");
-        Commit("feature after", "after.txt");
+        string secondFile = secondConflict ? "conflict.txt" : "after.txt";
+        File.WriteAllText(Path.Combine(_workingDirectory, secondFile), "after\n");
+        Commit("feature after", secondFile);
         return module;
 
         void Commit(string message, string file)

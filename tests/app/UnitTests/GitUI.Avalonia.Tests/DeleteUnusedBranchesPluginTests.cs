@@ -1,8 +1,10 @@
 using System.ComponentModel.Design;
+using System.Runtime.CompilerServices;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless.NUnit;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using GitCommands;
 using GitCommands.Git;
 using GitCommands.Git.Extensions;
@@ -73,7 +75,9 @@ public sealed class DeleteUnusedBranchesPluginTests
         form.MinWidth.Should().Be(600);
         form.MinHeight.Should().Be(400);
         form.FindControl<ListBox>("BranchesGrid").Should().NotBeNull();
-        form.FindControl<CheckBox>("_NO_TRANSLATE_deleteDataGridViewCheckBoxColumn").Should().NotBeNull();
+        Border deleteColumn = form.FindControl<Border>("_NO_TRANSLATE_deleteDataGridViewCheckBoxColumn")!;
+        deleteColumn.Child.Should().BeSameAs(form.FindControl<CheckBox>("checkBoxHeaderCell"));
+        form.FindControl<Grid>("tableLayoutPanel1").Should().NotBeNull();
         form.FindControl<Button>("RefreshBtn")!.Height.Should().Be(25);
         form.FindControl<Button>("Delete")!.Width.Should().Be(75);
         form.FindControl<Button>("Cancel")!.Width.Should().Be(75);
@@ -123,7 +127,8 @@ public sealed class DeleteUnusedBranchesPluginTests
             regexFilter: "^(zeta|alpha)$",
             regexCaseInsensitiveFlag: false,
             regexInvertedFlag: false,
-            includeUnmergedBranchesFlag: false);
+            includeUnmergedBranchesFlag: false,
+            includeSessionRefsFlag: false);
         StubMessageBoxHost messageBoxHost = new();
         WinFormsShims.IMessageBoxHost? originalMessageBoxHost = TryGetMessageBoxHost();
         WinFormsShims.ShimHost.MessageBoxHost = messageBoxHost;
@@ -131,23 +136,24 @@ public sealed class DeleteUnusedBranchesPluginTests
         try
         {
             using DeleteUnusedBranchesForm form = new(settings, module, commands, plugin);
-            DeleteUnusedBranchesForm.TestAccessor accessor = form.GetTestAccessor();
-            accessor.LoadSettings();
+            ListBox branchesGrid = form.FindControl<ListBox>("BranchesGrid")!;
+            TextBlock status = form.FindControl<TextBlock>("lblStatus")!;
+            LoadSettings(form);
 
-            await accessor.RefreshObsoleteBranchesAsync();
+            await RefreshObsoleteBranchesAsync(form);
 
-            accessor.Branches.Select(branch => branch.Name).Should().BeEquivalentTo("alpha", "zeta");
-            accessor.Branches.Should().OnlyContain(branch => branch.Delete);
-            accessor.Status.Text.Should().Be("2/2 branches selected.");
+            branchesGrid.Items.Cast<Branch>().Select(branch => branch.Name).Should().BeEquivalentTo("alpha", "zeta");
+            branchesGrid.Items.Cast<Branch>().Should().OnlyContain(branch => branch.Delete);
+            status.Text.Should().Be("2/2 branches selected.");
 
-            accessor.SortByName();
-            accessor.BranchesGrid.ItemsSource!.Cast<Branch>().Select(branch => branch.Name)
+            SortBy(form, nameof(Branch.Name));
+            branchesGrid.Items.Cast<Branch>().Select(branch => branch.Name)
                 .Should().ContainInOrder("alpha", "zeta");
-            accessor.SortByName();
-            accessor.BranchesGrid.ItemsSource!.Cast<Branch>().Select(branch => branch.Name)
+            SortBy(form, nameof(Branch.Name));
+            branchesGrid.Items.Cast<Branch>().Select(branch => branch.Name)
                 .Should().ContainInOrder("zeta", "alpha");
 
-            await accessor.DeleteSelectedBranchesAsync();
+            await DeleteSelectedBranchesAsync(form);
 
             module.GitExecutable.GetOutput(new GitArgumentBuilder("branch") { "--list", "alpha", "zeta" })
                 .Should().BeNullOrWhiteSpace();
@@ -160,6 +166,460 @@ public sealed class DeleteUnusedBranchesPluginTests
             WinFormsShims.ShimHost.MessageBoxHost = originalMessageBoxHost ?? new StubMessageBoxHost();
         }
     }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Branch_scan_should_show_the_selected_branch_metadata_when_a_tag_has_the_same_name(bool remote)
+    {
+        GitModule module = CreateRepository();
+        ObjectId tagCommit = module.GetCurrentCheckout();
+        module.GitExecutable.RunCommand("commit --quiet --allow-empty -m branch-metadata").Should().BeTrue();
+        string branchName = remote ? "origin/alpha" : "alpha";
+        string fullBranchName = remote ? "refs/remotes/origin/alpha" : "refs/heads/alpha";
+        if (remote)
+        {
+            module.GitExecutable.RunCommand(new GitArgumentBuilder("remote") { "add", "origin", _workingDirectory }).Should().BeTrue();
+        }
+
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("update-ref") { fullBranchName, "HEAD" }).Should().BeTrue();
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("tag") { branchName, tagCommit }).Should().BeTrue();
+
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        DeleteUnusedBranchesFormSettings settings = new(
+            daysOlderThan: 0,
+            mergedInBranch: "HEAD",
+            removeDeleteRemoteBranchesFromFlag: remote,
+            remoteName: "origin",
+            userRegexToFilterBranchesFlag: true,
+            regexFilter: $"^{branchName}$",
+            regexCaseInsensitiveFlag: false,
+            regexInvertedFlag: false,
+            includeUnmergedBranchesFlag: false,
+            includeSessionRefsFlag: false);
+        using DeleteUnusedBranchesForm form = new(settings, module, commands, Substitute.For<IGitPlugin>());
+        LoadSettings(form);
+
+        await RefreshObsoleteBranchesAsync(form);
+
+        Branch branch = form.FindControl<ListBox>("BranchesGrid")!.Items.OfType<Branch>().Should().ContainSingle().Subject;
+        branch.Name.Should().Be(branchName);
+        branch.Message.Should().Be("branch-metadata");
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Remote_branch_search_should_omit_tracking_refs_owned_by_overlapping_remote_names(bool overlapping)
+    {
+        GitModule module = CreateRepository();
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("remote") { "add", "team/review", _workingDirectory.Quote() }).Should().BeTrue();
+        if (overlapping)
+        {
+            module.SetSetting("remote.team.url", _workingDirectory);
+            module.SetSetting("remote.team.fetch", "+refs/heads/*:refs/remotes/team/*");
+        }
+
+        module.GitExecutable.RunCommand("update-ref refs/remotes/team/review/topic HEAD").Should().BeTrue();
+        module.GitExecutable.RunCommand("update-ref refs/remotes/team/unique HEAD").Should().BeTrue();
+
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        DeleteUnusedBranchesFormSettings settings = new(
+            daysOlderThan: 0,
+            mergedInBranch: "HEAD",
+            removeDeleteRemoteBranchesFromFlag: true,
+            remoteName: overlapping ? "team" : "team/review",
+            userRegexToFilterBranchesFlag: false,
+            regexFilter: string.Empty,
+            regexCaseInsensitiveFlag: false,
+            regexInvertedFlag: false,
+            includeUnmergedBranchesFlag: false,
+            includeSessionRefsFlag: false);
+        using DeleteUnusedBranchesForm form = new(settings, module, commands, Substitute.For<IGitPlugin>());
+        LoadSettings(form);
+
+        await RefreshObsoleteBranchesAsync(form);
+
+        form.FindControl<ListBox>("BranchesGrid")!.Items.OfType<Branch>()
+            .Select(branch => branch.Name).Should().Equal(overlapping ? "team/unique" : "team/review/topic");
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Deleting_a_remote_branch_should_leave_a_tag_with_the_same_name(bool branchExists)
+    {
+        GitModule module = CreateRepository();
+        string remotePath = Path.Combine(_workingDirectory, "remote.git");
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("init") { "--quiet", "--bare", remotePath.Quote() }).Should().BeTrue();
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("remote") { "add", "origin", remotePath.Quote() }).Should().BeTrue();
+        module.GitExecutable.RunCommand("push origin HEAD:refs/tags/alpha").Should().BeTrue();
+        if (branchExists)
+        {
+            module.GitExecutable.RunCommand("push origin HEAD:refs/heads/alpha").Should().BeTrue();
+        }
+        else
+        {
+            module.GitExecutable.RunCommand("update-ref refs/remotes/origin/alpha HEAD").Should().BeTrue();
+        }
+
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        DeleteUnusedBranchesFormSettings settings = new(
+            daysOlderThan: 0,
+            mergedInBranch: "HEAD",
+            removeDeleteRemoteBranchesFromFlag: true,
+            remoteName: "origin",
+            userRegexToFilterBranchesFlag: false,
+            regexFilter: string.Empty,
+            regexCaseInsensitiveFlag: false,
+            regexInvertedFlag: false,
+            includeUnmergedBranchesFlag: false,
+            includeSessionRefsFlag: false);
+        WinFormsShims.IMessageBoxHost? originalMessageBoxHost = TryGetMessageBoxHost();
+        WinFormsShims.ShimHost.MessageBoxHost = new StubMessageBoxHost();
+
+        try
+        {
+            using DeleteUnusedBranchesForm form = new(settings, module, commands, Substitute.For<IGitPlugin>());
+            LoadSettings(form);
+            await RefreshObsoleteBranchesAsync(form);
+            form.FindControl<ListBox>("BranchesGrid")!.Items.OfType<Branch>()
+                .Should().ContainSingle().Which.Name.Should().Be("origin/alpha");
+
+            await DeleteSelectedBranchesAsync(form);
+
+            module.GitExecutable.GetOutput("ls-remote --refs origin refs/heads/alpha").Should().BeNullOrWhiteSpace();
+            module.GitExecutable.GetOutput("ls-remote --refs origin refs/tags/alpha").Should().Contain("refs/tags/alpha");
+        }
+        finally
+        {
+            WinFormsShims.ShimHost.MessageBoxHost = originalMessageBoxHost ?? new StubMessageBoxHost();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase("trunk", false)]
+    [TestCase("refs/heads/trunk", false)]
+    [TestCase("refs/tags/trunk", true)]
+    public async Task Branch_search_should_use_the_exact_merge_reference(string reference, bool includesUnmerged)
+    {
+        GitModule module = CreateRepository();
+        module.GitExecutable.RunCommand("switch --quiet --create unmerged").Should().BeTrue();
+        module.GitExecutable.RunCommand("commit --quiet --allow-empty -m unmerged-tip").Should().BeTrue();
+        module.GitExecutable.RunCommand("tag --no-sign trunk").Should().BeTrue();
+        module.GitExecutable.RunCommand("switch --quiet trunk").Should().BeTrue();
+        module.GetSelectedBranch().Should().Be("trunk");
+
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        DeleteUnusedBranchesFormSettings settings = new(
+            daysOlderThan: 0,
+            mergedInBranch: reference,
+            removeDeleteRemoteBranchesFromFlag: false,
+            remoteName: "origin",
+            userRegexToFilterBranchesFlag: true,
+            regexFilter: "^(alpha|unmerged)$",
+            regexCaseInsensitiveFlag: false,
+            regexInvertedFlag: false,
+            includeUnmergedBranchesFlag: false,
+            includeSessionRefsFlag: false);
+        using DeleteUnusedBranchesForm form = new(settings, module, commands, Substitute.For<IGitPlugin>());
+        LoadSettings(form);
+
+        await RefreshObsoleteBranchesAsync(form);
+
+        form.FindControl<ListBox>("BranchesGrid")!.Items.OfType<Branch>().Select(branch => branch.Name)
+            .Should().BeEquivalentTo(includesUnmerged ? new[] { "alpha", "unmerged" } : ["alpha"]);
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    public async Task Branch_cleanup_should_keep_the_remote_shown_before_confirmation()
+    {
+        GitModule module = CreateRepository();
+        string origin = Path.Combine(_workingDirectory, "first.git");
+        string next = Path.Combine(_workingDirectory, "next.git");
+        AddRemote("origin", origin);
+        AddRemote("next", next);
+        module.GitExecutable.RunCommand("branch origin/topic").Should().BeTrue();
+
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        DeleteUnusedBranchesFormSettings settings = new(
+            daysOlderThan: 0,
+            mergedInBranch: "HEAD",
+            removeDeleteRemoteBranchesFromFlag: true,
+            remoteName: "origin",
+            userRegexToFilterBranchesFlag: true,
+            regexFilter: "^origin/topic$",
+            regexCaseInsensitiveFlag: false,
+            regexInvertedFlag: false,
+            includeUnmergedBranchesFlag: false,
+            includeSessionRefsFlag: false);
+        using DeleteUnusedBranchesForm form = new(settings, module, commands, Substitute.For<IGitPlugin>());
+        LoadSettings(form);
+        await RefreshObsoleteBranchesAsync(form);
+        form.FindControl<ListBox>("BranchesGrid")!.Items.OfType<Branch>().Should().ContainSingle().Which.Name.Should().Be("origin/topic");
+
+        WinFormsShims.IMessageBoxHost? previousHost = TryGetMessageBoxHost();
+        StubMessageBoxHost messages = new()
+        {
+            OnConfirmation = message =>
+            {
+                if (message?.Contains("selected branches", StringComparison.Ordinal) == true)
+                {
+                    form.FindControl<TextBox>("_NO_TRANSLATE_Remote")!.Text = "next";
+                }
+            },
+        };
+        WinFormsShims.ShimHost.MessageBoxHost = messages;
+        try
+        {
+            await DeleteSelectedBranchesAsync(form);
+
+            module.GitExecutable.Execute("show-ref --quiet --verify refs/heads/origin/topic", throwOnErrorExit: false)
+                .ExitedSuccessfully.Should().BeTrue();
+            module.GitExecutable.GetOutput("ls-remote --refs origin refs/heads/topic").Should().BeNullOrWhiteSpace();
+            module.GitExecutable.GetOutput("ls-remote --refs next refs/heads/topic").Should().Contain("refs/heads/topic");
+            messages.Messages.Should().Contain(message => message.Contains("'origin'", StringComparison.Ordinal));
+        }
+        finally
+        {
+            WinFormsShims.ShimHost.MessageBoxHost = previousHost!;
+        }
+
+        void AddRemote(string name, string path)
+        {
+            module.GitExecutable.RunCommand(new GitArgumentBuilder("init") { "--quiet", "--bare", path.Quote() }).Should().BeTrue();
+            module.GitExecutable.RunCommand(new GitArgumentBuilder("remote") { "add", name, path.Quote() }).Should().BeTrue();
+            module.GitExecutable.RunCommand($"push --quiet {name} HEAD:refs/heads/topic").Should().BeTrue();
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Branch_cleanup_should_preserve_a_remote_branch_that_advanced_after_the_scan(bool advanceDuringScan)
+    {
+        GitModule module = CreateRepository();
+        string remote = Path.Combine(_workingDirectory, "remote.git");
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("init") { "--quiet", "--bare", remote.Quote() }).Should().BeTrue();
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("remote") { "add", "origin", remote.Quote() }).Should().BeTrue();
+        module.GitExecutable.RunCommand("push --quiet origin HEAD:refs/heads/topic").Should().BeTrue();
+        ObjectId reviewedTip = module.GetCurrentCheckout();
+        module.GitExecutable.RunCommand("switch --quiet --create advanced").Should().BeTrue();
+        module.GitExecutable.RunCommand("commit --quiet --allow-empty -m advanced-tip").Should().BeTrue();
+        ObjectId newTip = module.GetCurrentCheckout();
+        module.GitExecutable.RunCommand("switch --quiet trunk").Should().BeTrue();
+
+        IGitModule branchQueryModule = module;
+        if (advanceDuringScan)
+        {
+            int executableReads = 0;
+            branchQueryModule = Substitute.For<IGitModule>();
+            branchQueryModule.GetRemoteNames().Returns(module.GetRemoteNames());
+            branchQueryModule.GitExecutable.Returns(_ =>
+            {
+                if (Interlocked.Increment(ref executableReads) == 2)
+                {
+                    AdvanceRemoteBranch();
+                }
+
+                return module.GitExecutable;
+            });
+        }
+
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        DeleteUnusedBranchesFormSettings settings = new(
+            daysOlderThan: 0,
+            mergedInBranch: "HEAD",
+            removeDeleteRemoteBranchesFromFlag: true,
+            remoteName: "origin",
+            userRegexToFilterBranchesFlag: true,
+            regexFilter: "^origin/topic$",
+            regexCaseInsensitiveFlag: false,
+            regexInvertedFlag: false,
+            includeUnmergedBranchesFlag: false,
+            includeSessionRefsFlag: false);
+        using DeleteUnusedBranchesForm form = new(settings, branchQueryModule, commands, Substitute.For<IGitPlugin>());
+        LoadSettings(form);
+        module.RevParse("refs/remotes/origin/topic").Should().Be(reviewedTip);
+
+        await RefreshObsoleteBranchesAsync(form);
+
+        Branch row = form.FindControl<ListBox>("BranchesGrid")!.Items.OfType<Branch>().Should().ContainSingle().Which;
+        row.Name.Should().Be("origin/topic");
+        row.Message.Should().Be("initial");
+        if (!advanceDuringScan)
+        {
+            AdvanceRemoteBranch();
+        }
+
+        module.RevParse("refs/remotes/origin/topic").Should().Be(newTip);
+        WinFormsShims.IMessageBoxHost? previousHost = TryGetMessageBoxHost();
+        StubMessageBoxHost messages = new();
+        WinFormsShims.ShimHost.MessageBoxHost = messages;
+        try
+        {
+            await DeleteSelectedBranchesAsync(form);
+
+            module.GitExecutable.GetOutput("ls-remote --refs origin refs/heads/topic").Should().Contain(newTip.ToString());
+            form.HasDeletedBranch.Should().BeFalse();
+            commands.RepoChangedNotifier.DidNotReceive().Notify();
+            messages.Messages.Should().HaveCount(3);
+            messages.Messages[2].Should().Contain("refs/heads/topic");
+        }
+        finally
+        {
+            WinFormsShims.ShimHost.MessageBoxHost = previousHost!;
+        }
+
+        void AdvanceRemoteBranch()
+        {
+            module.GitExecutable.RunCommand("push --quiet origin refs/heads/advanced:refs/heads/topic").Should().BeTrue();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Changing_the_branch_filter_should_clear_results_and_show_the_original_search_prompt()
+    {
+        GitModule module = CreateRepository();
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        DeleteUnusedBranchesFormSettings settings = new(
+            daysOlderThan: 0,
+            mergedInBranch: "HEAD",
+            removeDeleteRemoteBranchesFromFlag: false,
+            remoteName: "origin",
+            userRegexToFilterBranchesFlag: true,
+            regexFilter: "^(zeta|alpha)$",
+            regexCaseInsensitiveFlag: false,
+            regexInvertedFlag: false,
+            includeUnmergedBranchesFlag: false,
+            includeSessionRefsFlag: false);
+        using DeleteUnusedBranchesForm form = new(settings, module, commands, Substitute.For<IGitPlugin>());
+        form.Show();
+        try
+        {
+            ListBox grid = form.FindControl<ListBox>("BranchesGrid")!;
+            await WaitForResultsAsync(grid);
+
+            form.UpdateLayout();
+            Dispatcher.UIThread.RunJobs();
+            Control row = grid.ContainerFromIndex(0) ?? throw new AssertionException("The first branch row was not realized.");
+            CheckBox delete = row.GetVisualDescendants().OfType<CheckBox>().Single();
+            CheckBox header = form.FindControl<CheckBox>("checkBoxHeaderCell")!;
+            delete.IsChecked = false;
+            header.IsChecked.Should().BeFalse();
+            form.FindControl<TextBlock>("lblStatus")!.Text.Should().Be("1/2 branches selected.");
+            header.IsChecked = true;
+            grid.Items.Cast<Branch>().Should().OnlyContain(branch => branch.Delete);
+
+            form.FindControl<CheckBox>("useRegexCaseInsensitive")!.IsChecked = true;
+
+            grid.Items.Should().BeEmpty();
+            form.FindControl<TextBlock>("lblStatus")!.Text.Should().Be("Press 'Search branches' to search for branches to delete.");
+        }
+        finally
+        {
+            form.Close();
+        }
+
+        static async Task WaitForResultsAsync(ListBox grid)
+        {
+            using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(10));
+            while (grid.Items.Count != 2)
+            {
+                await Task.Delay(20, timeout.Token);
+            }
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Changing_the_branch_filter_should_discard_a_search_using_the_previous_filter(bool restartBeforeOldSearchFinishes)
+    {
+        GitModule module = CreateRepository();
+        using ManualResetEventSlim releaseSearch = new();
+        using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(15));
+        TaskCompletionSource searchStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        int executableReads = 0;
+        IGitModule branchQueryModule = Substitute.For<IGitModule>();
+        branchQueryModule.GitExecutable.Returns(_ =>
+        {
+            if (Interlocked.Increment(ref executableReads) == 1)
+            {
+                searchStarted.TrySetResult();
+                releaseSearch.Wait(timeout.Token);
+            }
+
+            return module.GitExecutable;
+        });
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        DeleteUnusedBranchesFormSettings settings = new(
+            daysOlderThan: 0,
+            mergedInBranch: "HEAD",
+            removeDeleteRemoteBranchesFromFlag: false,
+            remoteName: "origin",
+            userRegexToFilterBranchesFlag: true,
+            regexFilter: "^alpha$",
+            regexCaseInsensitiveFlag: false,
+            regexInvertedFlag: false,
+            includeUnmergedBranchesFlag: false,
+            includeSessionRefsFlag: false);
+        using DeleteUnusedBranchesForm form = new(settings, branchQueryModule, commands, Substitute.For<IGitPlugin>());
+        LoadSettings(form);
+        ListBox grid = form.FindControl<ListBox>("BranchesGrid")!;
+
+        Task previousSearch = RefreshObsoleteBranchesAsync(form);
+        try
+        {
+            await searchStarted.Task.WaitAsync(timeout.Token);
+            if (restartBeforeOldSearchFinishes)
+            {
+                form.FindControl<TextBox>("regexFilter")!.Text = "^(alpha|zeta)$";
+                await RefreshObsoleteBranchesAsync(form).WaitAsync(timeout.Token);
+            }
+            else
+            {
+                form.FindControl<CheckBox>("useRegexFilter")!.IsChecked = false;
+            }
+        }
+        finally
+        {
+            releaseSearch.Set();
+            await previousSearch.WaitAsync(timeout.Token);
+        }
+
+        if (!restartBeforeOldSearchFinishes)
+        {
+            grid.Items.Should().BeEmpty();
+            form.FindControl<TextBlock>("lblStatus")!.Text.Should().Be("Press 'Search branches' to search for branches to delete.");
+
+            await RefreshObsoleteBranchesAsync(form).WaitAsync(timeout.Token);
+        }
+
+        grid.Items.OfType<Branch>().Select(branch => branch.Name).Should().BeEquivalentTo("alpha", "zeta");
+    }
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "LoadSettings")]
+    private static extern void LoadSettings(DeleteUnusedBranchesForm form);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "RefreshObsoleteBranchesAsync")]
+    private static extern Task RefreshObsoleteBranchesAsync(DeleteUnusedBranchesForm form);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "SortBy")]
+    private static extern void SortBy(DeleteUnusedBranchesForm form, string column);
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "DeleteSelectedBranchesAsync")]
+    private static extern Task DeleteSelectedBranchesAsync(DeleteUnusedBranchesForm form);
 
     private GitModule CreateRepository()
     {
@@ -191,6 +651,8 @@ public sealed class DeleteUnusedBranchesPluginTests
     {
         public List<string> Messages { get; } = [];
 
+        public Action<string?>? OnConfirmation { get; init; }
+
         public WinFormsShims.DialogResult Show(
             WinFormsShims.IWin32Window? owner,
             string? text,
@@ -200,9 +662,13 @@ public sealed class DeleteUnusedBranchesPluginTests
             WinFormsShims.MessageBoxDefaultButton defaultButton)
         {
             Messages.Add(text ?? string.Empty);
-            return buttons == WinFormsShims.MessageBoxButtons.YesNo
-                ? WinFormsShims.DialogResult.Yes
-                : WinFormsShims.DialogResult.OK;
+            if (buttons != WinFormsShims.MessageBoxButtons.YesNo)
+            {
+                return WinFormsShims.DialogResult.OK;
+            }
+
+            OnConfirmation?.Invoke(text);
+            return WinFormsShims.DialogResult.Yes;
         }
     }
 }

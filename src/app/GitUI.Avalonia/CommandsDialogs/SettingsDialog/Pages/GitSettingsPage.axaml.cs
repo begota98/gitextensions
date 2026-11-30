@@ -63,6 +63,10 @@ public sealed partial class GitSettingsPage : SettingsPageWithHeader
         LinuxToolsDir.Text = AppSettings.LinuxToolsDir;
 
         base.SettingsToPage();
+        return;
+
+        static string FormatEnvironmentName(string name)
+            => OperatingSystem.IsWindows() ? $"%{name}%" : $"${name}";
     }
 
     protected override void PageToSettings()
@@ -78,12 +82,11 @@ public sealed partial class GitSettingsPage : SettingsPageWithHeader
 
     private void WireEvents()
     {
-        BrowseGitPath.Click += (_, _) => this.InvokeAndForget(BrowseGitPathAsync);
+        BrowseGitPath.Click += BrowseGitPath_Click;
         BrowseLinuxToolsDir.Click += BrowseLinuxToolsDir_Click;
         GitPath.TextChanged += GitPath_TextChanged;
         LinuxToolsDir.TextChanged += LinuxToolsDir_TextChanged;
-        downloadGitForWindows.Click += (_, _) => OsShellUtil.OpenUrlInDefaultBrowser(
-            "https://github.com/gitextensions/gitextensions/wiki/Application-Dependencies#git");
+        downloadGitForWindows.Click += downloadGitForWindows_LinkClicked;
         ChangeHomeButton.Click += ChangeHomeButton_Click;
     }
 
@@ -108,9 +111,13 @@ public sealed partial class GitSettingsPage : SettingsPageWithHeader
         _NO_TRANSLATE_lblPortableGlobalConfigPath.IsVisible = true;
     }
 
+    private void BrowseGitPath_Click(object? sender, EventArgs e)
+        => this.InvokeAndForget(BrowseGitPathAsync);
+
     private async Task BrowseGitPathAsync()
     {
         TopLevel? topLevel = TopLevel.GetTopLevel(this);
+        string? previousPath = GitPath.Text;
         if (topLevel is null)
         {
             return;
@@ -129,20 +136,24 @@ public sealed partial class GitSettingsPage : SettingsPageWithHeader
                 FilePickerFileTypes.All,
             ],
         };
-        string? currentDirectory = Path.GetDirectoryName(GitPath.Text);
+        string? currentDirectory = Path.GetDirectoryName(previousPath);
         if (!string.IsNullOrEmpty(currentDirectory))
         {
             options.SuggestedStartLocation = await topLevel.StorageProvider.TryGetFolderFromPathAsync(currentDirectory);
         }
 
-        if (!await PortalPickerGuard.IsAvailableAsync())
+        IXdgDesktopPortal portal = ServiceProvider.GetService(typeof(IXdgDesktopPortal)) as IXdgDesktopPortal ?? new XdgDesktopPortal();
+        if (!await PortalPickerGuard.IsAvailableAsync(portal))
         {
             return;
         }
 
-        IReadOnlyList<IStorageFile> files = await PortalPickerGuard.OpenFilePickerAsync(topLevel.StorageProvider, options);
+        IReadOnlyList<IStorageFile> files = await PortalPickerGuard.OpenFilePickerAsync(topLevel.StorageProvider, options, portal, OperatingSystem.IsLinux);
         string? path = files.FirstOrDefault()?.TryGetLocalPath();
-        if (!string.IsNullOrEmpty(path))
+
+        // Avalonia's picker can return after the path editor or its owner has changed.
+        if (!string.IsNullOrEmpty(path) && GitPath.Text == previousPath
+            && ReferenceEquals(topLevel, TopLevel.GetTopLevel(this)))
         {
             GitPath.Text = path;
         }
@@ -177,6 +188,9 @@ public sealed partial class GitSettingsPage : SettingsPageWithHeader
         }
     }
 
+    private void downloadGitForWindows_LinkClicked(object? sender, EventArgs e)
+        => OsShellUtil.OpenUrlInDefaultBrowser("https://github.com/gitextensions/gitextensions/wiki/Application-Dependencies#git");
+
     private void ChangeHomeButton_Click(object? sender, EventArgs e)
     {
         PageHost.SaveAll();
@@ -192,23 +206,5 @@ public sealed partial class GitSettingsPage : SettingsPageWithHeader
         ////            LoadSettings();
         ////            Rescan_Click(null, null);
         ////            ");
-    }
-
-    private static string FormatEnvironmentName(string name)
-        => OperatingSystem.IsWindows() ? $"%{name}%" : $"${name}";
-
-    internal TestAccessor GetTestAccessor() => new(this);
-
-    internal readonly struct TestAccessor(GitSettingsPage page)
-    {
-        public TextBox GitPath => page.GitPath;
-
-        public TextBox LinuxToolsDir => page.LinuxToolsDir;
-
-        public Control LinuxToolsLabel => page.lblShPath;
-
-        public Control DownloadGit => page.downloadGitForWindows;
-
-        public TextBlock EnvironmentStatus => page.homeIsSetToLabel;
     }
 }

@@ -22,7 +22,9 @@ using GitExtensions.ParityCapture;
 using GitExtUtils;
 using GitUI;
 using GitUI.CommandsDialogs;
+using GitUI.Compat;
 using GitUI.Editor;
+using GitUI.HelperDialogs;
 using GitUI.ScriptsEngine;
 using GitUI.SpellChecker;
 using GitUI.UserControls;
@@ -150,7 +152,7 @@ public sealed class FormCommitTests
             finally
             {
                 form.Close();
-                await accessor.ClosePersistenceTask;
+                await form.WaitForClosePersistenceAsync();
             }
 
             string draft = await File.ReadAllTextAsync(draftPath, module.CommitEncoding);
@@ -201,7 +203,7 @@ public sealed class FormCommitTests
             first.UpdateLayout();
             firstMain.ColumnDefinitions[0].ActualWidth.Should().Be(1000);
             first.Close();
-            await first.GetTestAccessor().ClosePersistenceTask;
+            await first.WaitForClosePersistenceAsync();
             settings.GetValue("splitMain_Distance").Should().Be("1000");
 
             File.Exists(_settingsScope.WindowPositionPath).Should().BeTrue();
@@ -228,7 +230,7 @@ public sealed class FormCommitTests
             finally
             {
                 restored.Close();
-                await restored.GetTestAccessor().ClosePersistenceTask;
+                await restored.WaitForClosePersistenceAsync();
             }
         }
         finally
@@ -296,7 +298,7 @@ public sealed class FormCommitTests
             finally
             {
                 form.Close();
-                await form.GetTestAccessor().ClosePersistenceTask;
+                await form.WaitForClosePersistenceAsync();
             }
 
             settings.GetValue("splitMain_Dpi").Should().Be("96");
@@ -316,7 +318,7 @@ public sealed class FormCommitTests
             finally
             {
                 collapsed.Close();
-                await collapsed.GetTestAccessor().ClosePersistenceTask;
+                await collapsed.WaitForClosePersistenceAsync();
             }
         }
         finally
@@ -424,7 +426,7 @@ public sealed class FormCommitTests
         finally
         {
             form.Close();
-            await form.GetTestAccessor().ClosePersistenceTask;
+            await form.WaitForClosePersistenceAsync();
         }
     }
 
@@ -484,7 +486,113 @@ public sealed class FormCommitTests
         finally
         {
             form.Close();
-            await form.GetTestAccessor().ClosePersistenceTask;
+            await form.WaitForClosePersistenceAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public Task Unstage_button_should_keep_a_wildcard_matching_neighbor_staged(bool previouslyTracked)
+        => VerifyOnlySelectedFileIsUnstagedAsync("file[1].txt", "file1.txt", previouslyTracked);
+
+    private async Task VerifyOnlySelectedFileIsUnstagedAsync(string selected, string other, bool previouslyTracked)
+    {
+        GitModule module = CreateCleanRepository();
+        string selectedPath = Path.Combine(_workingDirectory, selected);
+        string otherPath = Path.Combine(_workingDirectory, other);
+        Directory.CreateDirectory(Path.GetDirectoryName(selectedPath)!);
+        Directory.CreateDirectory(Path.GetDirectoryName(otherPath)!);
+        GitArgumentBuilder addBoth = new("add", gitOptions: "--literal-pathspecs") { "--", selected.Quote(), other.Quote() };
+        File.WriteAllText(selectedPath, "selected file");
+        File.WriteAllText(otherPath, "other file");
+        if (previouslyTracked)
+        {
+            module.GitExecutable.RunCommand(addBoth).Should().BeTrue();
+            module.GitExecutable.RunCommand("commit --quiet -m tracked-paths").Should().BeTrue();
+            File.AppendAllText(selectedPath, " changed");
+            File.AppendAllText(otherPath, " changed");
+        }
+
+        module.GitExecutable.RunCommand(addBoth).Should().BeTrue();
+        using FormCommit form = new(new GitUICommands(_serviceContainer, module));
+        try
+        {
+            form.Show();
+            FileStatusList unstaged = form.FindControl<FileStatusList>("Unstaged")!;
+            FileStatusList staged = form.FindControl<FileStatusList>("Staged")!;
+            await WaitForCountsAsync(unstaged, 0, staged, 2);
+            staged.SelectedGitItem = staged.GitItemStatuses.Single(item => item.Name == selected);
+            await WaitUntilAsync(() => staged.SelectedGitItems.Select(item => item.Name).SequenceEqual([selected]));
+
+            Button unstage = form.FindControl<Button>("toolUnstageItem")!;
+            unstage.IsEnabled.Should().BeTrue();
+            unstage.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+
+            await WaitUntilAsync(() => staged.GitItemStatuses.Count < 2);
+            module.GitExecutable.GetOutput("diff --cached --name-only -z")
+                .Split('\0', StringSplitOptions.RemoveEmptyEntries).Should().Equal(other);
+            staged.GitItemStatuses.Select(item => item.Name).Should().Equal(other);
+        }
+        finally
+        {
+            form.Close();
+            await form.WaitForClosePersistenceAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task FormCommit_should_display_the_literal_name_of_a_flagged_file(bool skipWorktree)
+    {
+        GitModule module = CreateCleanRepository();
+        const string fileName = "entrée.txt";
+        string file = Path.Combine(_workingDirectory, fileName);
+        File.WriteAllText(file, "baseline");
+        module.SetSetting("core.quotepath", "true");
+        module.GitExecutable.RunCommand("add -- .").Should().BeTrue();
+        module.GitExecutable.RunCommand("commit --quiet -m tagged-path").Should().BeTrue();
+        string flag = skipWorktree ? "--skip-worktree" : "--assume-unchanged";
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("update-index")
+        {
+            flag, "--", fileName.Quote(),
+        }).Should().BeTrue();
+        File.WriteAllText(file, "hidden draft");
+        using FormCommit form = new(new GitUICommands(_serviceContainer, module));
+        try
+        {
+            form.Show();
+            FileStatusList unstaged = form.FindControl<FileStatusList>("Unstaged")!;
+            MenuItem show = unstaged.FindControl<MenuItem>(skipWorktree ? "tsmiShowSkipWorktreeFiles" : "tsmiShowAssumeUnchangedFiles")!;
+            show.IsChecked = true;
+            show.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
+            await WaitUntilAsync(() => unstaged.GitItemStatuses.Any(item => skipWorktree ? item.IsSkipWorktree : item.IsAssumeUnchanged));
+
+            GitItemStatus flagged = unstaged.GitItemStatuses.Single(item => skipWorktree ? item.IsSkipWorktree : item.IsAssumeUnchanged);
+            flagged.Name.Should().Be(fileName);
+            unstaged.SelectedGitItem = flagged;
+            await WaitUntilAsync(() => unstaged.SelectedGitItems is [GitItemStatus selected]
+                && selected.Name == fileName && (skipWorktree ? selected.IsSkipWorktree : selected.IsAssumeUnchanged));
+            unstaged.UpdateStatusOfMenuItems();
+            MenuItem clear = unstaged.FindControl<MenuItem>(skipWorktree ? "tsmiSkipWorktree" : "tsmiAssumeUnchanged")!;
+            clear.IsEnabled.Should().BeTrue();
+            clear.IsVisible.Should().BeTrue();
+            clear.IsChecked.Should().BeTrue();
+            clear.IsChecked = false;
+            clear.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
+            using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
+            await ThreadHelper.JoinPendingOperationsAsync(deadline.Token);
+            await WaitUntilAsync(() => unstaged.GitItemStatuses.Any(item => item.Name == fileName && item.IsChanged));
+
+            module.GitExecutable.GetOutput("ls-files -v -z")
+                .Split('\0', StringSplitOptions.RemoveEmptyEntries).Should().BeEquivalentTo($"H {fileName}", "H tracked.txt");
+            File.ReadAllText(file).Should().Be("hidden draft");
+        }
+        finally
+        {
+            form.Close();
+            await form.WaitForClosePersistenceAsync();
         }
     }
 
@@ -524,7 +632,141 @@ public sealed class FormCommitTests
         finally
         {
             form.Close();
-            await form.GetTestAccessor().ClosePersistenceTask;
+            await form.WaitForClosePersistenceAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Stage_button_should_complete_after_an_index_lock_failure_and_allow_retry(bool showErrors)
+    {
+        AppSettings.ShowErrorsWhenStagingFiles = showErrors;
+        GitModule module = CreateRepositoryWithTwoUnstagedChanges();
+        string lockPath = Path.Combine(_workingDirectory, ".git", "index.lock");
+        FormCommit form = new(new GitUICommands(_serviceContainer, module));
+        try
+        {
+            form.Show();
+            FileStatusList unstaged = form.FindControl<FileStatusList>("Unstaged")!;
+            FileStatusList staged = form.FindControl<FileStatusList>("Staged")!;
+            await WaitForCountsAsync(unstaged, 2, staged, 0);
+            unstaged.SelectAll();
+            Button stage = form.FindControl<Button>("toolStageItem")!;
+            ProgressBar progress = form.FindControl<ProgressBar>("toolStripProgressBar1")!;
+            FormStatus? error = null;
+            string? output = null;
+            double? progressWhileModal = null;
+            DateTime deadline = DateTime.UtcNow.AddSeconds(15);
+            using IDisposable closeError = DispatcherTimer.Run(() =>
+            {
+                if (form.OwnedWindows.OfType<FormStatus>().FirstOrDefault() is not { IsVisible: true } status)
+                {
+                    return true;
+                }
+
+                error = status;
+                progressWhileModal = progress.IsVisible ? progress.Value : null;
+                output = status.GetVisualDescendants().OfType<TextEditor>()
+                    .FirstOrDefault(editor => editor.Name == "ConsoleOutput")?.Text;
+                if (output?.Contains("index.lock", StringComparison.Ordinal) == true)
+                {
+                    status.FindControl<Button>("Ok")!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                }
+                else if (DateTime.UtcNow >= deadline)
+                {
+                    status.Close();
+                }
+
+                return true;
+            }, TimeSpan.FromMilliseconds(20));
+
+            File.WriteAllText(lockPath, string.Empty);
+            stage.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            while ((progress.IsVisible || !stage.IsEnabled) && DateTime.UtcNow < deadline.AddSeconds(5))
+            {
+                await Task.Delay(10);
+            }
+
+            progress.IsVisible.Should().BeFalse();
+            stage.IsEnabled.Should().BeTrue();
+
+            if (showErrors)
+            {
+                error.Should().NotBeNull();
+                progressWhileModal.Should().Be(2);
+                output.Should().Contain("Stage 2 files").And.Contain("index.lock");
+            }
+            else
+            {
+                error.Should().BeNull();
+            }
+
+            await WaitForCountsAsync(unstaged, 2, staged, 0);
+            module.GitExecutable.GetOutput(new GitArgumentBuilder("diff") { "--cached", "--name-only" }).Should().BeEmpty();
+            double progressAfterFailure = progress.Value;
+            double maximumAfterFailure = progress.Maximum;
+
+            File.Delete(lockPath);
+            unstaged.SelectAll();
+            stage.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitForCountsAsync(unstaged, 0, staged, 2);
+
+            maximumAfterFailure.Should().Be(4);
+            progressAfterFailure.Should().Be(maximumAfterFailure);
+        }
+        finally
+        {
+            File.Delete(lockPath);
+            form.Close();
+            await form.WaitForClosePersistenceAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public async Task Stage_commands_should_focus_the_source_destination_after_reload(bool stageAll, bool filtered)
+    {
+        FormCommit form = new(new GitUICommands(_serviceContainer, CreateRepositoryWithTwoUnstagedChanges()));
+        try
+        {
+            form.Show();
+            FileStatusList unstaged = form.FindControl<FileStatusList>("Unstaged")!;
+            FileStatusList staged = form.FindControl<FileStatusList>("Staged")!;
+            EditNetSpell message = form.GetTestAccessor().Message;
+            await WaitForCountsAsync(unstaged, 2, staged, 0);
+            ClickFileRow(form, unstaged);
+            if (filtered)
+            {
+                unstaged.SetFilter("^tracked");
+                unstaged.GitItemFilteredStatuses.Select(item => item.Name).Should().Equal("tracked.txt");
+            }
+            else if (!stageAll)
+            {
+                unstaged.SelectAll();
+            }
+
+            Button stage = form.FindControl<Button>(stageAll ? "toolStageAllItem" : "toolStageItem")!;
+            stage.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitForCountsAsync(unstaged, filtered ? 1 : 0, staged, filtered ? 1 : 2);
+
+            unstaged.IsFilterActive.Should().BeFalse();
+            if (filtered)
+            {
+                staged.IsKeyboardFocusWithin.Should().BeTrue("Stage All with files still unstaged focuses the Staged list");
+                staged.GitItemStatuses.Select(item => item.Name).Should().Equal("tracked.txt");
+            }
+            else
+            {
+                message.IsKeyboardFocusWithin.Should().BeTrue("the Commit message gets focus when staging empties Unstaged");
+            }
+        }
+        finally
+        {
+            form.Close();
+            await form.WaitForClosePersistenceAsync();
         }
     }
 
@@ -546,7 +788,7 @@ public sealed class FormCommitTests
         finally
         {
             form.Close();
-            await form.GetTestAccessor().ClosePersistenceTask;
+            await form.WaitForClosePersistenceAsync();
         }
     }
 
@@ -561,7 +803,7 @@ public sealed class FormCommitTests
             EditNetSpell message = form.GetTestAccessor().Message;
             message.Text = "subject line remains unchanged\nbody words need wrapping";
 
-            EditNetSpell.TestAccessor messageAccessor = message.GetTestAccessor();
+            EditNetSpellTestSupport.Accessor messageAccessor = message.GetSpellTestAccessor();
             messageAccessor.OpenContextMenu();
             MenuItem wordWrap = messageAccessor.ContextMenu.Items
                 .OfType<MenuItem>()
@@ -576,7 +818,7 @@ public sealed class FormCommitTests
         finally
         {
             form.Close();
-            await form.GetTestAccessor().ClosePersistenceTask;
+            await form.WaitForClosePersistenceAsync();
             AppSettings.CommitValidationMaxCntCharsPerLine = originalLineLimit;
         }
     }
@@ -696,7 +938,7 @@ public sealed class FormCommitTests
         finally
         {
             form.Close();
-            await form.GetTestAccessor().ClosePersistenceTask;
+            await form.WaitForClosePersistenceAsync();
         }
     }
 
@@ -710,7 +952,7 @@ public sealed class FormCommitTests
             form.Show();
             await WaitUntilAsync(() => accessor.Amend.IsFocused);
 
-            accessor.CurrentFilesList.Should().BeSameAs(accessor.UnstagedList);
+            form.GetCurrentFilesList().Should().BeSameAs(accessor.UnstagedList);
             accessor.Message.IsFocused.Should().BeFalse();
 
             using (AvaloniaControlStateDriver.Apply(
@@ -718,13 +960,13 @@ public sealed class FormCommitTests
                        new CaptureStatePlan { Id = "normal", Kind = CaptureStateKind.Normal }))
             {
                 accessor.Amend.IsFocused.Should().BeTrue();
-                accessor.CurrentFilesList.Should().BeSameAs(accessor.UnstagedList);
+                form.GetCurrentFilesList().Should().BeSameAs(accessor.UnstagedList);
             }
         }
         finally
         {
             form.Close();
-            await accessor.ClosePersistenceTask;
+            await form.WaitForClosePersistenceAsync();
         }
     }
 
@@ -762,7 +1004,7 @@ public sealed class FormCommitTests
         finally
         {
             form.Close();
-            await accessor.ClosePersistenceTask;
+            await form.WaitForClosePersistenceAsync();
         }
     }
 
@@ -771,7 +1013,7 @@ public sealed class FormCommitTests
     {
         FormCommit form = new(new GitUICommands(_serviceContainer, CreateRepositoryWithTwoUnstagedChanges()));
 
-        form.GetTestAccessor().Message.GetTestAccessor().AutoCompleteProviderCount.Should().Be(2);
+        form.GetTestAccessor().Message.GetSpellTestAccessor().AutoCompleteProviderCount.Should().Be(2);
 
         form.Close();
     }
@@ -814,7 +1056,7 @@ public sealed class FormCommitTests
         finally
         {
             form.Close();
-            await form.GetTestAccessor().ClosePersistenceTask;
+            await form.WaitForClosePersistenceAsync();
             AppSettings.UseFormCommitMessage = useFormCommitMessage;
         }
     }
@@ -864,7 +1106,7 @@ public sealed class FormCommitTests
         finally
         {
             form.Close();
-            await form.GetTestAccessor().ClosePersistenceTask;
+            await form.WaitForClosePersistenceAsync();
         }
     }
 
@@ -884,7 +1126,7 @@ public sealed class FormCommitTests
             form.FindControl<ComboBox>("gpgSignCommitToolStripComboBox")!.SelectedIndex = 3;
             form.FindControl<TextBox>("toolStripGpgKeyTextBox")!.Text = "ABC123";
 
-            string arguments = form.GetTestAccessor().CreateCommitArguments(amend: true, allowEmpty: true).ToString();
+            string arguments = form.CreateCommitArguments(amend: true, allowEmpty: true).ToString();
 
             arguments.Should().Contain("--amend");
             arguments.Should().Contain("--signoff");
@@ -931,7 +1173,7 @@ public sealed class FormCommitTests
         finally
         {
             form.Close();
-            await form.GetTestAccessor().ClosePersistenceTask;
+            await form.WaitForClosePersistenceAsync();
         }
     }
 
@@ -988,7 +1230,7 @@ public sealed class FormCommitTests
         finally
         {
             form.Close();
-            await form.GetTestAccessor().ClosePersistenceTask;
+            await form.WaitForClosePersistenceAsync();
         }
     }
 
@@ -1022,7 +1264,7 @@ public sealed class FormCommitTests
         finally
         {
             form.Close();
-            await form.GetTestAccessor().ClosePersistenceTask;
+            await form.WaitForClosePersistenceAsync();
         }
 
         static void Click(Control target)
@@ -1033,6 +1275,40 @@ public sealed class FormCommitTests
             root.MouseMove(point, RawInputModifiers.None);
             root.MouseDown(point, MouseButton.Left, RawInputModifiers.None);
             root.MouseUp(point, MouseButton.Left, RawInputModifiers.None);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task CommitTemplates_should_separate_registered_and_saved_templates()
+    {
+        const string registeredName = "Registered template for parity";
+        const string savedName = "Saved template for parity";
+        IGitModule module = CreateCleanRepository();
+        CommitTemplateManager templates = new(() => module);
+        templates.Register(registeredName, () => "Registered body", icon: null, isRegex: false);
+        CommitTemplateItem.SaveToSettings([new CommitTemplateItem(savedName, "Saved body", icon: null, isRegex: false)]);
+        FormCommit form = new(new GitUICommands(_serviceContainer, module));
+        try
+        {
+            form.Show();
+            form.UpdateLayout();
+            DropDownButton button = form.FindControl<DropDownButton>("commitTemplatesToolStripMenuItem")!;
+            MenuFlyout flyout = (MenuFlyout)button.Flyout!;
+            flyout.ShowAt(button);
+            Dispatcher.UIThread.RunJobs();
+            flyout.IsOpen.Should().BeTrue();
+            object?[] items = [.. flyout.Items];
+            int savedIndex = Array.FindIndex(items, item => item is MenuItem menu && Equals(menu.Header, savedName));
+            savedIndex.Should().BeGreaterThanOrEqualTo(2);
+            items[savedIndex - 1].Should().BeOfType<Separator>();
+            items[savedIndex - 2].Should().BeOfType<MenuItem>().Which.Header.Should().Be(registeredName);
+            items[savedIndex + 1].Should().BeOfType<Separator>();
+        }
+        finally
+        {
+            templates.Unregister(registeredName);
+            form.Close();
+            await form.WaitForClosePersistenceAsync();
         }
     }
 
@@ -1054,7 +1330,6 @@ public sealed class FormCommitTests
         module.GetRefs(Arg.Any<RefsFilter>()).Returns([]);
         module.GetRemoteNames().Returns([]);
         FormCommit form = new(new GitUICommands(_serviceContainer, module));
-        FormCommit.TestAccessor accessor = form.GetTestAccessor();
         try
         {
             form.Show();
@@ -1064,7 +1339,7 @@ public sealed class FormCommitTests
             MenuFlyout messageHistory = (MenuFlyout)form.FindControl<DropDownButton>("commitMessageToolStripMenuItem")!.Flyout!;
             MenuFlyout templates = (MenuFlyout)form.FindControl<DropDownButton>("commitTemplatesToolStripMenuItem")!.Flyout!;
 
-            accessor.PopulateCommitMessageHistory();
+            form.PopulateCommitMessageHistory();
             MenuItem lastMessage = messageHistory.Items
                 .OfType<MenuItem>()
                 .First(item => Equals(item.Header, "Last message from another repository"));
@@ -1072,7 +1347,7 @@ public sealed class FormCommitTests
             Dispatcher.UIThread.RunJobs();
             form.GetTestAccessor().Message.Text.Should().Be("Last message from another repository");
 
-            accessor.PopulateCommitTemplates();
+            form.PopulateCommitTemplates();
             MenuItem savedTemplate = templates.Items
                 .OfType<MenuItem>()
                 .First(item => Equals(item.Header, "Saved template"));
@@ -1093,7 +1368,7 @@ public sealed class FormCommitTests
             AppSettings.CommitTemplates = commitTemplates;
             AppSettings.CommitDialogShowOnlyMyMessages = showOnlyMyMessages;
             form.Close();
-            await accessor.ClosePersistenceTask;
+            await form.WaitForClosePersistenceAsync();
         }
     }
 
@@ -1114,7 +1389,7 @@ public sealed class FormCommitTests
             AppSettings.CommitValidationSecondLineMustBeEmpty = false;
             AppSettings.CommitValidationRegEx = string.Empty;
 
-            form.GetTestAccessor().IsCommitMessageValid("Too long").Should().BeFalse();
+            form.IsCommitMessageValid("Too long").Should().BeFalse();
             stub.Messages.Should().ContainSingle(message => message.Contains("too many characters", StringComparison.Ordinal));
         }
         finally
@@ -1226,7 +1501,7 @@ public sealed class FormCommitTests
             finally
             {
                 form.Close();
-                await form.GetTestAccessor().ClosePersistenceTask;
+                await form.WaitForClosePersistenceAsync();
             }
         }
         finally
@@ -1264,11 +1539,11 @@ public sealed class FormCommitTests
                 form.FindControl<Button>("CommitAndPush")!.IsVisible.Should().BeFalse();
 
                 selectionFilter.Text = "tracked";
-                accessor.ApplySelectionFilter();
+                form.ApplySelectionFilter();
                 unstaged.SelectedGitItems.Should().ContainSingle(item => item.Name == "tracked.txt");
 
                 selectionFilter.Text = "[";
-                accessor.ApplySelectionFilter();
+                form.ApplySelectionFilter();
                 selectionFilter.Classes.Should().Contain("file-filter-invalid");
 
                 accessor.ExecuteCommand(FormCommit.Command.ToggleSelectionFilter).Should().BeTrue();
@@ -1277,7 +1552,7 @@ public sealed class FormCommitTests
             finally
             {
                 form.Close();
-                await form.GetTestAccessor().ClosePersistenceTask;
+                await form.WaitForClosePersistenceAsync();
             }
         }
         finally
@@ -1286,6 +1561,158 @@ public sealed class FormCommitTests
             AppSettings.ShowResetAllChanges = showResetAll;
             AppSettings.ShowResetWorkTreeChanges = showResetWorkTree;
             AppSettings.ShowCommitAndPush = showCommitAndPush;
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task FormCommit_should_stage_only_files_shown_before_the_confirmation()
+    {
+        using AppSettingsTestScope settings = new();
+        using TranslationTestScope translation = new("");
+        AppSettings.CloseProcessDialog = true;
+        AppSettings.UseFormCommitMessage = true;
+        TestScriptEventRecorder.Install(_serviceContainer);
+        GitModule module = CreateCleanRepository();
+        module.SetSetting("core.hooksPath", Path.Combine(_workingDirectory, "unused-hooks"));
+        ObjectId initialCommit = module.GetCurrentCheckout();
+        File.AppendAllText(Path.Combine(_workingDirectory, "tracked.txt"), "approved work\n");
+        string laterFile = Path.Combine(_workingDirectory, "late.txt");
+
+        using FormCommit form = new(new GitUICommands(_serviceContainer, module));
+        IDisposable? waitForRefresh = null;
+        try
+        {
+            form.Show();
+            FileStatusList unstaged = form.FindControl<FileStatusList>("Unstaged")!;
+            FileStatusList staged = form.FindControl<FileStatusList>("Staged")!;
+            await WaitForCountsAsync(unstaged, 1, staged, 0);
+            unstaged.GitItemFilteredStatuses.Select(item => item.Name).Should().Equal("tracked.txt");
+
+            using UpstreamTaskDialogObserver dialogs = new(window =>
+            {
+                File.WriteAllText(laterFile, "not part of the approved change");
+                unstaged.FindControl<Button>("btnRefresh")!.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+                DateTime deadline = DateTime.UtcNow.AddSeconds(10);
+                waitForRefresh = DispatcherTimer.Run(() =>
+                {
+                    if (unstaged.GitItemFilteredStatuses.Any(item => item.Name == "late.txt"))
+                    {
+                        UpstreamTaskDialogObserver.Click(window, "Stage and commit all unstaged files");
+                        return false;
+                    }
+
+                    if (DateTime.UtcNow >= deadline)
+                    {
+                        window.Close();
+                        return false;
+                    }
+
+                    return true;
+                }, TimeSpan.FromMilliseconds(20));
+            });
+            form.GetTestAccessor().Message.Text = "Commit the reviewed files";
+            Button commit = form.FindControl<Button>("Commit")!;
+            await WaitUntilAsync(() => commit.IsEnabled);
+            commit.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+
+            await WaitUntilAsync(() => module.GetCurrentCheckout() != initialCommit);
+            dialogs.Count.Should().Be(1);
+            dialogs.Failure.Should().BeNull();
+            module.GitExecutable.GetOutput("diff-tree --no-commit-id --name-only -r -z HEAD")
+                .Split('\0', StringSplitOptions.RemoveEmptyEntries).Should().Equal("tracked.txt");
+            module.GetAllChangedFiles().Should().ContainSingle(item => item.Name == "late.txt" && item.IsNew);
+            File.ReadAllText(laterFile).Should().Be("not part of the approved change");
+        }
+        finally
+        {
+            waitForRefresh?.Dispose();
+            form.Close();
+            await form.WaitForClosePersistenceAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task FormCommit_should_protect_the_commit_flow_while_staging_approved_files(bool closeWhileStaging)
+    {
+        using TranslationTestScope translation = new("");
+        AppSettings.CloseProcessDialog = true;
+        AppSettings.UseFormCommitMessage = true;
+        TestScriptEventRecorder.Install(_serviceContainer);
+        GitModule module = CreateCleanRepository();
+        module.SetSetting("core.hooksPath", Path.Combine(_workingDirectory, "unused-hooks"));
+        ObjectId initialCommit = module.GetCurrentCheckout();
+        File.AppendAllText(Path.Combine(_workingDirectory, "tracked.txt"), "approved work\n");
+        string gitDirectory = Path.Combine(_workingDirectory, ".git");
+        string entered = Path.Combine(gitDirectory, "clean-filter-entered");
+        string release = Path.Combine(gitDirectory, "release-clean-filter");
+        GitUICommands commands = new(_serviceContainer, module);
+
+        using FormCommit form = new(commands);
+        try
+        {
+            form.Show();
+            FileStatusList unstaged = form.FindControl<FileStatusList>("Unstaged")!;
+            FileStatusList staged = form.FindControl<FileStatusList>("Staged")!;
+            await WaitForCountsAsync(unstaged, 1, staged, 0);
+
+            Directory.CreateDirectory(Path.Combine(gitDirectory, "info"));
+            File.WriteAllText(Path.Combine(gitDirectory, "info", "attributes"), "tracked.txt filter=commit-test\n");
+            module.SetSetting("filter.commit-test.clean", "cat; : > .git/clean-filter-entered; "
+                + "i=0; while test ! -f .git/release-clean-filter && test $i -lt 150; do sleep 0.1; i=$((i+1)); done");
+
+            Button commit = form.FindControl<Button>("Commit")!;
+            EditNetSpell message = form.GetTestAccessor().Message;
+            message.Text = "Commit once during staging";
+            await WaitUntilAsync(() => commit.IsEnabled);
+            int confirmations = 0;
+            using UpstreamTaskDialogObserver dialogs = new(window =>
+                UpstreamTaskDialogObserver.Click(window, ++confirmations == 1 ? "Stage and commit all unstaged files" : "Cancel"));
+            commit.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitUntilAsync(() => File.Exists(entered) && File.Exists(Path.Combine(gitDirectory, "index.lock")));
+
+            bool enabledDuringStaging = commit.IsEnabled;
+            if (closeWhileStaging)
+            {
+                form.Close();
+                await form.WaitForClosePersistenceAsync();
+            }
+            else
+            {
+                message.Focus().Should().BeTrue();
+                form.KeyPress(Key.Enter, RawInputModifiers.Control, PhysicalKey.Enter, keySymbol: null);
+                form.KeyRelease(Key.Enter, RawInputModifiers.Control, PhysicalKey.Enter, keySymbol: null);
+            }
+
+            File.WriteAllText(release, string.Empty);
+
+            dialogs.Failure.Should().BeNull();
+            confirmations.Should().Be(1);
+            enabledDuringStaging.Should().BeFalse();
+            if (closeWhileStaging)
+            {
+                await WaitUntilAsync(() => module.GitExecutable.GetOutput("diff --cached --name-only -z")
+                    .TrimEnd('\0') == "tracked.txt");
+                using FormCommit reopened = new(commands);
+                reopened.Show();
+                await WaitUntilAsync(() => reopened.GetTestAccessor().Message.Text == "Commit once during staging");
+                module.GetCurrentCheckout().Should().Be(initialCommit);
+                reopened.Close();
+                await reopened.WaitForClosePersistenceAsync();
+            }
+            else
+            {
+                await WaitUntilAsync(() => module.GetCurrentCheckout() != initialCommit);
+                module.GitExecutable.GetOutput("diff-tree --no-commit-id --name-only -r -z HEAD")
+                    .Split('\0', StringSplitOptions.RemoveEmptyEntries).Should().Equal("tracked.txt");
+            }
+        }
+        finally
+        {
+            File.WriteAllText(release, string.Empty);
+            form.Close();
+            await form.WaitForClosePersistenceAsync();
         }
     }
 
@@ -1495,7 +1922,7 @@ public sealed class FormCommitTests
         finally
         {
             form.Close();
-            await form.GetTestAccessor().ClosePersistenceTask;
+            await form.WaitForClosePersistenceAsync();
         }
     }
 
@@ -1548,7 +1975,7 @@ public sealed class FormCommitTests
         finally
         {
             form.Close();
-            await form.GetTestAccessor().ClosePersistenceTask;
+            await form.WaitForClosePersistenceAsync();
         }
     }
 
@@ -1608,7 +2035,7 @@ public sealed class FormCommitTests
         finally
         {
             form.Close();
-            await form.GetTestAccessor().ClosePersistenceTask;
+            await form.WaitForClosePersistenceAsync();
             DiffListSortService.Instance.DiffListSorting = previousSort;
         }
     }
@@ -1662,7 +2089,7 @@ public sealed class FormCommitTests
             finally
             {
                 form.Close();
-                await form.GetTestAccessor().ClosePersistenceTask;
+                await form.WaitForClosePersistenceAsync();
             }
         }
         finally
@@ -1722,7 +2149,7 @@ public sealed class FormCommitTests
         finally
         {
             form.Close();
-            await form.GetTestAccessor().ClosePersistenceTask;
+            await form.WaitForClosePersistenceAsync();
         }
     }
 
@@ -1762,11 +2189,11 @@ public sealed class FormCommitTests
             FileStatusList destination = stage ? staged : unstaged;
             await WaitForCountsAsync(unstaged, stage ? 4 : 0, staged, stage ? 0 : 4);
             ClickFileRow(form, source, "b.txt");
-            await WaitUntilAsync(() => ReferenceEquals(form.GetTestAccessor().CurrentFilesList, source));
+            await WaitUntilAsync(() => ReferenceEquals(form.GetCurrentFilesList(), source));
             string[] selectedNames = emptySource ? fileNames : ["b.txt", "c.txt"];
             source.SelectedGitItems = [.. source.GitItemStatuses.Where(item => selectedNames.Contains(item.Name))];
             source.SelectedGitItems.Select(item => item.Name).Should().Equal(selectedNames);
-            form.GetTestAccessor().CurrentFilesList.Should().BeSameAs(source);
+            form.GetCurrentFilesList().Should().BeSameAs(source);
 
             Button action = form.FindControl<Button>(stage ? "toolStageItem" : "toolUnstageItem")!;
             action.IsEnabled.Should().BeTrue();
@@ -1777,7 +2204,7 @@ public sealed class FormCommitTests
             destination.GitItemStatuses.Select(item => item.Name).Should().Equal(selectedNames);
             if (emptySource)
             {
-                form.GetTestAccessor().CurrentFilesList.Should().BeSameAs(destination);
+                form.GetCurrentFilesList().Should().BeSameAs(destination);
                 destination.SelectedGitItems.Select(item => item.Name).Should().Equal(selectedNames);
                 if (!stage)
                 {
@@ -1786,7 +2213,7 @@ public sealed class FormCommitTests
             }
             else
             {
-                form.GetTestAccessor().CurrentFilesList.Should().BeSameAs(source);
+                form.GetCurrentFilesList().Should().BeSameAs(source);
                 source.SelectedGitItems.Select(item => item.Name).Should().Equal("d.txt");
                 FileViewer viewer = form.FindControl<FileViewer>("SelectedDiff")!;
                 await WaitUntilAsync(() => viewer.TextEditor.Text.Contains("changed content for d.txt", StringComparison.Ordinal));
@@ -1795,7 +2222,7 @@ public sealed class FormCommitTests
         finally
         {
             form.Close();
-            await form.GetTestAccessor().ClosePersistenceTask;
+            await form.WaitForClosePersistenceAsync();
         }
     }
 
@@ -1839,7 +2266,7 @@ public sealed class FormCommitTests
         finally
         {
             form.Close();
-            await form.GetTestAccessor().ClosePersistenceTask;
+            await form.WaitForClosePersistenceAsync();
         }
     }
 
@@ -1881,7 +2308,7 @@ public sealed class FormCommitTests
             if (form is not null)
             {
                 form.Close();
-                await form.GetTestAccessor().ClosePersistenceTask;
+                await form.WaitForClosePersistenceAsync();
             }
         }
     }
@@ -1917,13 +2344,13 @@ public sealed class FormCommitTests
             await WaitForCountsAsync(unstaged, initiallyStaged ? 1 : 0, staged, initiallyStaged ? 0 : 1);
 
             destination.IsKeyboardFocusWithin.Should().BeTrue();
-            form.GetTestAccessor().CurrentFilesList.Should().BeSameAs(destination);
+            form.GetCurrentFilesList().Should().BeSameAs(destination);
             destination.SelectedGitItem?.Name.Should().Be("tracked.txt");
         }
         finally
         {
             form.Close();
-            await form.GetTestAccessor().ClosePersistenceTask;
+            await form.WaitForClosePersistenceAsync();
         }
     }
 
@@ -1943,17 +2370,17 @@ public sealed class FormCommitTests
             ClickFileRow(form, unstaged, "z.txt");
             ClickFileRow(form, staged);
             staged.IsKeyboardFocusWithin.Should().BeTrue();
-            await WaitUntilAsync(() => ReferenceEquals(form.GetTestAccessor().CurrentFilesList, staged)
+            await WaitUntilAsync(() => ReferenceEquals(form.GetCurrentFilesList(), staged)
                 && staged.SelectedItem?.Item.Name == "tracked.txt"
                 && viewer.TextEditor.Text.Contains("staged line", StringComparison.Ordinal)
                 && !viewer.TextEditor.Text.Contains("unstaged line", StringComparison.Ordinal),
-                () => $"current staged={ReferenceEquals(form.GetTestAccessor().CurrentFilesList, staged)}; selected={staged.SelectedItem}; diff={viewer.TextEditor.Text}");
+                () => $"current staged={ReferenceEquals(form.GetCurrentFilesList(), staged)}; selected={staged.SelectedItem}; diff={viewer.TextEditor.Text}");
             unstaged.SelectedItem.Should().BeNull();
         }
         finally
         {
             form.Close();
-            await form.GetTestAccessor().ClosePersistenceTask;
+            await form.WaitForClosePersistenceAsync();
         }
     }
 
@@ -1970,17 +2397,17 @@ public sealed class FormCommitTests
             await WaitForCountsAsync(unstaged, 1, staged, 1);
             ClickFileRow(form, staged);
             staged.IsKeyboardFocusWithin.Should().BeTrue();
-            await WaitUntilAsync(() => ReferenceEquals(form.GetTestAccessor().CurrentFilesList, staged)
+            await WaitUntilAsync(() => ReferenceEquals(form.GetCurrentFilesList(), staged)
                 && staged.SelectedItem?.Item.Name == "tracked.txt"
                 && viewer.TextEditor.Text.Contains("staged line", StringComparison.Ordinal)
                 && !viewer.TextEditor.Text.Contains("unstaged line", StringComparison.Ordinal),
-                () => $"staged current={ReferenceEquals(form.GetTestAccessor().CurrentFilesList, staged)}; focused={staged.IsKeyboardFocusWithin}; selected={staged.SelectedItem}; diff={viewer.TextEditor.Text}");
+                () => $"staged current={ReferenceEquals(form.GetCurrentFilesList(), staged)}; focused={staged.IsKeyboardFocusWithin}; selected={staged.SelectedItem}; diff={viewer.TextEditor.Text}");
             unstaged.SelectedItem.Should().BeNull();
         }
         finally
         {
             form.Close();
-            await form.GetTestAccessor().ClosePersistenceTask;
+            await form.WaitForClosePersistenceAsync();
         }
     }
 
@@ -2020,7 +2447,7 @@ public sealed class FormCommitTests
             await WaitUntilAsync(() =>
                 diffEditor.Document?.Text.Contains("staged line", StringComparison.Ordinal) == true
                 && diffEditor.Document.Text.Contains("unstaged line", StringComparison.Ordinal) == false,
-                () => $"staged current={ReferenceEquals(form.GetTestAccessor().CurrentFilesList, staged)}; selected={staged.SelectedItem}; diff={diffEditor.Document?.Text}");
+                () => $"staged current={ReferenceEquals(form.GetCurrentFilesList(), staged)}; selected={staged.SelectedItem}; diff={diffEditor.Document?.Text}");
             staged.SelectedItem.Should().NotBeNull();
             unstaged.SelectedItem.Should().BeNull();
             FileViewerInternal selectedEditor = selectedDiff.FindControl<FileViewerInternal>("internalFileViewer")!;
@@ -2091,7 +2518,7 @@ public sealed class FormCommitTests
         finally
         {
             form.Close();
-            await form.GetTestAccessor().ClosePersistenceTask;
+            await form.WaitForClosePersistenceAsync();
         }
     }
 
@@ -2106,13 +2533,13 @@ public sealed class FormCommitTests
         TreeView diffTree = list.FindControl<TreeView>("tvDiffFiles")!;
         Control row = diffTree.IsEffectivelyVisible
             ? diffTree.GetVisualDescendants().OfType<TreeViewItem>()
-                .Single(container => container.DataContext is FileStatusList.DiffTreeNode node && node.Item?.Item.Name == fileName)
+                .Single(container => container.DataContext is DiffTreeNode node && node.Item?.Item.Name == fileName)
             : list.FindControl<ListBox>("lstFiles")!.GetVisualDescendants().OfType<ListBoxItem>()
                 .Single(container => container.DataContext is FileStatusItem item && item.Item.Name == fileName);
         FileStatusItem? item = row.DataContext switch
         {
             FileStatusItem status => status,
-            FileStatusList.DiffTreeNode node => node.Item,
+            DiffTreeNode node => node.Item,
             _ => null,
         };
         item.Should().NotBeNull($"the actual pointer must target a file, not {row.DataContext?.GetType().Name}");

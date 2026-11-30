@@ -1,5 +1,7 @@
 using System.Diagnostics;
 using Avalonia.Controls;
+using Avalonia.Input;
+using Avalonia.Interactivity;
 using GitCommands;
 using GitExtensions.Extensibility.Git;
 using GitExtensions.Extensibility.Translations;
@@ -90,6 +92,14 @@ public sealed partial class FormGitIgnore : GitModuleForm
     // WinForms wired these handlers in the Designer.
     private void WireEvents()
     {
+        // Avalonia routes editor input through the window before the editor's Escape handler.
+        AddHandler(KeyDownEvent, (_, e) =>
+        {
+            if (e.Key == Key.Escape && e.KeyModifiers == KeyModifiers.None)
+            {
+                e.Handled = ProcessCmdKey(e.Key, e.KeyModifiers);
+            }
+        }, RoutingStrategies.Tunnel);
         Save.Click += SaveClick;
         btnCancel.Click += btnCancel_Click;
         AddDefault.Click += AddDefaultClick;
@@ -113,9 +123,21 @@ public sealed partial class FormGitIgnore : GitModuleForm
     protected override void OnRuntimeLoad(EventArgs e)
     {
         base.OnRuntimeLoad(e);
-        LoadGitIgnore();
         _NO_TRANSLATE_GitIgnoreEdit.TextLoaded += GitIgnoreFileLoaded;
+        LoadGitIgnore();
         FormGitIgnoreLoad(this, e);
+    }
+
+    protected override bool ProcessCmdKey(Key key, KeyModifiers keyModifiers)
+    {
+        if (key == Key.Escape && keyModifiers == KeyModifiers.None)
+        {
+            DialogResult = WinFormsShims.DialogResult.Cancel;
+            Close();
+            return true;
+        }
+
+        return base.ProcessCmdKey(key, keyModifiers);
     }
 
     private void LoadGitIgnore()
@@ -124,6 +146,10 @@ public sealed partial class FormGitIgnore : GitModuleForm
         {
             if (File.Exists(ExcludeFile))
             {
+                // The native viewer can publish an unnamed preview before loading this file.
+                Save.IsEnabled = false;
+                AddDefault.IsEnabled = false;
+                _NO_TRANSLATE_GitIgnoreEdit.IsReadOnly = true;
                 _ = _NO_TRANSLATE_GitIgnoreEdit.ViewFileAsync(ExcludeFile!);
             }
         }
@@ -135,17 +161,22 @@ public sealed partial class FormGitIgnore : GitModuleForm
 
     private void SaveClick(object sender, EventArgs e)
     {
-        SaveGitIgnore();
-        Close();
+        // Keep the native editor open after a failed write so its draft can be retried.
+        if (!HasUnsavedChanges() || SaveGitIgnore())
+        {
+            Close();
+        }
     }
 
     private bool SaveGitIgnore()
     {
-        if (!HasUnsavedChanges() || ExcludeFile is null)
+        if (!Save.IsEnabled || !HasUnsavedChanges() || ExcludeFile is null
+            || (!_NO_TRANSLATE_GitIgnoreEdit.HasFileName && File.Exists(ExcludeFile)))
         {
             return false;
         }
 
+        string editorText = _NO_TRANSLATE_GitIgnoreEdit.GetText();
         try
         {
             FileInfoExtensions
@@ -153,7 +184,7 @@ public sealed partial class FormGitIgnore : GitModuleForm
                     ExcludeFile,
                     x =>
                     {
-                        string fileContent = _NO_TRANSLATE_GitIgnoreEdit.GetText();
+                        string fileContent = editorText;
                         if (!fileContent.EndsWith(Environment.NewLine))
                         {
                             fileContent += Environment.NewLine;
@@ -161,8 +192,8 @@ public sealed partial class FormGitIgnore : GitModuleForm
 
                         Directory.CreateDirectory(Path.GetDirectoryName(x)!);
                         File.WriteAllBytes(x, GitModule.SystemEncoding.GetBytes(fileContent));
-                        _originalGitIgnoreFileContent = fileContent;
                     });
+            _originalGitIgnoreFileContent = editorText;
             return true;
         }
         catch (Exception ex)
@@ -214,6 +245,11 @@ public sealed partial class FormGitIgnore : GitModuleForm
 
     private void AddDefaultClick(object sender, EventArgs e)
     {
+        if (!AddDefault.IsEnabled || (!_NO_TRANSLATE_GitIgnoreEdit.HasFileName && File.Exists(ExcludeFile)))
+        {
+            return;
+        }
+
         string[] defaultIgnorePatterns = File.Exists(DefaultIgnorePatternsFile) ? File.ReadAllLines(DefaultIgnorePatternsFile) : DefaultIgnorePatterns;
 
         string currentFileContent = _NO_TRANSLATE_GitIgnoreEdit.GetText();
@@ -237,7 +273,12 @@ public sealed partial class FormGitIgnore : GitModuleForm
 
     private void AddPattern_Click(object sender, EventArgs e)
     {
-        SaveGitIgnore();
+        // The native presenter can only reload the draft after the draft has been saved.
+        if (HasUnsavedChanges() && !SaveGitIgnore())
+        {
+            return;
+        }
+
         UICommands.StartAddToGitIgnoreDialog(this, _localExclude, "*.dll");
         LoadGitIgnore();
     }
@@ -250,6 +291,12 @@ public sealed partial class FormGitIgnore : GitModuleForm
     private void GitIgnoreFileLoaded(object? sender, EventArgs e)
     {
         _originalGitIgnoreFileContent = _NO_TRANSLATE_GitIgnoreEdit.GetText();
+        if (_NO_TRANSLATE_GitIgnoreEdit.HasFileName && File.Exists(ExcludeFile))
+        {
+            Save.IsEnabled = true;
+            AddDefault.IsEnabled = true;
+            _NO_TRANSLATE_GitIgnoreEdit.IsReadOnly = false;
+        }
     }
 
     private void lnkGitIgnorePatterns_LinkClicked(object sender, EventArgs e)
@@ -265,16 +312,5 @@ public sealed partial class FormGitIgnore : GitModuleForm
     private void btnCancel_Click(object sender, EventArgs e)
     {
         Close();
-    }
-
-    internal TestAccessor GetTestAccessor() => new(this);
-
-    internal readonly struct TestAccessor(FormGitIgnore form)
-    {
-        public Editor.FileViewer Editor => form._NO_TRANSLATE_GitIgnoreEdit;
-        public Button Save => form.Save;
-        public Button AddDefault => form.AddDefault;
-        public Button AddPattern => form.AddPattern;
-        public Button Cancel => form.btnCancel;
     }
 }

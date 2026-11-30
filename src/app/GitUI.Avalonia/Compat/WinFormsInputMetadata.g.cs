@@ -571,6 +571,7 @@ internal static class WinFormsInputMetadata
                 new("RevisionGrid", 2, null, null),
                 new("View", 0, null, null),
                 new("ViewTab", 0, null, null),
+                new("splitContainer1", 0, null, null),
                 new("tabControl1", 0, null, null),
             ],
             ["GitUI.CommandsDialogs.FormGitAttributes"] =
@@ -911,6 +912,7 @@ internal static class WinFormsInputMetadata
                 new("buttonDiscard", 2, null, null),
                 new("buttonOk", 0, null, null),
                 new("flowLayoutPanel4", 3, null, null),
+                new("label10", 19, null, null),
                 new("labelInstantSaveNotice", 4, null, null),
                 new("panelCurrentSettingsPage", 5, null, null),
                 new("settingsTreeView", 1, null, null),
@@ -1336,18 +1338,25 @@ internal static class WinFormsInputMetadata
             [
                 new("PushWindowGB", 1, false, null),
                 new("addLogMessages", 0, null, null),
+                new("btnAiDiffPromptDefault", 0, null, null),
                 new("chkMergeGraphLanesHavingCommonParent", 0, null, null),
                 new("chkRemotesFromServer", 0, null, null),
                 new("chkRenderGraphWithDiagonals", 1, null, null),
                 new("chkStraightenGraphDiagonals", 2, null, null),
                 new("flowLayoutPanel1", 0, null, null),
                 new("gbRevisionGraph", 0, false, null),
+                new("gbxAiDiffPrompt", 3, false, null),
+                new("lblAiDiffPromptPrefix", 1, null, null),
+                new("lblAiDiffPromptSuffix", 3, null, null),
                 new("mergeWindowGroup", 2, false, null),
                 new("nbMessages", 1, null, null),
                 new("tableLayoutPanel1", 0, null, null),
                 new("tableLayoutPanel2", 0, null, null),
                 new("tableLayoutPanel4", 0, null, null),
+                new("tlpnlAiDiffPrompt", 0, null, null),
                 new("tlpnlRevisionGraph", 0, null, null),
+                new("txtAiDiffPromptPrefix", 2, null, null),
+                new("txtAiDiffPromptSuffix", 4, null, null),
             ],
             ["GitUI.CommandsDialogs.SettingsDialog.Pages.DiffViewerSettingsPage"] =
             [
@@ -1509,10 +1518,13 @@ internal static class WinFormsInputMetadata
                 new("lblSearchRemotePattern", 19, null, null),
                 new("lblUseRemotes", 24, null, null),
                 new("nestedPatternLab", 20, null, null),
+                new("panel1", 7, null, null),
                 new("remoteGrp", 28, false, null),
                 new("revisionDataGrp", 27, false, null),
                 new("splitContainer1", 2, null, null),
+                new("tableLayoutPanel1", 3, null, null),
                 new("tableLayoutPanel2", 17, null, null),
+                new("tableLayoutPanel3", 14, null, null),
                 new("tableLayoutPanel4", 16, null, null),
                 new("toolStripManageCategories", 5, null, null),
             ],
@@ -1576,6 +1588,7 @@ internal static class WinFormsInputMetadata
             ["GitUI.CommandsDialogs.SettingsDialog.Plugins.PluginSettingsPage"] =
             [
                 new("labelNoSettings", 1, null, null),
+                new("tableLayoutPanel1", 3, null, null),
             ],
             ["GitUI.CommandsDialogs.SettingsDialog.SettingsPageHeader"] =
             [
@@ -1778,6 +1791,7 @@ internal static class WinFormsInputMetadata
                 new("_NO_TRANSLATE_BranchInfo", 5, null, null),
                 new("commitSummaryUserControl1", 6, false, null),
                 new("flowLayoutPanel1", 10, null, null),
+                new("gbResetType", 0, false, null),
                 new("tableLayoutPanel1", 7, null, null),
                 new("tableLayoutPanel2", 0, null, null),
             ],
@@ -1818,6 +1832,7 @@ internal static class WinFormsInputMetadata
                 new("btnBrowse", 2, null, null),
                 new("btnOk", 3, null, null),
                 new("lblSelectFiles", 0, null, null),
+                new("tableLayoutPanel1", 0, null, null),
                 new("txtFilePath", 1, null, null),
             ],
             ["GitUI.ScriptsEngine.SimplePrompt"] =
@@ -1897,6 +1912,7 @@ internal static class WinFormsInputMetadata
                 new("Password", 1, null, null),
                 new("SendInput", 3, null, null),
                 new("ShowPassword", 2, null, null),
+                new("TableLayoutPanel", 1, null, null),
             ],
             ["GitUI.UserControls.RemotesComboboxControl"] =
             [
@@ -2578,6 +2594,7 @@ internal static class WinFormsInputMetadata
                 new("subdirectoryLabel", "Label"),
                 new("tableLayoutPanel1", "TableLayoutPanel"),
                 new("tpnlMain", "TableLayoutPanel"),
+                new("ttHints", "ToolTip"),
             ],
             ["GitUI.CommandsDialogs.FormCommandlineHelp"] =
             [
@@ -2734,6 +2751,7 @@ internal static class WinFormsInputMetadata
                 new("btnSwap", "Button"),
                 new("ckCompareToMergeBase", "CheckBox"),
                 new("diffOptionsPanel", "FlowLayoutPanel"),
+                new("diffShowInFileTreeToolStripMenuItem", "ToolStripMenuItem"),
                 new("firstCommitGroup", "GroupBox"),
                 new("firstCommitPanel", "FlowLayoutPanel"),
                 new("lblFirstCommit", "Label"),
@@ -2796,10 +2814,12 @@ internal static class WinFormsInputMetadata
                 new("showLineNumbersToolStripMenuItem", "ToolStripMenuItem"),
                 new("showOriginalFilePathToolStripMenuItem", "ToolStripMenuItem"),
                 new("simplifyMergesToolStripMenuItem", "ToolStripMenuItem"),
+                new("splitContainer1", "SplitContainer"),
                 new("tabControl1", "GitUI.CommandsDialogs.FullBleedTabControl"),
                 new("toolStripBlameOptions", "ToolStripDropDownButton"),
                 new("toolStripSeparator1", "ToolStripSeparator"),
                 new("toolStripSeparator2", "ToolStripSeparator"),
+                new("toolStripSeparator3", "ToolStripSeparator"),
                 new("toolStripSeparator4", "ToolStripSeparator"),
                 new("toolStripSeparator5", "ToolStripSeparator"),
                 new("toolStripSplitLoad", "ToolStripSplitButton"),
@@ -3145,9 +3165,11 @@ internal static class WinFormsInputMetadata
                 new("ContextSaveBaseAs", "ToolStripMenuItem"),
                 new("ContextSaveLocalAs", "ToolStripMenuItem"),
                 new("ContextSaveRemoteAs", "ToolStripMenuItem"),
+                new("FileName", "DataGridViewTextBoxColumn"),
                 new("OpenMergetool", "ToolStripMenuItem"),
                 new("Rescan", "Button"),
                 new("Reset", "Button"),
+                new("authorDataGridViewTextBoxColumn1", "DataGridViewTextBoxColumn"),
                 new("baseFileName", "Label"),
                 new("conflictDescription", "Label"),
                 new("customMergetool", "ToolStripMenuItem"),
@@ -3200,6 +3222,7 @@ internal static class WinFormsInputMetadata
                 new("buttonDiscard", "Button"),
                 new("buttonOk", "Button"),
                 new("flowLayoutPanel4", "FlowLayoutPanel"),
+                new("label10", "Label"),
                 new("labelInstantSaveNotice", "Label"),
                 new("panelCurrentSettingsPage", "Panel"),
                 new("settingsTreeView", "GitUI.CommandsDialogs.SettingsDialog.SettingsTreeViewUserControl"),
@@ -3291,6 +3314,7 @@ internal static class WinFormsInputMetadata
                 new("panel2", "Panel"),
                 new("saveAsToolStripMenuItem", "ToolStripMenuItem"),
                 new("splitContainer1", "SplitContainer"),
+                new("toolTip", "ToolTip"),
             ],
             ["GitUI.CommandsDialogs.FormViewPatch"] =
             [
@@ -3335,6 +3359,8 @@ internal static class WinFormsInputMetadata
                 new("initNewRepositoryToolStripMenuItem", "ToolStripMenuItem"),
                 new("openToolStripMenuItem", "ToolStripMenuItem"),
                 new("toolStripMenuItem1", "ToolStripSeparator"),
+                new("toolStripMenuItem2", "ToolStripMenuItem"),
+                new("toolStripMenuItem4", "ToolStripMenuItem"),
                 new("toolStripSeparator12", "ToolStripSeparator"),
                 new("tsmiFavouriteRepositories", "ToolStripMenuItem"),
                 new("tsmiRecentRepositories", "ToolStripMenuItem"),
@@ -3615,6 +3641,7 @@ internal static class WinFormsInputMetadata
                 new("chkFillRefLabels", "CheckBox"),
                 new("chkHighlightAuthored", "CheckBox"),
                 new("chkUseSystemVisualStyle", "CheckBox"),
+                new("cmsOpenThemeFolders", "ContextMenuStrip"),
                 new("gbRevisionGraph", "GroupBox"),
                 new("gbTheme", "GroupBox"),
                 new("lblRestartNeeded", "Label"),
@@ -3697,18 +3724,25 @@ internal static class WinFormsInputMetadata
             [
                 new("PushWindowGB", "GroupBox"),
                 new("addLogMessages", "CheckBox"),
+                new("btnAiDiffPromptDefault", "Button"),
                 new("chkMergeGraphLanesHavingCommonParent", "CheckBox"),
                 new("chkRemotesFromServer", "CheckBox"),
                 new("chkRenderGraphWithDiagonals", "CheckBox"),
                 new("chkStraightenGraphDiagonals", "CheckBox"),
                 new("flowLayoutPanel1", "FlowLayoutPanel"),
                 new("gbRevisionGraph", "GroupBox"),
+                new("gbxAiDiffPrompt", "GroupBox"),
+                new("lblAiDiffPromptPrefix", "Label"),
+                new("lblAiDiffPromptSuffix", "Label"),
                 new("mergeWindowGroup", "GroupBox"),
                 new("nbMessages", "TextBox"),
                 new("tableLayoutPanel1", "TableLayoutPanel"),
                 new("tableLayoutPanel2", "TableLayoutPanel"),
                 new("tableLayoutPanel4", "TableLayoutPanel"),
+                new("tlpnlAiDiffPrompt", "TableLayoutPanel"),
                 new("tlpnlRevisionGraph", "TableLayoutPanel"),
+                new("txtAiDiffPromptPrefix", "TextBox"),
+                new("txtAiDiffPromptSuffix", "TextBox"),
             ],
             ["GitUI.CommandsDialogs.SettingsDialog.Pages.DiffViewerSettingsPage"] =
             [
@@ -3808,6 +3842,8 @@ internal static class WinFormsInputMetadata
             ],
             ["GitUI.CommandsDialogs.SettingsDialog.Pages.GitConfigAdvancedSettingsPage"] =
             [
+                new("lblCoreFsMonitor", "Label"),
+                new("lblCoreUntrackedCache", "Label"),
                 new("lblFetchPrune", "Label"),
                 new("lblMergeAutoStash", "Label"),
                 new("lblPullFF", "Label"),
@@ -3929,12 +3965,16 @@ internal static class WinFormsInputMetadata
                 new("lblSearchRemotePattern", "Label"),
                 new("lblUseRemotes", "Label"),
                 new("nestedPatternLab", "Label"),
+                new("panel1", "Panel"),
                 new("remoteGrp", "GroupBox"),
                 new("revisionDataGrp", "GroupBox"),
                 new("splitContainer1", "SplitContainer"),
+                new("tableLayoutPanel1", "TableLayoutPanel"),
                 new("tableLayoutPanel2", "TableLayoutPanel"),
+                new("tableLayoutPanel3", "TableLayoutPanel"),
                 new("tableLayoutPanel4", "TableLayoutPanel"),
                 new("toolStripManageCategories", "ToolStripEx"),
+                new("toolStripSeparator1", "ToolStripSeparator"),
             ],
             ["GitUI.CommandsDialogs.SettingsDialog.Pages.ScriptsSettingsPage"] =
             [
@@ -4008,6 +4048,7 @@ internal static class WinFormsInputMetadata
             ["GitUI.CommandsDialogs.SettingsDialog.Plugins.PluginSettingsPage"] =
             [
                 new("labelNoSettings", "Label"),
+                new("tableLayoutPanel1", "TableLayoutPanel"),
             ],
             ["GitUI.CommandsDialogs.SettingsDialog.SettingsPageHeader"] =
             [
@@ -4215,6 +4256,7 @@ internal static class WinFormsInputMetadata
                 new("tsmiBlame", "ToolStripMenuItem"),
                 new("tsmiCherryPickChanges", "ToolStripMenuItem"),
                 new("tsmiCommitSubmoduleChanges", "ToolStripMenuItem"),
+                new("tsmiCopyAiPromptToClipboard", "ToolStripMenuItem"),
                 new("tsmiCopyPaths", "GitUI.CommandsDialogs.Menus.CopyPathsToolStripMenuItem"),
                 new("tsmiDeleteFile", "ToolStripMenuItem"),
                 new("tsmiDenseTree", "ToolStripMenuItem"),
@@ -4386,6 +4428,7 @@ internal static class WinFormsInputMetadata
                 new("_NO_TRANSLATE_BranchInfo", "Label"),
                 new("commitSummaryUserControl1", "GitUI.UserControls.CommitSummaryUserControl"),
                 new("flowLayoutPanel1", "FlowLayoutPanel"),
+                new("gbResetType", "GroupBox"),
                 new("tableLayoutPanel1", "TableLayoutPanel"),
                 new("tableLayoutPanel2", "TableLayoutPanel"),
             ],
@@ -4563,6 +4606,7 @@ internal static class WinFormsInputMetadata
                 new("btnBrowse", "Button"),
                 new("btnOk", "Button"),
                 new("lblSelectFiles", "Label"),
+                new("tableLayoutPanel1", "TableLayoutPanel"),
                 new("txtFilePath", "TextBox"),
             ],
             ["GitUI.ScriptsEngine.SimplePrompt"] =
@@ -4675,6 +4719,7 @@ internal static class WinFormsInputMetadata
                 new("Password", "TextBox"),
                 new("SendInput", "Button"),
                 new("ShowPassword", "Button"),
+                new("TableLayoutPanel", "TableLayoutPanel"),
             ],
             ["GitUI.UserControls.RemotesComboboxControl"] =
             [
@@ -4905,6 +4950,7 @@ internal static class WinFormsInputMetadata
             ],
             ["GitUI.CommandsDialogs.CommitDialog.FormCommitTemplateSettings"] =
             [
+                new("MainPanel", null, null, true, null, new Avalonia.Thickness(9, 9, 9, 9), null, null, null, false, false),
                 new("_NO_TRANSLATE_comboBoxCommitTemplates", ["Top", "Left", "Right"], null, null, null, null, null, null, null, false, false),
                 new("_NO_TRANSLATE_numericMaxFirstLineLength", ["Left"], null, true, null, null, null, null, null, false, false),
                 new("_NO_TRANSLATE_numericMaxLineLength", ["Left"], null, true, null, null, null, null, null, false, false),
@@ -5308,6 +5354,7 @@ internal static class WinFormsInputMetadata
                 new("ToolStripFilters", null, "Top", null, null, null, null, null, null, false, false),
                 new("View", null, "Fill", null, new Avalonia.Thickness(0, 0, 0, 0), null, null, null, null, false, false),
                 new("ViewTab", null, null, null, new Avalonia.Thickness(0, 0, 0, 0), null, null, null, null, false, false),
+                new("splitContainer1", null, "Fill", null, null, null, null, null, null, false, false),
                 new("tabControl1", null, "Fill", null, new Avalonia.Thickness(0, 0, 0, 0), null, null, null, null, false, false),
             ],
             ["GitUI.CommandsDialogs.FormFormatPatch"] =
@@ -5654,6 +5701,7 @@ internal static class WinFormsInputMetadata
                 new("buttonDiscard", ["Bottom", "Left"], null, null, null, null, null, null, null, false, false),
                 new("buttonOk", ["Bottom", "Left"], null, null, null, null, null, null, null, false, false),
                 new("flowLayoutPanel4", null, "Right", true, null, null, null, null, null, false, false),
+                new("label10", null, null, true, null, null, null, null, null, false, false),
                 new("labelInstantSaveNotice", ["Bottom", "Left"], null, true, new Avalonia.Thickness(3, 2, 3, 0), null, "MiddleRight", null, null, false, false),
                 new("panelCurrentSettingsPage", null, "Fill", null, null, null, null, null, null, false, false),
                 new("settingsTreeView", null, "Fill", null, null, null, null, null, null, false, false),
@@ -6070,18 +6118,25 @@ internal static class WinFormsInputMetadata
             [
                 new("PushWindowGB", null, "Fill", true, null, new Avalonia.Thickness(8, 8, 8, 8), null, null, null, false, false),
                 new("addLogMessages", ["Left"], null, true, null, null, null, null, null, false, false),
+                new("btnAiDiffPromptDefault", null, null, true, null, null, null, null, null, false, false),
                 new("chkMergeGraphLanesHavingCommonParent", null, "Fill", true, null, null, null, null, null, false, false),
                 new("chkRemotesFromServer", null, "Top", true, null, null, null, null, null, false, false),
                 new("chkRenderGraphWithDiagonals", null, "Fill", true, null, null, null, null, null, false, false),
                 new("chkStraightenGraphDiagonals", null, "Fill", true, null, null, null, null, null, false, false),
                 new("flowLayoutPanel1", null, null, true, null, null, null, null, null, false, false),
                 new("gbRevisionGraph", null, "Fill", true, null, new Avalonia.Thickness(8, 8, 8, 8), null, null, null, false, false),
+                new("gbxAiDiffPrompt", null, "Fill", true, null, new Avalonia.Thickness(8, 8, 8, 8), null, null, null, false, false),
+                new("lblAiDiffPromptPrefix", null, "Fill", true, null, null, null, null, null, false, false),
+                new("lblAiDiffPromptSuffix", null, "Fill", true, null, null, null, null, null, false, false),
                 new("mergeWindowGroup", null, "Top", true, null, new Avalonia.Thickness(8, 8, 8, 8), null, null, null, false, false),
                 new("nbMessages", ["Top", "Right"], null, null, null, null, null, null, null, false, false),
                 new("tableLayoutPanel1", null, "Fill", true, null, null, null, null, null, false, false),
                 new("tableLayoutPanel2", null, "Fill", true, null, null, null, null, null, false, false),
                 new("tableLayoutPanel4", null, "Fill", true, null, null, null, null, null, false, false),
+                new("tlpnlAiDiffPrompt", null, "Fill", true, null, null, null, null, null, false, false),
                 new("tlpnlRevisionGraph", null, "Fill", true, null, null, null, null, null, false, false),
+                new("txtAiDiffPromptPrefix", null, "Fill", null, null, null, null, null, null, false, false),
+                new("txtAiDiffPromptSuffix", null, "Fill", null, null, null, null, null, null, false, false),
             ],
             ["GitUI.CommandsDialogs.SettingsDialog.Pages.DiffViewerSettingsPage"] =
             [
@@ -6177,6 +6232,8 @@ internal static class WinFormsInputMetadata
             ],
             ["GitUI.CommandsDialogs.SettingsDialog.Pages.GitConfigAdvancedSettingsPage"] =
             [
+                new("lblCoreFsMonitor", ["Left"], null, true, null, null, null, null, null, false, false),
+                new("lblCoreUntrackedCache", ["Left"], null, true, null, null, null, null, null, false, false),
                 new("lblFetchPrune", ["Left"], null, true, null, null, null, null, null, false, false),
                 new("lblMergeAutoStash", ["Left"], null, true, null, null, null, null, null, false, false),
                 new("lblPullFF", ["Left"], null, true, null, null, null, null, null, false, false),
@@ -6287,10 +6344,13 @@ internal static class WinFormsInputMetadata
                 new("lblSearchRemotePattern", ["Left"], null, true, new Avalonia.Thickness(2, 0, 2, 0), null, null, null, null, false, false),
                 new("lblUseRemotes", ["Left"], null, true, new Avalonia.Thickness(2, 0, 2, 0), null, null, null, null, false, false),
                 new("nestedPatternLab", ["Left"], null, true, new Avalonia.Thickness(2, 0, 2, 0), null, null, null, null, false, false),
+                new("panel1", null, "Top", true, null, new Avalonia.Thickness(0, 0, 0, 3), null, null, null, false, true),
                 new("remoteGrp", null, "Fill", true, null, null, null, null, null, false, false),
                 new("revisionDataGrp", null, "Fill", true, null, null, null, null, null, false, false),
                 new("splitContainer1", null, "Fill", null, new Avalonia.Thickness(2, 3, 2, 3), null, null, null, null, false, true),
+                new("tableLayoutPanel1", null, "Bottom", true, null, null, null, null, null, false, true),
                 new("tableLayoutPanel2", null, "Top", true, null, null, null, null, null, false, true),
+                new("tableLayoutPanel3", null, "Top", true, null, null, null, null, null, false, true),
                 new("tableLayoutPanel4", null, "Top", true, null, null, null, null, null, false, true),
                 new("toolStripManageCategories", null, null, null, new Avalonia.Thickness(0, 1, 0, 0), null, null, null, null, false, false),
             ],
@@ -6362,6 +6422,7 @@ internal static class WinFormsInputMetadata
             ["GitUI.CommandsDialogs.SettingsDialog.Plugins.PluginSettingsPage"] =
             [
                 new("labelNoSettings", ["Top", "Bottom", "Left", "Right"], null, true, null, null, "MiddleCenter", null, null, false, false),
+                new("tableLayoutPanel1", null, "Fill", null, null, null, null, null, null, false, false),
             ],
             ["GitUI.CommandsDialogs.SettingsDialog.SettingsPageHeader"] =
             [
@@ -6582,6 +6643,7 @@ internal static class WinFormsInputMetadata
                 new("_NO_TRANSLATE_BranchInfo", null, "Fill", true, new Avalonia.Thickness(4, 0, 4, 0), null, null, null, null, false, false),
                 new("commitSummaryUserControl1", null, "Fill", true, new Avalonia.Thickness(1, 1, 1, 1), null, null, null, null, false, false),
                 new("flowLayoutPanel1", null, "Bottom", true, new Avalonia.Thickness(1, 1, 1, 1), null, null, null, null, false, false),
+                new("gbResetType", null, "Fill", true, new Avalonia.Thickness(2, 2, 2, 2), new Avalonia.Thickness(11, 11, 11, 11), null, null, null, false, false),
                 new("tableLayoutPanel1", null, "Fill", true, new Avalonia.Thickness(2, 2, 2, 2), new Avalonia.Thickness(3, 3, 3, 3), null, null, null, false, false),
                 new("tableLayoutPanel2", null, "Fill", true, new Avalonia.Thickness(2, 2, 2, 2), null, null, null, null, false, false),
             ],
@@ -6623,6 +6685,7 @@ internal static class WinFormsInputMetadata
                 new("btnBrowse", null, "Fill", null, null, null, null, null, null, false, false),
                 new("btnOk", null, "Fill", true, null, null, null, null, null, false, false),
                 new("lblSelectFiles", null, "Fill", true, null, null, "MiddleLeft", null, null, false, false),
+                new("tableLayoutPanel1", null, "Fill", true, null, null, null, null, null, false, false),
                 new("txtFilePath", ["Left", "Right"], null, null, null, null, null, null, null, false, false),
             ],
             ["GitUI.ScriptsEngine.SimplePrompt"] =
@@ -6706,6 +6769,7 @@ internal static class WinFormsInputMetadata
             [
                 new("Password", null, "Fill", null, new Avalonia.Thickness(4, 4, 4, 4), null, null, null, null, false, false),
                 new("SendInput", null, null, true, null, null, null, null, null, false, false),
+                new("TableLayoutPanel", null, "Top", true, null, null, null, null, null, false, false),
             ],
             ["GitUI.UserControls.RemotesComboboxControl"] =
             [

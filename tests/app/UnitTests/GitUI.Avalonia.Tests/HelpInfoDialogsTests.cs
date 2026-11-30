@@ -37,10 +37,8 @@ public sealed class HelpInfoDialogsTests
         UserEnvironmentInformation.Initialise("9999999999999999999999999999999999abcdef", isDirty: true);
 
         EnvironmentInfo control = new();
-        EnvironmentInfo.TestAccessor accessor = control.GetTestAccessor();
-
-        accessor.CopyButton.Should().NotBeNull();
-        accessor.EnvironmentIssueInfo.Text.Should().Contain("Git Extensions");
+        control.FindControl<Button>("copyButton").Should().NotBeNull();
+        control.FindControl<TextBlock>("environmentIssueInfo")!.Text.Should().Contain("Git Extensions");
     }
 
     [AvaloniaTest]
@@ -164,6 +162,85 @@ public sealed class HelpInfoDialogsTests
         translation.Received(1).AddTranslationItem(nameof(FormOpenDirectory), "Load", "Text", "Open");
         translation.Received(1).AddTranslationItem(nameof(FormOpenDirectory), "folderBrowserButton", "Text", "&Browse...");
         translation.Received(1).AddTranslationItem(nameof(FormOpenDirectory), "folderGoUpButton", "toolTip1", "Go to parent directory...");
+        translation.Received(1).AddTranslationItem(nameof(FormOpenDirectory), "toolTip1", "ToolTipTitle", "Help");
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase("", "Help", "Go to parent directory...")]
+    [TestCase("German", "Hilfe", "Gehe zum übergeordneten Verzeichnis...")]
+    public async Task FormOpenDirectory_should_show_the_help_title_with_the_original_tooltip_translation(string language, string title, string text)
+    {
+        using TranslationTestScope translation = new(language);
+        using FormOpenDirectory form = new();
+        try
+        {
+            form.Show();
+            Dispatcher.UIThread.RunJobs();
+            form.UpdateLayout();
+            Button goUp = form.FindControl<Button>("folderGoUpButton")!;
+            TaskCompletionSource opening = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            goUp.PropertyChanged += (_, e) =>
+            {
+                if (e.Property == ToolTip.IsOpenProperty && ToolTip.GetIsOpen(goUp))
+                {
+                    opening.TrySetResult();
+                }
+            };
+
+            Point center = goUp.TranslatePoint(new Point(goUp.Bounds.Width / 2, goUp.Bounds.Height / 2), form)!.Value;
+            form.MouseMove(center);
+            await opening.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Dispatcher.UIThread.RunJobs();
+
+            ToolTip popup = ToolTip.GetTip(goUp).Should().BeOfType<ToolTip>().Subject;
+            popup.GetVisualDescendants().OfType<TextBlock>().Select(textBlock => textBlock.Text)
+                .Should().ContainInOrder(title, text);
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task FormOpenDirectory_should_expire_the_go_up_hint_while_still_hovering()
+    {
+        FormOpenDirectory form = new();
+        try
+        {
+            form.Show();
+            Dispatcher.UIThread.RunJobs();
+            form.UpdateLayout();
+            Button goUp = form.FindControl<Button>("folderGoUpButton")!;
+            TaskCompletionSource opening = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            TaskCompletionSource closing = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            goUp.PropertyChanged += (_, e) =>
+            {
+                if (e.Property == ToolTip.IsOpenProperty)
+                {
+                    if (ToolTip.GetIsOpen(goUp))
+                    {
+                        opening.TrySetResult();
+                    }
+                    else if (opening.Task.IsCompleted)
+                    {
+                        closing.TrySetResult();
+                    }
+                }
+            };
+
+            Point center = goUp.TranslatePoint(new Point(goUp.Bounds.Width / 2, goUp.Bounds.Height / 2), form)!.Value;
+            form.MouseMove(center);
+            await opening.Task.WaitAsync(TimeSpan.FromSeconds(3));
+            Task winner = await Task.WhenAny(closing.Task, Task.Delay(TimeSpan.FromSeconds(3)));
+            winner.Should().BeSameAs(closing.Task, "the Go Up hint should expire with the pointer stationary");
+            goUp.IsPointerOver.Should().BeTrue();
+        }
+        finally
+        {
+            form.Close();
+        }
     }
 
     [AvaloniaTest]

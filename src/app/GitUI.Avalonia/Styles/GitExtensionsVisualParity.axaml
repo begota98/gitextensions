@@ -1,6 +1,7 @@
 <Styles xmlns="https://github.com/avaloniaui"
         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
         xmlns:avaloniaEdit="https://github.com/avaloniaui/avaloniaedit"
+        xmlns:editorRendering="clr-namespace:AvaloniaEdit.Rendering;assembly=AvaloniaEdit"
         xmlns:compat="using:GitUI.Compat"
         xmlns:converters="using:Avalonia.Controls.Converters"
         xmlns:leftpanel="using:GitUI.LeftPanel">
@@ -388,6 +389,7 @@
           <SolidColorBrush x:Key="GitExtensionsNativeTreeSearchForegroundBrush" Color="#000000" />
           <SolidColorBrush x:Key="GitExtensionsNativeTreeDefaultBackgroundBrush" Color="#FFFFFF" />
           <SolidColorBrush x:Key="GitExtensionsNativeDisabledGutterBackgroundBrush" Color="#F4F7FC" />
+          <SolidColorBrush x:Key="GitExtensionsNativeGrayTextBrush" Color="#6D6D6D" />
           <x:Boolean x:Key="GitExtensionsToolStripSeparatorUseSystemVisualStyle">True</x:Boolean>
           <SolidColorBrush x:Key="GitExtensionsToolStripSeparatorDarkBrush" Color="#BDBDBD" />
           <SolidColorBrush x:Key="GitExtensionsToolStripSeparatorLightBrush" Color="#FFFFFF" />
@@ -600,6 +602,7 @@
           <SolidColorBrush x:Key="GitExtensionsNativeTreeSearchForegroundBrush" Color="#BEBEBE" />
           <SolidColorBrush x:Key="GitExtensionsNativeTreeDefaultBackgroundBrush" Color="#323232" />
           <SolidColorBrush x:Key="GitExtensionsNativeDisabledGutterBackgroundBrush" Color="#3C3F41" />
+          <SolidColorBrush x:Key="GitExtensionsNativeGrayTextBrush" Color="#969696" />
           <x:Boolean x:Key="GitExtensionsToolStripSeparatorUseSystemVisualStyle">False</x:Boolean>
           <SolidColorBrush x:Key="GitExtensionsToolStripSeparatorDarkBrush" Color="#404040" />
           <SolidColorBrush x:Key="GitExtensionsToolStripSeparatorLightBrush" Color="#101010" />
@@ -835,6 +838,12 @@
   </Style>
   <Style Selector="ComboBox:pointerover">
     <Setter Property="BorderBrush" Value="{DynamicResource GitExtensionsHighlightBackgroundBrush}" />
+  </Style>
+  <Style Selector="TextBox.gitextensions-combo-watermark /template/ TextBlock#PART_Placeholder,
+                   TextBox.gitextensions-combo-watermark /template/ TextBlock#PART_FloatingPlaceholder">
+    <Setter Property="Foreground" Value="{DynamicResource GitExtensionsNativeGrayTextBrush}" />
+    <Setter Property="FontStyle" Value="Italic" />
+    <Setter Property="Opacity" Value="1" />
   </Style>
   <Style Selector="ComboBox:disabled">
     <Setter Property="Foreground" Value="{DynamicResource GitExtensionsDisabledForegroundBrush}" />
@@ -1602,6 +1611,9 @@
   <Style Selector="avaloniaEdit|TextEditor.gitextensions-diff-editor avaloniaEdit|TextArea">
     <Setter Property="SelectionBrush" Value="{DynamicResource GitExtensionsSelectionBackgroundBrush}" />
     <Setter Property="SelectionForeground" Value="{DynamicResource GitExtensionsSelectionForegroundBrush}" />
+  </Style>
+  <Style Selector="editorRendering|TextView">
+    <Setter Property="NonPrintableCharacterBrush" Value="{DynamicResource GitExtensionsEditorWhitespaceBrush}" />
   </Style>
   <Style Selector="FlyoutPresenter.gitextensions-toolstrip-flyout">
     <Setter Property="MinWidth" Value="0" />

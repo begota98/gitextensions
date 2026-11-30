@@ -1,10 +1,15 @@
-﻿using System.ComponentModel.Design;
+using System.ComponentModel.Design;
 using System.Diagnostics;
+using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
+using Avalonia.Input;
 using Avalonia.Interactivity;
+using Avalonia.LogicalTree;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using GitCommands;
 using GitCommands.Git;
 using GitCommands.UserRepositoryHistory;
@@ -67,8 +72,8 @@ public sealed class RemotesTests
     {
         FormRemotes form = new();
 
-        form.GetTestAccessor().RemoteName.Should().NotBeNull();
-        form.GetTestAccessor().Save.Should().NotBeNull();
+        form.GetRemoteTestAccessor().RemoteName.Should().NotBeNull();
+        form.GetRemoteTestAccessor().Save.Should().NotBeNull();
         form.FindControl<ComboBox>("Url").Should().NotBeNull();
         form.FindControl<Label>("labelPushUrl")!.IsVisible.Should().BeFalse("the push url row shows only with a separate push url");
         SourceDataGridView remoteBranches = form.FindControl<SourceDataGridView>("RemoteBranches")!;
@@ -95,6 +100,76 @@ public sealed class RemotesTests
         form.FindControl<Control>("pnlMgtDetails")!.Height.Should().Be(138);
         form.FindControl<Control>("tblpnlMgtDetails")!.Height.Should().Be(116);
         form.FindControl<Control>("comboBoxPushUrl")!.IsVisible.Should().BeTrue();
+    }
+
+    [AvaloniaTest]
+    [TestCase("Url")]
+    [TestCase("comboBoxPushUrl")]
+    public async Task FormRemotes_should_suggest_and_append_remote_history_in_the_editable_url(string controlName)
+    {
+        using AppSettingsTestScope settings = new();
+        const string prefix = "ssh://example.invalid/Team/Pro";
+        const string first = prefix + "ject.git";
+        const string second = prefix + "posal.git";
+        const string unrelated = "ssh://example.invalid/Team/Archive.git";
+        await RepositoryHistoryManager.Remotes.SaveRecentHistoryAsync([new(first), new(second), new(unrelated)]);
+        GitModule module = CreateRepositoryWithCommit();
+        using FormRemotes form = new(CreateCommands(module));
+        try
+        {
+            form.Show();
+            form.FindControl<CheckBox>("checkBoxSepPushUrl")!.IsChecked = true;
+            form.UpdateLayout();
+            Dispatcher.UIThread.RunJobs();
+            ComboBox url = form.FindControl<ComboBox>(controlName)!;
+            TextBox editor = url.GetVisualDescendants().OfType<TextBox>().Single(control => control.Name == "PART_EditableTextBox");
+            editor.Focus().Should().BeTrue();
+            editor.SelectAll();
+            form.KeyTextInput(prefix);
+            Dispatcher.UIThread.RunJobs();
+
+            string[] matching = url.Items.Cast<string>().Where(item => item.StartsWith(prefix, StringComparison.Ordinal)).ToArray();
+            matching.Should().BeEquivalentTo(new[] { first, second });
+            Popup suggestions = url.GetLogicalDescendants().OfType<Popup>().Single(popup =>
+                popup.IsOpen && ReferenceEquals(popup.PlacementTarget, editor));
+            ListBox list = suggestions.Child.Should().BeOfType<ListBox>().Which;
+            list.Items.Cast<string>().Should().Equal(matching);
+            url.Text.Should().Be(matching[0]);
+            (editor.SelectionStart, editor.SelectionEnd).Should().Be((prefix.Length, matching[0].Length));
+            url.Items.Cast<string>().Should().Contain(unrelated);
+            url.IsDropDownOpen.Should().BeFalse();
+
+            form.KeyPress(Key.Down, RawInputModifiers.None, PhysicalKey.ArrowDown, null);
+            form.KeyPress(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, null);
+            url.Text.Should().Be(matching[1]);
+            suggestions.IsOpen.Should().BeFalse();
+            form.IsVisible.Should().BeTrue();
+
+            editor.SelectAll();
+            form.KeyTextInput(prefix);
+            Dispatcher.UIThread.RunJobs();
+            suggestions.IsOpen.Should().BeTrue();
+            form.KeyPress(Key.Escape, RawInputModifiers.None, PhysicalKey.Escape, null);
+            url.Text.Should().Be(prefix);
+            suggestions.IsOpen.Should().BeFalse();
+            form.IsVisible.Should().BeTrue();
+
+            editor.SelectAll();
+            form.KeyTextInput(prefix[..^1]);
+            Dispatcher.UIThread.RunJobs();
+            suggestions.IsOpen.Should().BeTrue();
+            Control suggestion = list.ContainerFromIndex(1)!;
+            TopLevel popupRoot = TopLevel.GetTopLevel(suggestion)!;
+            Point click = suggestion.TranslatePoint(new Rect(suggestion.Bounds.Size).Center, popupRoot)!.Value;
+            popupRoot.MouseDown(click, MouseButton.Left);
+            popupRoot.MouseUp(click, MouseButton.Left);
+            url.Text.Should().Be(matching[1]);
+            suggestions.IsOpen.Should().BeFalse();
+        }
+        finally
+        {
+            form.Close();
+        }
     }
 
     [AvaloniaTest]
@@ -154,7 +229,7 @@ public sealed class RemotesTests
         try
         {
             form.FindControl<Control>("pnlMgtPuttySsh")!.IsVisible.Should().Be(OperatingSystem.IsWindows() && GitSshHelpers.IsPlink);
-            FormRemotes.TestAccessor accessor = form.GetTestAccessor();
+            FormRemotesTestSupport.Accessor accessor = form.GetRemoteTestAccessor();
 
             // No remotes yet: the management panel creates a new one.
             accessor.Delete.IsEnabled.Should().BeFalse();
@@ -192,6 +267,276 @@ public sealed class RemotesTests
         {
             form.Close();
             await RepositoryHistoryManager.Remotes.RemoveRecentAsync(url);
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void FormRemotes_should_keep_the_remote_and_its_refs_when_config_is_already_locked(bool useLinkedWorktree)
+    {
+        GitModule module = CreateRepositoryWithCommit();
+        module.GitExecutable.RunCommand("remote add origin https://example.invalid/origin.git").Should().BeTrue();
+        module.GitExecutable.RunCommand("remote add upstream https://example.invalid/upstream.git").Should().BeTrue();
+        module.GitExecutable.RunCommand("update-ref refs/remotes/origin/main HEAD").Should().BeTrue();
+        string lockPath = Path.Combine(_workingDirectory, ".git", "config.lock");
+        GitModule dialogModule = module;
+        if (useLinkedWorktree)
+        {
+            string worktreePath = Path.Combine(_workingDirectory, "linked worktree");
+            module.GitExecutable.RunCommand(new GitArgumentBuilder("worktree") { "add", "--detach", worktreePath.Quote() }).Should().BeTrue();
+            dialogModule = new GitModule(_serviceContainer.GetRequiredService<IGitExecutorProvider>(), worktreePath);
+        }
+
+        using FormRemotes form = new(CreateCommands(dialogModule));
+        form.Show();
+        try
+        {
+            FormRemotesTestSupport.Accessor accessor = form.GetRemoteTestAccessor();
+            accessor.RemoteName.Text.Should().Be("origin");
+            File.WriteAllText(lockPath, string.Empty);
+
+            Action delete = () => accessor.Delete.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            delete.Should().NotThrow();
+
+            accessor.RemoteName.Text.Should().Be("origin");
+            accessor.Delete.IsEnabled.Should().BeTrue();
+            module.GetRemoteNames().Should().BeEquivalentTo("origin", "upstream");
+            module.GitExecutable.GetOutput("show-ref --verify refs/remotes/origin/main").Should().Contain("refs/remotes/origin/main");
+            _messageBoxes.Messages.Should().Contain(message => message.Contains(lockPath, StringComparison.OrdinalIgnoreCase));
+
+            File.Delete(lockPath);
+            delete();
+
+            module.GetRemoteNames().Should().Equal("upstream");
+            accessor.RemoteName.Text.Should().Be("upstream");
+            module.GitExecutable.RunCommand("show-ref --verify --quiet refs/remotes/origin/main", throwOnErrorExit: false).Should().BeFalse();
+        }
+        finally
+        {
+            File.Delete(lockPath);
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void FormRemotes_should_show_Git_errors_when_a_confirmed_remote_was_removed_externally()
+    {
+        GitModule module = CreateRepositoryWithCommit();
+        module.GitExecutable.RunCommand("remote add origin https://example.invalid/origin.git").Should().BeTrue();
+        module.GitExecutable.RunCommand("remote add upstream https://example.invalid/upstream.git").Should().BeTrue();
+        using FormRemotes form = new(CreateCommands(module));
+        form.Show();
+        try
+        {
+            FormRemotesTestSupport.Accessor accessor = form.GetRemoteTestAccessor();
+            accessor.RemoteName.Text.Should().Be("origin");
+            _messageBoxes.BeforeYesNo = () => module.GitExecutable.RunCommand("remote remove origin").Should().BeTrue();
+
+            Action delete = () => accessor.Delete.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            delete.Should().NotThrow();
+
+            module.GetRemoteNames().Should().Equal("upstream");
+            accessor.RemoteName.Text.Should().Be("origin");
+            _messageBoxes.Messages.Should().Contain(message => message.Contains("No such remote", StringComparison.OrdinalIgnoreCase));
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void FormRemotes_should_delete_the_remote_selected_before_confirmation()
+    {
+        GitModule module = CreateRepositoryWithCommit();
+        module.GitExecutable.RunCommand("remote add origin https://example.invalid/origin.git").Should().BeTrue();
+        module.GitExecutable.RunCommand("remote add upstream https://example.invalid/upstream.git").Should().BeTrue();
+        using FormRemotes form = new(CreateCommands(module));
+        form.Show();
+        try
+        {
+            FormRemotesTestSupport.Accessor accessor = form.GetRemoteTestAccessor();
+            accessor.RemoteName.Text.Should().Be("origin");
+            ListBox remotes = form.FindControl<ListBox>("Remotes")!;
+            _messageBoxes.BeforeYesNo = () =>
+            {
+                remotes.SelectedIndex = remotes.ItemCount - 1;
+                accessor.RemoteName.Text.Should().Be("upstream");
+            };
+
+            accessor.Delete.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            module.GetRemoteNames().Should().Equal("upstream");
+            accessor.RemoteName.Text.Should().Be("upstream");
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase("Project.git", true)]
+    [TestCase("project.git", false)]
+    [TestCase("", false)]
+    public async Task FormRemotes_should_preserve_a_separate_case_sensitive_push_path(string pushPath, bool keepSeparate)
+    {
+        GitModule module = CreateRepositoryWithCommit();
+        string remoteDirectory = $"ssh://git@example.invalid/{Guid.NewGuid():N}/";
+        string fetchUrl = remoteDirectory + "project.git";
+        string pushUrl = pushPath.Length == 0 ? string.Empty : remoteDirectory + pushPath;
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("remote") { "add", "origin", fetchUrl }).Should().BeTrue();
+        FormRemotes form = new(CreateCommands(module));
+        try
+        {
+            form.Show();
+            FormRemotesTestSupport.Accessor accessor = form.GetRemoteTestAccessor();
+            accessor.RemoteName.Text.Should().Be("origin");
+            CheckBox separate = form.FindControl<CheckBox>("checkBoxSepPushUrl")!;
+            ComboBox push = form.FindControl<ComboBox>("comboBoxPushUrl")!;
+            separate.IsChecked = true;
+            push.Text = pushUrl;
+            _messageBoxes.NextYesNoResult = WinFormsShims.DialogResult.No;
+            accessor.Save.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            module.GitExecutable.GetOutput("remote get-url origin").Trim().Should().Be(fetchUrl);
+            module.GitExecutable.GetOutput("remote get-url --push origin").Trim().Should().Be(keepSeparate ? pushUrl : fetchUrl);
+            separate.IsChecked.Should().Be(keepSeparate);
+        }
+        finally
+        {
+            form.Close();
+            await RepositoryHistoryManager.Remotes.RemoveRecentAsync(fetchUrl);
+            if (keepSeparate)
+            {
+                await RepositoryHistoryManager.Remotes.RemoveRecentAsync(pushUrl);
+            }
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase("renamed", false)]
+    [TestCase("upstream", false)]
+    [TestCase("renamed", true)]
+    public async Task FormRemotes_should_write_new_settings_only_after_the_remote_rename_succeeds(string newName, bool lockConfig)
+    {
+        GitModule module = CreateRepositoryWithCommit();
+        string remoteDirectory = $"ssh://git@example.invalid/{Guid.NewGuid():N}/";
+        string originalUrl = remoteDirectory + "origin.git";
+        string upstreamUrl = remoteDirectory + "upstream.git";
+        string editedUrl = remoteDirectory + "edited.git";
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("remote") { "add", "origin", originalUrl }).Should().BeTrue();
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("remote") { "add", "upstream", upstreamUrl }).Should().BeTrue();
+        module.GitExecutable.RunCommand("config branch.main.remote origin").Should().BeTrue();
+        string lockPath = Path.Combine(_workingDirectory, ".git", "config.lock");
+        bool succeeds = newName == "renamed" && !lockConfig;
+        FormRemotes form = new(CreateCommands(module));
+        try
+        {
+            form.Show();
+            FormRemotesTestSupport.Accessor accessor = form.GetRemoteTestAccessor();
+            accessor.RemoteName.Text.Should().Be("origin");
+            accessor.RemoteName.Text = newName;
+            form.FindControl<ComboBox>("Url")!.Text = editedUrl;
+            _messageBoxes.NextYesNoResult = WinFormsShims.DialogResult.No;
+            if (lockConfig)
+            {
+                File.WriteAllText(lockPath, string.Empty);
+            }
+
+            accessor.Save.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            module.GitExecutable.GetOutput("remote get-url upstream").Trim().Should().Be(upstreamUrl);
+            if (succeeds)
+            {
+                module.GetRemoteNames().Should().BeEquivalentTo(new[] { "renamed", "upstream" });
+                module.GitExecutable.GetOutput("remote get-url renamed").Trim().Should().Be(editedUrl);
+                module.GitExecutable.GetOutput("config --get branch.main.remote").Trim().Should().Be("renamed");
+                accessor.RemoteName.Text.Should().Be("renamed");
+            }
+            else
+            {
+                module.GetRemoteNames().Should().BeEquivalentTo(new[] { "origin", "upstream" });
+                module.GitExecutable.GetOutput("remote get-url origin").Trim().Should().Be(originalUrl);
+                module.GitExecutable.GetOutput("config --get branch.main.remote").Trim().Should().Be("origin");
+                accessor.RemoteName.Text.Should().Be("origin");
+                string expectedError = lockConfig ? "lock" : newName;
+                _messageBoxes.Messages.Should().Contain(message => message.Contains(expectedError, StringComparison.OrdinalIgnoreCase));
+            }
+        }
+        finally
+        {
+            File.Delete(lockPath);
+            form.Close();
+            await RepositoryHistoryManager.Remotes.RemoveRecentAsync(originalUrl);
+            await RepositoryHistoryManager.Remotes.RemoveRecentAsync(editedUrl);
+        }
+    }
+
+    [AvaloniaTest]
+    public void FormRemotes_should_size_shared_label_columns_to_the_translated_private_key_caption()
+    {
+        GitModule module = CreateRepositoryWithCommit();
+        using FormRemotes form = new(CreateCommands(module));
+        form.FindControl<Label>("label3")!.Content = "Datei mit dem privaten SSH-Schlüssel für das Repository";
+        try
+        {
+            form.Show();
+            Dispatcher.UIThread.RunJobs();
+
+            Grid details = form.FindControl<Grid>("tblpnlMgtDetails")!;
+            Grid ssh = form.FindControl<Grid>("tableLayoutPanel1")!;
+            details.ColumnDefinitions[0].Width.Value.Should().BeGreaterThan(106);
+            ssh.ColumnDefinitions[0].Width.Should().Be(details.ColumnDefinitions[0].Width);
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void FormRemotes_should_sort_pull_behaviors_by_merge_branch_and_preserve_selection()
+    {
+        GitModule module = CreateRepositoryWithCommit();
+        module.AddRemote("origin", Path.Combine(_workingDirectory, "other")).Should().BeEmpty();
+        module.GitExecutable.RunCommand("branch zebra").Should().BeTrue();
+        module.SetSetting("branch.main.remote", "origin");
+        module.SetSetting("branch.main.merge", "refs/heads/zebra");
+        module.SetSetting("branch.zebra.remote", "origin");
+        module.SetSetting("branch.zebra.merge", "refs/heads/main");
+        using FormRemotes form = new(CreateCommands(module)) { PreselectLocalOnLoad = "main" };
+        try
+        {
+            form.Show();
+            Dispatcher.UIThread.RunJobs();
+            ListBox branches = form.FindControl<ListBox>("RemoteBranches")!;
+            SourceColumnHeader mergeWith = form.FindControl<SourceColumnHeader>("MergeWith")!;
+            IGitRef originalSelection = branches.SelectedItem.Should().BeAssignableTo<IGitRef>().Subject;
+            originalSelection.LocalName.Should().Be("main");
+            BranchNames().Should().Equal("main", "zebra");
+            branches.Items.Cast<IGitRef>().Select(branch => branch.MergeWith).Should().Equal("zebra", "main");
+            Point header = mergeWith.TranslatePoint(new Rect(mergeWith.Bounds.Size).Center, form)!.Value;
+
+            ClickHeader();
+            BranchNames().Should().Equal("zebra", "main");
+            branches.SelectedItem.Should().BeSameAs(originalSelection);
+
+            ClickHeader();
+            BranchNames().Should().Equal("main", "zebra");
+            branches.SelectedItem.Should().BeSameAs(originalSelection);
+
+            IEnumerable<string> BranchNames() => branches.Items.Cast<IGitRef>().Select(branch => branch.LocalName);
+
+            void ClickHeader()
+            {
+                form.MouseDown(header, MouseButton.Left);
+                form.MouseUp(header, MouseButton.Left);
+            }
+        }
+        finally
+        {
+            form.Close();
         }
     }
 
@@ -242,7 +587,7 @@ public sealed class RemotesTests
         form.Show();
         try
         {
-            form.GetTestAccessor().TabControl.SelectedItem.Should().Be(form.FindControl<TabItem>("tabPage2"),
+            form.GetRemoteTestAccessor().TabControl.SelectedItem.Should().Be(form.FindControl<TabItem>("tabPage2"),
                 "preselecting a local branch opens the default pull behavior tab");
 
             SourceDataGridView remoteBranches = form.FindControl<SourceDataGridView>("RemoteBranches")!;
@@ -268,6 +613,139 @@ public sealed class RemotesTests
     }
 
     [AvaloniaTest]
+    [TestCase("origin")]
+    [TestCase("Origin")]
+    public void FormRemotes_should_select_the_exact_configured_tracking_remote(string trackingRemote)
+    {
+        GitModule module = CreateRepositoryWithCommit();
+        module.AddRemote("origin", Path.Combine(_workingDirectory, "first")).Should().BeEmpty();
+        module.AddRemote("Origin", Path.Combine(_workingDirectory, "second")).Should().BeEmpty();
+        module.SetSetting("branch.main.remote", trackingRemote);
+        module.SetSetting("branch.main.merge", "refs/heads/integration");
+        using FormRemotes form = new(CreateCommands(module)) { PreselectLocalOnLoad = "main" };
+        try
+        {
+            form.Show();
+            Dispatcher.UIThread.RunJobs();
+
+            ComboBox remote = form.FindControl<ComboBox>("RemoteRepositoryCombo")!;
+            remote.Items.OfType<string>().Should().Contain(["origin", "Origin"]);
+            remote.SelectedItem.Should().Be(trackingRemote);
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase("origin")]
+    [TestCase("team/review")]
+    public void FormRemotes_default_merge_dropdown_should_only_include_the_selected_remotes_branches(string remoteName)
+    {
+        GitModule module = CreateRepositoryWithCommit();
+        module.AddRemote(remoteName, Path.Combine(_workingDirectory, "first")).Should().BeEmpty();
+        module.AddRemote(remoteName + "-archive", Path.Combine(_workingDirectory, "second")).Should().BeEmpty();
+        module.AddRemote("backup", Path.Combine(_workingDirectory, "third")).Should().BeEmpty();
+        module.SetSetting("branch.main.remote", remoteName);
+        module.SetSetting("branch.main.merge", "refs/heads/integration");
+
+        string head = module.GetCurrentCheckout().ToString();
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("update-ref") { $"refs/remotes/{remoteName}/integration", head }).Should().BeTrue();
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("update-ref") { $"refs/remotes/{remoteName}-archive/archived", head }).Should().BeTrue();
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("update-ref") { $"refs/remotes/backup/{remoteName}-related", head }).Should().BeTrue();
+
+        using FormRemotes form = new(CreateCommands(module)) { PreselectLocalOnLoad = "main" };
+        try
+        {
+            form.Show();
+            Dispatcher.UIThread.RunJobs();
+            ComboBox merge = form.FindControl<ComboBox>("DefaultMergeWithCombo")!;
+            merge.IsDropDownOpen = true;
+            Dispatcher.UIThread.RunJobs();
+
+            merge.IsDropDownOpen.Should().BeTrue();
+            merge.Items.OfType<string>().Should().Equal(string.Empty, "integration");
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase("previous-remote", false)]
+    [TestCase("previous-remote", true)]
+    [TestCase(".", false)]
+    public void FormRemotes_should_preserve_an_unlisted_tracking_remote_until_it_is_edited(string savedRemote, bool editMerge)
+    {
+        GitModule module = CreateRepositoryWithCommit();
+        module.AddRemote("origin", Path.Combine(_workingDirectory, "other")).Should().BeEmpty();
+        module.GitExecutable.RunCommand("branch release").Should().BeTrue();
+        module.SetSetting("branch.main.remote", savedRemote);
+        module.SetSetting("branch.main.merge", "refs/heads/original");
+        using FormRemotes form = new(CreateCommands(module)) { PreselectLocalOnLoad = "main" };
+        try
+        {
+            form.Show();
+            Dispatcher.UIThread.RunJobs();
+            SourceDataGridView branches = form.FindControl<SourceDataGridView>("RemoteBranches")!;
+            ComboBox remote = form.FindControl<ComboBox>("RemoteRepositoryCombo")!;
+            ComboBox merge = form.FindControl<ComboBox>("DefaultMergeWithCombo")!;
+            ((IGitRef)branches.SelectedItem!).LocalName.Should().Be("main");
+            remote.SelectedItem.Should().Be(string.Empty);
+            merge.Text.Should().Be("original");
+            if (editMerge)
+            {
+                merge.Text = "integration";
+            }
+
+            branches.SelectedItem = branches.Items.Cast<IGitRef>().Single(branch => branch.LocalName == "release");
+            Dispatcher.UIThread.RunJobs();
+
+            module.GetSetting("branch.main.remote").Should().Be(savedRemote);
+            module.GetSetting("branch.main.merge").Should().Be(editMerge ? "refs/heads/integration" : "refs/heads/original");
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task FormRemotes_should_keep_the_default_merge_ref_when_only_the_remote_changes()
+    {
+        GitModule module = CreateRepositoryWithCommit();
+        module.AddRemote("origin", Path.Combine(_workingDirectory, "other")).Should().BeEmpty();
+        using FormRemotes form = new(CreateCommands(module)) { PreselectLocalOnLoad = "main" };
+        try
+        {
+            form.Show();
+            Dispatcher.UIThread.RunJobs();
+            ComboBox remote = form.FindControl<ComboBox>("RemoteRepositoryCombo")!;
+            ComboBox merge = form.FindControl<ComboBox>("DefaultMergeWithCombo")!;
+            remote.SelectedItem.Should().Be(string.Empty);
+            merge.Text.Should().BeNullOrEmpty();
+            remote.SelectedItem = "origin";
+            remote.Focus().Should().BeTrue();
+            form.FindControl<TextBox>("LocalBranchNameEdit")!.Focus().Should().BeTrue();
+
+            await WaitUntilAsync(() => module.GetSetting("branch.main.remote") == "origin");
+            module.GetSetting("branch.main.merge").Should().Be("refs/heads/main");
+
+            remote.SelectedItem = string.Empty;
+            remote.Focus().Should().BeTrue();
+            form.FindControl<TextBox>("LocalBranchNameEdit")!.Focus().Should().BeTrue();
+            await WaitUntilAsync(() => string.IsNullOrEmpty(module.GetSetting("branch.main.remote")));
+            module.GetSetting("branch.main.merge").Should().Be("refs/heads/main");
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
     public async Task FormRemotes_should_save_and_render_a_remote_color()
     {
         GitModule module = CreateRepositoryWithCommit();
@@ -279,7 +757,7 @@ public sealed class RemotesTests
         form.Show();
         try
         {
-            FormRemotes.TestAccessor accessor = form.GetTestAccessor();
+            FormRemotesTestSupport.Accessor accessor = form.GetRemoteTestAccessor();
             accessor.RemoteColor.Color = MediaColor.Parse("#123456");
             form.FindControl<TextBox>("PuttySshKey")!.Text = "C:\\keys\\origin.ppk";
             accessor.Save.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
@@ -365,6 +843,8 @@ public sealed class RemotesTests
 
         public WinFormsShims.DialogResult NextYesNoResult { get; set; } = WinFormsShims.DialogResult.Yes;
 
+        public Action? BeforeYesNo { get; set; }
+
         public WinFormsShims.DialogResult Show(
             WinFormsShims.IWin32Window? owner,
             string? text,
@@ -374,6 +854,11 @@ public sealed class RemotesTests
             WinFormsShims.MessageBoxDefaultButton defaultButton)
         {
             Messages.Add(text ?? string.Empty);
+            if (buttons is WinFormsShims.MessageBoxButtons.YesNo or WinFormsShims.MessageBoxButtons.YesNoCancel)
+            {
+                BeforeYesNo?.Invoke();
+            }
+
             return buttons switch
             {
                 WinFormsShims.MessageBoxButtons.YesNo or WinFormsShims.MessageBoxButtons.YesNoCancel => NextYesNoResult,

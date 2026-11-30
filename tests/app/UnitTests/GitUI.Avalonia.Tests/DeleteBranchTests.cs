@@ -4,6 +4,8 @@ using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
+using CommonTestUtils;
 using GitCommands;
 using GitCommands.Git;
 using GitCommands.Settings;
@@ -225,6 +227,171 @@ public sealed class DeleteBranchTests
         {
             TestDirectory.Delete(workingDirectory);
         }
+    }
+
+    [AvaloniaTest]
+    [TestCase(null, false)]
+    [TestCase(null, true)]
+    [TestCase("directory", true)]
+    [TestCase("branch", true)]
+    public void Delete_click_should_remove_only_the_confirmed_linked_worktree(string? changedWhileConfirming, bool accept)
+    {
+        using TranslationTestScope translation = new("");
+        AppSettings.DontConfirmDeleteUnmergedBranch.Value = true;
+        using GitModuleTestHelper repository = new(nameof(DeleteBranchTests));
+        GitModule module = repository.Module;
+        module.GitExecutable.RunCommand("commit --allow-empty --quiet -m initial").Should().BeTrue();
+        string linked = Path.Combine(repository.TemporaryPath, "linked checkout");
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("worktree") { "add", "--quiet", "-b", "linked", linked.Quote() })
+            .Should().BeTrue();
+
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        commands.StartCommandLineProcessDialog(Arg.Any<WinFormsShims.IWin32Window>(), Arg.Any<IGitCommand>())
+            .Returns(call => module.GitExecutable.RunCommand(call.ArgAt<IGitCommand>(1).Arguments));
+        commands.StartCommandLineProcessDialog(Arg.Any<WinFormsShims.IWin32Window>(), null, "worktree prune")
+            .Returns(_ => module.GitExecutable.RunCommand("worktree prune"));
+
+        string protectedFile = Path.Combine(linked, "unrelated.txt");
+        string moved = Path.Combine(repository.TemporaryPath, "moved checkout");
+        using FormDeleteBranch form = new(commands, ["linked"]);
+        using UpstreamTaskDialogObserver dialogs = new(window =>
+        {
+            if (changedWhileConfirming == "directory")
+            {
+                Directory.Move(linked, moved);
+                Directory.CreateDirectory(linked);
+                File.WriteAllText(protectedFile, "unrelated content");
+            }
+
+            if (changedWhileConfirming == "branch")
+            {
+                module.GitExecutable.RunCommand($"-C {linked.Quote()} switch -c replacement")
+                    .Should().BeTrue();
+            }
+
+            UpstreamTaskDialogObserver.Click(window, accept ? "Yes" : "No");
+        });
+
+        try
+        {
+            form.Show();
+            Dispatcher.UIThread.RunJobs();
+            form.FindControl<Button>("Delete")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            dialogs.Failure.Should().BeNull();
+            dialogs.Count.Should().Be(1);
+            bool worktreeRemains = !accept || changedWhileConfirming is not null;
+            Directory.Exists(linked).Should().Be(worktreeRemains);
+            module.GetRefs(RefsFilter.Heads).Any(branch => branch.Name == "linked").Should().Be(worktreeRemains);
+
+            if (changedWhileConfirming == "directory")
+            {
+                File.ReadAllText(protectedFile).Should().Be("unrelated content");
+                File.Exists(Path.Combine(moved, ".git")).Should().BeTrue();
+            }
+
+            if (changedWhileConfirming is not null)
+            {
+                _messageBoxes.Messages.Should().ContainSingle().Which.Should().Contain(linked);
+            }
+            else
+            {
+                _messageBoxes.Messages.Should().BeEmpty();
+            }
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false, true, true)]
+    [TestCase(true, false, false)]
+    [TestCase(true, true, true)]
+    public void Delete_click_should_confirm_an_unmerged_branch_before_removing_its_worktree(bool unmerged, bool allowUnmerged, bool deletesWorktree)
+    {
+        using TranslationTestScope translation = new("");
+        AppSettings.DontConfirmDeleteUnmergedBranch.Value = false;
+        using GitModuleTestHelper repository = new(nameof(DeleteBranchTests));
+        GitModule module = repository.Module;
+        module.GitExecutable.RunCommand("commit --quiet --allow-empty -m initial").Should().BeTrue();
+        string linked = Path.Combine(repository.TemporaryPath, "linked checkout");
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("worktree") { "add", "--quiet", "-b", "linked", linked.Quote() })
+            .Should().BeTrue();
+        if (unmerged)
+        {
+            module.GitExecutable.RunCommand($"-C {linked.Quote()} commit --quiet --allow-empty -m unmerged").Should().BeTrue();
+        }
+
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        commands.StartCommandLineProcessDialog(Arg.Any<WinFormsShims.IWin32Window>(), Arg.Any<IGitCommand>())
+            .Returns(call => module.GitExecutable.RunCommand(call.ArgAt<IGitCommand>(1).Arguments));
+        using FormDeleteBranch form = new(commands, ["linked"]);
+        List<bool> worktreeQuestions = [];
+        using UpstreamTaskDialogObserver dialogs = new(window =>
+        {
+            bool worktreeQuestion = window.GetVisualDescendants().OfType<SelectableTextBlock>()
+                .Any(text => text.Text?.Contains("checked out in worktrees", StringComparison.Ordinal) == true);
+            worktreeQuestions.Add(worktreeQuestion);
+            UpstreamTaskDialogObserver.Click(window, worktreeQuestion || allowUnmerged ? "Yes" : "No");
+        });
+
+        try
+        {
+            form.Show();
+            Dispatcher.UIThread.RunJobs();
+            form.FindControl<Button>("Delete")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            dialogs.Failure.Should().BeNull();
+            Directory.Exists(linked).Should().Be(!deletesWorktree);
+            module.GetRefs(RefsFilter.Heads).Any(branch => branch.Name == "linked").Should().Be(!deletesWorktree);
+            bool[] expectedQuestions = unmerged ? allowUnmerged ? [false, true] : [false] : [true];
+            worktreeQuestions.Should().Equal(expectedQuestions);
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [Platform("Linux")]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Delete_click_should_handle_a_linked_worktree_whose_path_differs_only_in_case(bool accept)
+    {
+        using TranslationTestScope translation = new("");
+        AppSettings.DontConfirmDeleteUnmergedBranch.Value = true;
+        using GitModuleTestHelper repository = new("checkout");
+        GitModule module = repository.Module;
+        module.GitExecutable.RunCommand("commit --allow-empty --quiet -m initial").Should().BeTrue();
+        string startBranch = module.GetSelectedBranch();
+        string linked = Path.Combine(repository.TemporaryPath, "CHECKOUT");
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("worktree") { "add", "--quiet", "-b", "linked", linked.Quote() })
+            .Should().BeTrue();
+
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        commands.StartCommandLineProcessDialog(Arg.Any<WinFormsShims.IWin32Window>(), Arg.Any<IGitCommand>())
+            .Returns(call => module.GitExecutable.RunCommand(call.ArgAt<IGitCommand>(1).Arguments));
+
+        using FormDeleteBranch form = new(commands, ["linked"]);
+        using UpstreamTaskDialogObserver dialogs = new(window => UpstreamTaskDialogObserver.Click(window, accept ? "Yes" : "No"));
+
+        form.Show();
+        Dispatcher.UIThread.RunJobs();
+        form.FindControl<Button>("Delete")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+        dialogs.Failure.Should().BeNull();
+        dialogs.Count.Should().Be(1);
+        Directory.Exists(linked).Should().Be(!accept);
+        module.GetRefs(RefsFilter.Heads).Any(branch => branch.Name == "linked").Should().Be(!accept);
+        Directory.Exists(Path.Combine(module.WorkingDir, ".git")).Should().BeTrue();
+        module.GetSelectedBranch().Should().Be(startBranch);
+        _messageBoxes.Messages.Should().BeEmpty();
     }
 
     [Test]

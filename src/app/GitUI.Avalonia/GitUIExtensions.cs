@@ -14,6 +14,7 @@ using GitUI.UserControls;
 using GitUI.UserControls.RevisionGrid;
 using Microsoft.VisualStudio.Threading;
 using ResourceManager;
+using TabPage = GitUI.Compat.WinFormsControls.TabPage;
 
 namespace GitUI;
 
@@ -244,13 +245,11 @@ public static partial class GitUIExtensions
             CancellationToken cancellationToken)
         {
             IGitModule module = fileViewer.Module;
-            bool isSkipWorktree = file.IsSkipWorktree;
-            if (isSkipWorktree)
-            {
-                module.SkipWorktreeFiles([file], skipWorktree: false, out _);
-            }
+            return file.IsSkipWorktree
+                ? await GitIndexPaths.ReadSkippedWorktreeFileAsync(module, file, ReadPatchAsync, cancellationToken)
+                : await ReadPatchAsync();
 
-            try
+            async Task<string?> ReadPatchAsync()
             {
                 // Files with tree guid should be presented with normal diff
                 bool isTracked = file.IsTracked || (!file.TreeId.IsZero && !selectedId.IsZero);
@@ -269,21 +268,24 @@ public static partial class GitUIExtensions
                 cancellationToken.ThrowIfCancellationRequested();
                 return patch?.Text ?? errorMessage;
             }
-            finally
-            {
-                if (isSkipWorktree)
-                {
-                    try
-                    {
-                        file.IsSkipWorktree = false;
-                        module.SkipWorktreeFiles([file], skipWorktree: true, out _);
-                    }
-                    finally
-                    {
-                        file.IsSkipWorktree = true;
-                    }
-                }
-            }
+        }
+    }
+
+    // Avalonia stores its native tab pages in the Items collection.
+    public static void RemoveIfExists(this TabControl tabControl, TabPage page)
+    {
+        if (tabControl.Items.Contains(page))
+        {
+            tabControl.Items.Remove(page);
+        }
+    }
+
+    // Avalonia stores its native tab pages in the Items collection.
+    public static void InsertIfNotExists(this TabControl tabControl, int index, TabPage page)
+    {
+        if (!tabControl.Items.Contains(page))
+        {
+            tabControl.Items.Insert(index, page);
         }
     }
 
@@ -327,4 +329,8 @@ public static partial class GitUIExtensions
     // Avalonia exposes a window's child tree through Content instead of Control.Controls.
     private static Panel? FindMaskHost(Control control)
         => control as Panel ?? (control as ContentControl)?.Content as Panel;
+
+    // The native focus manager returns the focused leaf directly.
+    public static Control? FindFocusedControl(this TopLevel container)
+        => container.FocusManager?.GetFocusedElement() as Control;
 }

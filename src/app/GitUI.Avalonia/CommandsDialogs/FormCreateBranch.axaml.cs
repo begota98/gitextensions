@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using Avalonia.Controls;
 using GitCommands;
 using GitCommands.Git;
@@ -13,6 +13,10 @@ namespace GitUI.CommandsDialogs;
 
 public sealed partial class FormCreateBranch : GitExtensionsDialog
 {
+#pragma warning disable SX1309 // Keep the original Designer component name.
+    private readonly Compat.Components.ToolTip toolTip = new();
+#pragma warning restore SX1309
+
     private readonly TranslationString _noRevisionSelected = new("Select 1 revision to create the branch on.");
     private readonly TranslationString _branchNameIsEmpty = new("Enter branch name.");
     private readonly TranslationString _branchNameIsNotValid = new("“{0}” is not valid branch name.");
@@ -30,6 +34,7 @@ public sealed partial class FormCreateBranch : GitExtensionsDialog
         HelpButton = true;
         ManualSectionAnchorName = "create-branch";
         ManualSectionSubfolder = "branches";
+        InitializeToolTips();
         InitializeComplete();
     }
 
@@ -40,6 +45,7 @@ public sealed partial class FormCreateBranch : GitExtensionsDialog
         HelpButton = true;
         ManualSectionAnchorName = "create-branch";
         ManualSectionSubfolder = "branches";
+        InitializeToolTips();
 
         BranchNameTextBox.LostFocus += BranchNameTextBox_Leave;
         cmdOk.Click += cmdOk_Click;
@@ -86,6 +92,12 @@ public sealed partial class FormCreateBranch : GitExtensionsDialog
         {
             BranchNameTextBox.Text = newBranchNamePrefix;
         }
+    }
+
+    private void InitializeToolTips()
+    {
+        toolTip.SetToolTip(chkCreateOrphan, "New branch will have NO parents");
+        toolTip.SetToolTip(chkClearOrphan, "Remove files from the working directory and from the index");
     }
 
     private void ConfigureForOrphanBranch()
@@ -165,12 +177,13 @@ public sealed partial class FormCreateBranch : GitExtensionsDialog
                 ? Commands.CreateOrphan(branchName, objectId)
                 : Commands.Branch(branchName, objectId, chkCheckoutAfterCreate.IsChecked == true);
 
-            bool success = UICommands.StartGitCommandProcessDialog(this, command);
-            if (chkCreateOrphan.IsChecked == true && success && chkClearOrphan.IsChecked == true)
+            if (chkCreateOrphan.IsChecked == true && chkClearOrphan.IsChecked == true)
             {
-                // orphan AND orphan creation success AND clear
-                UICommands.StartGitCommandProcessDialog(this, Commands.Remove());
+                // orphan AND clear, letting Git check the removal before switching branches
+                command = new GitArgumentBuilder("switch") { "--orphan", branchName };
             }
+
+            bool success = UICommands.StartGitCommandProcessDialog(this, command);
 
             if (success && chkCheckoutAfterCreate.IsChecked == true && objectId != originalHash)
             {

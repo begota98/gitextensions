@@ -110,7 +110,9 @@ public sealed partial class FormAddToGitIgnore : GitModuleForm
         }
         catch (Exception ex)
         {
+            // Keep the native editor open so the same patterns can be retried.
             MessageBoxes.Show(this, ex.ToString(), TranslatedStrings.Error, WinFormsShims.MessageBoxButtons.OK, WinFormsShims.MessageBoxIcon.Error);
+            return;
         }
 
         Close();
@@ -127,11 +129,10 @@ public sealed partial class FormAddToGitIgnore : GitModuleForm
 
     private IEnumerable<string> GetCurrentPatterns()
     {
-        return GetLines().Where(line => !string.IsNullOrEmpty(line));
+        // Avalonia exposes the text as one string instead of a Lines property.
+        return (FilePattern.Text?.Split(["\r\n", "\r", "\n"], StringSplitOptions.None) ?? [])
+            .Where(line => !string.IsNullOrEmpty(line));
     }
-
-    private string[] GetLines()
-        => FilePattern.Text?.Split(["\r\n", "\r", "\n"], StringSplitOptions.None) ?? [];
 
     private void FilePattern_TextChanged(object sender, EventArgs e)
     {
@@ -144,11 +145,15 @@ public sealed partial class FormAddToGitIgnore : GitModuleForm
             _NO_TRANSLATE_Preview.IsEnabled = false;
         }
 
-        _ignoredFilesLoader.LoadAsync(() => Module.GetIgnoredFiles(GetCurrentPatterns()), UpdatePreviewPanel);
+        // Read the Avalonia text property on the UI thread before starting the Git query.
+        string[] patterns = [.. GetCurrentPatterns()];
+        _ignoredFilesLoader.LoadAsync(() => Module.GetIgnoredFiles(patterns), UpdatePreviewPanel);
     }
 
     protected override void OnClosed(EventArgs e)
     {
+        // Avalonia can publish a queued TextChanged event after the native window closes.
+        FilePattern.TextChanged -= FilePattern_TextChanged;
         _ignoredFilesLoader.Dispose();
         base.OnClosed(e);
     }
@@ -157,18 +162,5 @@ public sealed partial class FormAddToGitIgnore : GitModuleForm
     {
         base.OnRuntimeLoad(e);
         AddToIgnore.Focus();
-    }
-
-    internal TestAccessor GetTestAccessor() => new(this);
-
-    internal readonly struct TestAccessor(FormAddToGitIgnore form)
-    {
-        public TextBox FilePattern => form.FilePattern;
-        public ListBox Preview => form._NO_TRANSLATE_Preview;
-        public Button AddToIgnore => form.AddToIgnore;
-        public Button Cancel => form.btnCancel;
-        public Border NoMatchPanel => form.noMatchPanel;
-
-        public void UpdatePreview(IReadOnlyList<string> ignoredFiles) => form.UpdatePreviewPanel(ignoredFiles);
     }
 }

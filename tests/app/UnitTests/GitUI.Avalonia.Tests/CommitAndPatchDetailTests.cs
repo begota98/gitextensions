@@ -1,8 +1,15 @@
 using System.ComponentModel.Design;
 using System.Diagnostics;
+using System.Runtime.CompilerServices;
+using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.Platform;
 using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
+using Avalonia.Input;
+using Avalonia.Input.Raw;
+using Avalonia.Interactivity;
+using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using GitCommands;
 using GitCommands.Git;
@@ -136,8 +143,80 @@ public sealed class CommitAndPatchDetailTests
 
         form.GetTestAccessor().Patches.Should().HaveCount(2);
         form.GridChangedFiles.SelectedItem.Should().Be(form.GetTestAccessor().Patches[0]);
-        form.ChangesList.GetTestAccessor().ViewMode.Should().Be(ViewMode.FixedDiff);
+        form.ChangesList.GetAvaloniaTestAccessor().ViewMode.Should().Be(ViewMode.FixedDiff);
         form.ChangesList.TextEditor.Text.Should().Contain("+second");
+    }
+
+    [AvaloniaTest]
+    [Platform(Include = "Win")]
+    public async Task FormViewPatch_should_start_browse_in_the_current_directory_and_load_the_selected_patch()
+    {
+        GitModule module = CreateRepository(out _);
+        string patchPath = Path.Combine(_workingDirectory, "sample.patch");
+        File.WriteAllText(patchPath, SamplePatch);
+        IStorageProvider storage = Substitute.For<IStorageProvider>();
+        IStorageFolder currentDirectory = Substitute.For<IStorageFolder>();
+        currentDirectory.Path.Returns(new Uri(Environment.CurrentDirectory));
+        storage.TryGetFolderFromPathAsync(Arg.Is<Uri>(uri =>
+            Path.TrimEndingDirectorySeparator(Path.GetFullPath(uri.LocalPath))
+                == Path.TrimEndingDirectorySeparator(Path.GetFullPath(Environment.CurrentDirectory)))).Returns(currentDirectory);
+        IStorageFile patchFile = Substitute.For<IStorageFile>();
+        patchFile.Path.Returns(new Uri(patchPath));
+        FilePickerOpenOptions? request = null;
+        storage.OpenFilePickerAsync(Arg.Do<FilePickerOpenOptions>(options => request = options))
+            .Returns(Task.FromResult<IReadOnlyList<IStorageFile>>([patchFile]));
+        IStorageProviderFactory factory = Substitute.For<IStorageProviderFactory>();
+        factory.CreateProvider(Arg.Any<TopLevel>()).Returns(storage);
+        using IDisposable locator = FileRevealTests.InstallStorageFactory(factory);
+        FormViewPatch form = new(new GitUICommands(_serviceContainer, module));
+        try
+        {
+            form.Show();
+            form.FindControl<Button>("BrowsePatch")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitUntilAsync(() => form.GridChangedFiles.ItemCount == 2);
+
+            request!.SuggestedStartLocation.Should().BeSameAs(currentDirectory);
+            request.FileTypeFilter!.Single().Patterns.Should().Equal("*.patch");
+            form.ChangesList.TextEditor.Text.Should().Contain("+second");
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void FormViewPatch_should_keep_the_selected_patch_when_the_filename_header_reorders_rows()
+    {
+        GitModule module = CreateRepository(out _);
+        using FormViewPatch form = new(new GitUICommands(_serviceContainer, module));
+        form.GetTestAccessor().LoadPatchText(SamplePatch);
+        Patch[] originalOrder = form.GridChangedFiles.Items.Cast<Patch>().ToArray();
+        originalOrder.Should().HaveCount(2);
+        Patch selectedPatch = originalOrder[1];
+        form.GridChangedFiles.SelectedItem = selectedPatch;
+
+        form.Show();
+        try
+        {
+            form.UpdateLayout();
+            Border header = form.FindControl<Border>("FileNameA")!;
+            Point position = header.TranslatePoint(new Point(8, header.Bounds.Height / 2), form)!.Value;
+
+            form.MouseDown(position, MouseButton.Left, RawInputModifiers.None);
+            form.MouseUp(position, MouseButton.Left, RawInputModifiers.None);
+            form.GridChangedFiles.Items.Cast<Patch>().Should().Equal(originalOrder.OrderBy(patch => patch.FileNameA, StringComparer.Ordinal));
+            form.GridChangedFiles.SelectedItem.Should().BeSameAs(selectedPatch);
+
+            form.MouseDown(position, MouseButton.Left, RawInputModifiers.None);
+            form.MouseUp(position, MouseButton.Left, RawInputModifiers.None);
+            form.GridChangedFiles.Items.Cast<Patch>().Should().Equal(originalOrder.OrderByDescending(patch => patch.FileNameA, StringComparer.Ordinal));
+            form.GridChangedFiles.SelectedItem.Should().BeSameAs(selectedPatch);
+        }
+        finally
+        {
+            form.Close();
+        }
     }
 
     [AvaloniaTest]
@@ -167,6 +246,21 @@ public sealed class CommitAndPatchDetailTests
     }
 
     [AvaloniaTest]
+    public void FormCommitDiff_should_dispose_its_file_diff_sequence_when_closed()
+    {
+        using FormCommitDiff form = new();
+        form.Show();
+        CancellationTokenSequence sequence = (CancellationTokenSequence)typeof(CommitDiff).GetField(
+            "_viewChangesSequence", System.Reflection.BindingFlags.Instance | System.Reflection.BindingFlags.NonPublic)!.GetValue(form.CommitDiff)!;
+        CancellationToken token = sequence.Next();
+
+        form.Close();
+
+        token.IsCancellationRequested.Should().BeTrue();
+        Assert.Throws<OperationCanceledException>(() => sequence.Next());
+    }
+
+    [AvaloniaTest]
     public void PatchGrid_double_click_should_route_commits_and_patch_files_to_the_shared_commands()
     {
         IGitUICommands commands = Substitute.For<IGitUICommands>();
@@ -179,17 +273,20 @@ public sealed class CommitAndPatchDetailTests
         PatchFile commit = new() { ObjectId = ObjectId.Random() };
         patchGrid.Patches.ItemsSource = new[] { commit };
         patchGrid.Patches.SelectedItem = commit;
-        patchGrid.GetTestAccessor().OpenSelectedPatch();
+        OpenSelectedPatch(patchGrid, patchGrid.Patches, EventArgs.Empty);
 
         commands.Received(1).StartFormCommitDiff(commit.ObjectId);
 
         PatchFile patch = new() { FullName = "0001-change.patch" };
         patchGrid.Patches.ItemsSource = new[] { patch };
         patchGrid.Patches.SelectedItem = patch;
-        patchGrid.GetTestAccessor().OpenSelectedPatch();
+        OpenSelectedPatch(patchGrid, patchGrid.Patches, EventArgs.Empty);
 
         commands.Received(1).StartViewPatchDialog(patch.FullName);
     }
+
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "Patches_DoubleClick")]
+    private static extern void OpenSelectedPatch(PatchGrid patchGrid, object sender, EventArgs e);
 
     private GitModule CreateRepository(out ObjectId headId)
     {

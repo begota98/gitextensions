@@ -7,6 +7,7 @@ using Avalonia.Controls.Primitives;
 using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
 using Avalonia.Input;
+using Avalonia.Input.Platform;
 using Avalonia.Input.Raw;
 using Avalonia.Interactivity;
 using Avalonia.Media;
@@ -61,6 +62,209 @@ public sealed class RepoObjectsTreeTests
         {
             ThreadHelper.JoinableTaskContext = _previousContext!;
             _context.Dispose();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase("Escape")]
+    [TestCase("Outside focus")]
+    [TestCase("Owner closes")]
+    [TestCase("Disposed")]
+    public async Task Branch_search_dismissal_should_cancel_the_pending_suggestions(string dismiss)
+    {
+        SettingsSnapshot settings = SettingsSnapshot.Capture();
+        settings.EnableAllTrees();
+        using RepoObjectsTree control = new();
+        Button outside = new() { Content = "Outside the branch search" };
+        DockPanel.SetDock(outside, Dock.Bottom);
+        Window window = new() { Content = new DockPanel { Children = { outside, control } } };
+        using ManualResetEventSlim release = new();
+        TaskCompletionSource started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TimeSpan timeout = TimeSpan.FromSeconds(10);
+        Task? pending = null;
+        try
+        {
+            window.Show();
+            control.SetRefs([CreateRef("refs/heads/held-branch"), CreateRef("refs/heads/fresh-branch")]);
+            SearchControl<string> search = control.GetVisualDescendants().OfType<SearchControl<string>>().Single();
+            TextBox textBox = search.FindControl<TextBox>("txtSearchBox")!;
+            ListBox results = search.FindControl<ListBox>("listBoxSearchResult")!;
+            FieldInfo candidates = typeof(SearchControl<string>).GetField("_getCandidates", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            Func<string, IEnumerable<string>> actual = (Func<string, IEnumerable<string>>)candidates.GetValue(search)!;
+            candidates.SetValue(search, (Func<string, IEnumerable<string>>)(query =>
+            {
+                if (query == "held")
+                {
+                    started.SetResult();
+                    if (!release.Wait(timeout))
+                    {
+                        throw new TimeoutException("The test did not release the real File tree suggestion request.");
+                    }
+                }
+
+                return actual(query);
+            }));
+
+            textBox.Focus().Should().BeTrue();
+            textBox.Text = "held";
+            pending = search.PendingSearch;
+            await started.Task.WaitAsync(timeout);
+
+            switch (dismiss)
+            {
+                case "Escape":
+                    window.KeyPress(Key.Escape, RawInputModifiers.None, PhysicalKey.Escape, keySymbol: null);
+                    window.KeyRelease(Key.Escape, RawInputModifiers.None, PhysicalKey.Escape, keySymbol: null);
+                    break;
+                case "Outside focus":
+                    outside.Focus().Should().BeTrue();
+                    Dispatcher.UIThread.RunJobs();
+                    break;
+                case "Owner closes":
+                    control.FindControl<Button>("btnSearch")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                    break;
+                case "Disposed":
+                    outside.Focus().Should().BeTrue();
+                    ((IDisposable)control).Dispose();
+                    Dispatcher.UIThread.RunJobs();
+                    break;
+            }
+
+            release.Set();
+            await pending.WaitAsync(timeout);
+            results.IsVisible.Should().BeFalse();
+            results.ItemCount.Should().Be(0);
+
+            if (dismiss != "Disposed")
+            {
+                textBox.Focus().Should().BeTrue();
+                textBox.Text = "fresh";
+                await search.PendingSearch.WaitAsync(timeout);
+                results.IsVisible.Should().BeTrue();
+                results.Items.Should().Equal("fresh-branch");
+            }
+        }
+        finally
+        {
+            release.Set();
+            try
+            {
+                if (pending is not null)
+                {
+                    await pending.WaitAsync(timeout);
+                }
+            }
+            finally
+            {
+                window.Close();
+                settings.Restore();
+            }
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Branch_search_should_suggest_a_real_paste_after_Enter(bool selectedTextAlreadyMatches)
+    {
+        SettingsSnapshot settings = SettingsSnapshot.Capture();
+        settings.EnableAllTrees();
+        using RepoObjectsTree control = new();
+        Window window = new() { Content = control };
+        TimeSpan timeout = TimeSpan.FromSeconds(10);
+        IClipboard? clipboard = null;
+        string? previousClipboardText = null;
+        try
+        {
+            window.Show();
+            control.SetRefs([CreateRef("refs/heads/same"), CreateRef("refs/heads/fresh-branch")]);
+            SearchControl<string> search = control.GetVisualDescendants().OfType<SearchControl<string>>().Single();
+            TextBox textBox = search.FindControl<TextBox>("txtSearchBox")!;
+            ListBox results = search.FindControl<ListBox>("listBoxSearchResult")!;
+            textBox.Focus().Should().BeTrue();
+            textBox.Text = selectedTextAlreadyMatches ? "same" : "unmatched";
+            await search.PendingSearch.WaitAsync(timeout);
+            results.SelectedItem.Should().Be(selectedTextAlreadyMatches ? "same" : null);
+
+            window.KeyPress(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, keySymbol: null);
+            window.KeyRelease(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, keySymbol: null);
+
+            TaskCompletionSource pasted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+            search.TextChanged += (_, _) =>
+            {
+                if (search.Text == "fresh")
+                {
+                    pasted.TrySetResult();
+                }
+            };
+            clipboard = window.Clipboard!;
+            previousClipboardText = await clipboard.TryGetTextAsync();
+            await clipboard.SetTextAsync("fresh");
+            textBox.Focus().Should().BeTrue();
+            textBox.SelectAll();
+            RawInputModifiers pasteModifier = OperatingSystem.IsMacOS() ? RawInputModifiers.Meta : RawInputModifiers.Control;
+            window.KeyPress(Key.V, pasteModifier, PhysicalKey.V, keySymbol: "v");
+            window.KeyRelease(Key.V, pasteModifier, PhysicalKey.V, keySymbol: "v");
+            await pasted.Task.WaitAsync(timeout);
+            await search.PendingSearch.WaitAsync(timeout);
+
+            results.IsVisible.Should().BeTrue();
+            results.Items.Should().Equal("fresh-branch");
+        }
+        finally
+        {
+            try
+            {
+                if (clipboard is not null)
+                {
+                    await clipboard.SetTextAsync(previousClipboardText);
+                }
+            }
+            finally
+            {
+                window.Close();
+                settings.Restore();
+            }
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Branch_search_should_use_visible_root_children_and_exclude_revision_namespaces()
+    {
+        using TranslationTestScope translation = new("");
+        SettingsSnapshot settings = SettingsSnapshot.Capture();
+        settings.EnableAllTrees();
+        AppSettings.RepoObjectsTreeShowTags = false;
+        using RepoObjectsTree control = new();
+        Window window = new() { Content = control };
+        try
+        {
+            window.Show();
+            control.SetRefs(
+            [
+                CreateRef("refs/heads/Branches/visible-z"),
+                CreateRef("refs/heads/Branches/visible"),
+                CreateRef("refs/tags/Branches-hidden"),
+            ]);
+            SearchControl<string> search = control.GetVisualDescendants().OfType<SearchControl<string>>().Single();
+            search.FindControl<TextBox>("txtSearchBox")!.Text = "Branches";
+            await search.PendingSearch.WaitAsync(TimeSpan.FromSeconds(10));
+
+            ListBox results = search.FindControl<ListBox>("listBoxSearchResult")!;
+            results.IsVisible.Should().BeTrue();
+            TreeViewItem branchRoot = control.GetTestAccessor().TreeView.Items.OfType<TreeViewItem>()
+                .Single(item => item.Tag is LocalBranchTree);
+            TreeViewItem branchNamespace = branchRoot.Items.OfType<TreeViewItem>().Single();
+            string[] displayedBranches = branchNamespace.Items.OfType<TreeViewItem>()
+                .Select(item => ((BaseRevisionNode)item.Tag!).FullPath)
+                .ToArray();
+            displayedBranches.Should().BeEquivalentTo(["Branches/visible", "Branches/visible-z"]);
+            results.Items.Should().Equal(displayedBranches);
+        }
+        finally
+        {
+            window.Close();
+            settings.Restore();
         }
     }
 
@@ -484,6 +688,7 @@ public sealed class RepoObjectsTreeTests
             settings.EnableAllTrees();
             IGitUICommands commands = Substitute.For<IGitUICommands>();
             commands.Module.Returns(Substitute.For<IGitModule>());
+            commands.GetService(typeof(IHotkeySettingsLoader)).Returns(Substitute.For<IHotkeySettingsLoader>());
             IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
             source.UICommands.Returns(commands);
             RepoObjectsTree control = RepoObjectsTreeTestExtensions.Create(source);
@@ -554,6 +759,7 @@ public sealed class RepoObjectsTreeTests
             AppSettings.ConfirmBranchCheckout.Value = false;
             IGitUICommands commands = Substitute.For<IGitUICommands>();
             commands.Module.Returns(Substitute.For<IGitModule>());
+            commands.GetService(typeof(IHotkeySettingsLoader)).Returns(Substitute.For<IHotkeySettingsLoader>());
             IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
             source.UICommands.Returns(commands);
             RepoObjectsTree control = RepoObjectsTreeTestExtensions.Create(source);
@@ -1144,9 +1350,11 @@ public sealed class RepoObjectsTreeTests
     public void Resort_refs_should_requery_each_ref_tree_and_preserve_loaded_context()
     {
         SettingsSnapshot settings = SettingsSnapshot.Capture();
+        string prioritizedBranches = AppSettings.PrioritizedBranchNames;
         try
         {
             settings.EnableAllTrees();
+            AppSettings.PrioritizedBranchNames = "main";
             RepoObjectsTree control = new();
             control.SetRefs([CreateRef("refs/heads/main")], [CreateStash()], "main");
             RepoObjectsTree.TestAccessor accessor = control.GetTestAccessor();
@@ -1194,6 +1402,7 @@ public sealed class RepoObjectsTreeTests
         }
         finally
         {
+            AppSettings.PrioritizedBranchNames = prioritizedBranches;
             settings.Restore();
         }
     }
@@ -1498,6 +1707,80 @@ public sealed class RepoObjectsTreeTests
     }
 
     [AvaloniaTest]
+    public void Bisect_refs_should_appear_first_in_source_order_and_stay_out_of_saved_tree_order()
+    {
+        SettingsSnapshot settings = SettingsSnapshot.Capture();
+        try
+        {
+            settings.EnableAllTrees();
+            IGitModule module = Substitute.For<IGitModule>();
+            IBrowseRepo browse = Substitute.For<IBrowseRepo>();
+            IGitUICommands commands = Substitute.For<IGitUICommands>();
+            commands.Module.Returns(module);
+            commands.BrowseRepo.Returns(browse);
+            IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+            source.UICommands.Returns(commands);
+            ICheckRefs refsSource = Substitute.For<ICheckRefs>();
+            refsSource.Contains(Arg.Any<ObjectId>()).Returns(true);
+            using RepoObjectsTree control = RepoObjectsTreeTestExtensions.Create(source, refsSource: refsSource);
+            RepoObjectsTree.TestAccessor accessor = control.GetTestAccessor();
+            GitRef branch = new(module, ObjectId.Random(), "refs/heads/main");
+            GitRef bad = new(module, ObjectId.Random(), "refs/bisect/bad");
+            ObjectId goodId = ObjectId.Random();
+            ObjectId skippedId = ObjectId.Random();
+            GitRef good = new(module, goodId, "refs/bisect/good-" + goodId);
+            GitRef skip = new(module, skippedId, "refs/bisect/skip-" + skippedId);
+            GitRef invalid = new(module, default, "refs/bisect/skip-invalid");
+
+            control.SetRefs([branch, invalid]);
+            accessor.TreeView.Items.OfType<TreeViewItem>().Select(HeaderText).Should().NotContain(GitUI.TranslatedStrings.Bisect);
+
+            control.SetRefs([skip, branch, invalid, good, bad]);
+            WaitForVisibilityUpdate(() => Roots().FirstOrDefault() is { } root
+                && HeaderText(root) == GitUI.TranslatedStrings.Bisect && root.Items.Count == 3);
+            TreeViewItem[] roots = Roots();
+            TreeViewItem bisect = roots[0];
+            HeaderText(bisect).Should().Be(GitUI.TranslatedStrings.Bisect);
+            bisect.IsExpanded.Should().BeTrue();
+            TreeViewItem[] nodes = [.. bisect.Items.OfType<TreeViewItem>()];
+            nodes.Select(HeaderText).Should().Equal("bad", "good-" + goodId.ToShortString(), "skip-" + skippedId.ToShortString());
+            nodes.Select(ToolTip.GetTip).Should().Equal(bad.CompleteName, good.CompleteName, skip.CompleteName);
+
+            NativeIcon(nodes[0]).Should().BeSameAs(NativeTreeImageListImage.Create(GitUI.Properties.Images.BisectBad));
+            NativeIcon(nodes[1]).Should().BeSameAs(NativeTreeImageListImage.Create(GitUI.Properties.Images.BisectGood));
+            NativeIcon(nodes[2]).Should().BeSameAs(NativeTreeImageListImage.Create(GitUI.Properties.Images.BisectSkip));
+
+            refsSource.Contains(skippedId).Returns(false);
+            control.RefreshRevisionsLoaded();
+            IImage hidden = NativeTreeImageListImage.Create(GitUI.Properties.Images.EyeClosed);
+            WaitForVisibilityUpdate(() => ReferenceEquals(NativeIcon(nodes[2]), hidden));
+            NativeIcon(nodes[2]).Should().BeSameAs(hidden);
+            ToolTip.GetTip(nodes[2]).Should().Be(skip.CompleteName);
+
+            control.SelectGitRef("good-" + goodId);
+            browse.Received(1).GoToRef(goodId.ToString(), showNoRevisionMsg: true, toggleSelection: false);
+            control.SelectedRevisionObjectId.Should().Be(goodId);
+
+            accessor.ReorderTreeNode(bisect, up: false);
+            accessor.ReorderTreeNode(roots[1], up: true);
+            Roots().Should().Equal(roots);
+
+            control.SetRefs([branch]);
+            WaitForVisibilityUpdate(() => !Roots().Contains(bisect));
+            Roots().Should().Equal(roots.Skip(1));
+
+            TreeViewItem[] Roots() => [.. accessor.TreeView.Items.OfType<TreeViewItem>()];
+
+            static IImage NativeIcon(TreeViewItem item)
+                => NativeTreeImageListImage.Create(((Image)((StackPanel)item.Header!).Children[0]).Source!);
+        }
+        finally
+        {
+            settings.Restore();
+        }
+    }
+
+    [AvaloniaTest]
     [Category("P4.3")]
     public void Current_branch_double_click_should_use_the_original_checkout_route()
     {
@@ -1552,7 +1835,9 @@ public sealed class RepoObjectsTreeTests
     }
 
     [AvaloniaTest]
-    public void Stash_context_actions_should_route_to_the_existing_commands()
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Stash_context_actions_should_route_to_the_existing_commands(bool stale)
     {
         bool originalShowStashes = AppSettings.RepoObjectsTreeShowStashes;
         bool originalDontConfirmDrop = AppSettings.DontConfirmStashDrop.Value;
@@ -1562,6 +1847,7 @@ public sealed class RepoObjectsTreeTests
             AppSettings.DontConfirmStashDrop.Value = true;
             IGitModule module = Substitute.For<IGitModule>();
             module.IsBareRepository().Returns(false);
+            module.RevParse("refs/stash@{0}").Returns(stale ? default(ObjectId) : StashId);
             IGitUICommands commands = Substitute.For<IGitUICommands>();
             commands.Module.Returns(module);
             IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
@@ -1600,10 +1886,10 @@ public sealed class RepoObjectsTreeTests
             Click(control.mnubtnPopStash);
             Click(control.mnubtnDropStash);
 
-            commands.Received(1).StartStashDialog(control, manageStashes: true, "refs/stash@{0}");
-            commands.Received(1).StashApply(control, "refs/stash@{0}");
-            commands.Received(1).StashPop(control, "refs/stash@{0}");
-            commands.Received(1).StashDrop(control, "refs/stash@{0}");
+            commands.Received(1).StartStashDialog(control, manageStashes: true, StashId.ToString());
+            commands.Received(1).StashApply(control, StashId.ToString());
+            commands.Received(stale ? 0 : 1).StashPop(control, "refs/stash@{0}");
+            commands.Received(stale ? 0 : 1).StashDrop(control, "refs/stash@{0}");
         }
         finally
         {

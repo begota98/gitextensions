@@ -1,10 +1,11 @@
-﻿using Avalonia;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
 using AvaloniaEdit;
 using AvaloniaEdit.Document;
 using AvaloniaEdit.Editing;
 using AvaloniaEdit.Rendering;
+using GitExtensions.Extensibility;
 using GitExtUtils;
 using GitExtUtils.GitUI.Theming;
 using GitUI.Compat;
@@ -57,7 +58,7 @@ public partial class FindAndReplaceForm : GitExtensionsForm
         btnHighlightAll.Click += btnHighlightAll_Click;
         btnCancel.Click += btnCancel_Click;
         Closing += FindAndReplaceForm_FormClosing;
-        Closed += FindAndReplaceForm_Closed;
+        Closed += Dispose;
         InitializeComplete();
         _search = new TextEditorSearcher();
         _search.ScanRegionChanged += ScanRegionChanged;
@@ -145,28 +146,30 @@ public partial class FindAndReplaceForm : GitExtensionsForm
 
         txtLookFor.SelectAll();
         txtLookFor.Focus();
-    }
 
-    private static string GetWordAtCaret(TextEditor editor)
-    {
-        string text = editor.Text;
-        int start = Math.Clamp(editor.CaretOffset, 0, text.Length);
-        int end = start;
-        while (start > 0 && IsWordCharacter(text[start - 1]))
+        return;
+
+        static string GetWordAtCaret(TextEditor editor)
         {
-            start--;
+            string text = editor.Text;
+            int start = Math.Clamp(editor.CaretOffset, 0, text.Length);
+            int end = start;
+            while (start > 0 && IsWordCharacter(text[start - 1]))
+            {
+                start--;
+            }
+
+            while (end < text.Length && IsWordCharacter(text[end]))
+            {
+                end++;
+            }
+
+            return text[start..end];
         }
 
-        while (end < text.Length && IsWordCharacter(text[end]))
-        {
-            end++;
-        }
-
-        return text[start..end];
+        static bool IsWordCharacter(char character)
+            => char.IsLetterOrDigit(character) || character == '_';
     }
-
-    private static bool IsWordCharacter(char character)
-        => char.IsLetterOrDigit(character) || character == '_';
 
     private void btnFindPrevious_Click(object sender, EventArgs e)
     {
@@ -355,20 +358,6 @@ public partial class FindAndReplaceForm : GitExtensionsForm
         HideAndClearSearch();
     }
 
-    /// <summary>
-    /// Clean up any resources being used.
-    /// </summary>
-    private void FindAndReplaceForm_Closed(object? sender, EventArgs e)
-    {
-        _search.Dispose();
-        foreach (HighlightGroup group in _highlightGroups.Values)
-        {
-            group.Dispose();
-        }
-
-        _highlightGroups.Clear();
-    }
-
     private void btnReplace_Click(object sender, EventArgs e)
     {
         this.InvokeAndForget(ReplaceAsync);
@@ -377,7 +366,12 @@ public partial class FindAndReplaceForm : GitExtensionsForm
     private async Task ReplaceAsync()
     {
         TextEditor editor = _editor ?? throw new InvalidOperationException("The search window has no text editor.");
-        if (string.Equals(editor.SelectedText, LookFor, StringComparison.OrdinalIgnoreCase))
+        _search.LookFor = LookFor;
+        _search.MatchCase = chkMatchCase.IsChecked == true;
+        _search.MatchWholeWordOnly = chkMatchWholeWord.IsChecked == true;
+
+        // Apply the current search options and scan region before changing the selected text.
+        if (_search.IsSelectionMatch(editor.SelectionStart, editor.SelectionLength))
         {
             InsertText(txtReplaceWith.Text ?? string.Empty);
         }
@@ -477,6 +471,21 @@ public partial class FindAndReplaceForm : GitExtensionsForm
         _fileLoader = fileLoader;
     }
 
+    /// <summary>
+    /// Clean up any resources being used.
+    /// </summary>
+    /// <remarks>Avalonia releases these managed resources through the native Closed event.</remarks>
+    protected void Dispose(object? sender, EventArgs e)
+    {
+        _search.Dispose();
+        foreach (HighlightGroup group in _highlightGroups.Values)
+        {
+            group.Dispose();
+        }
+
+        _highlightGroups.Clear();
+    }
+
     internal void GoToOccurrence(TextEditor editor, bool searchBackward)
     {
         if (!_highlightGroups.TryGetValue(editor, out HighlightGroup? group) || group.Markers.Count == 0)
@@ -511,14 +520,8 @@ public partial class FindAndReplaceForm : GitExtensionsForm
 
         public TextEditorSearcher Search => _control._search;
         public TextBox TxtLookFor => _control.txtLookFor;
-        public TextBox TxtReplaceWith => _control.txtReplaceWith;
         public CheckBox ChkMatchCase => _control.chkMatchCase;
         public CheckBox ChkMatchWholeWord => _control.chkMatchWholeWord;
-        public GetNextFileFnc? FileLoader => _control._fileLoader;
-        public string? Title => _control.Text;
-        public bool HasScanRegionRenderer => _control._search.HasScanRegionRenderer;
-
-        public Task ReplaceAsync() => _control.ReplaceAsync();
 
         public void SetEditor(TextEditor editor)
         {
@@ -527,26 +530,20 @@ public partial class FindAndReplaceForm : GitExtensionsForm
     }
 }
 
-/// <summary>A matching document range.</summary>
-public sealed class TextRange : ISegment
+// AvaloniaEdit's TextSegment supplies the original editor's abstract range.
+public class TextRange : TextSegment
 {
-    /// <summary>Initializes a matching range.</summary>
-    /// <param name="offset">The zero-based document offset.</param>
-    /// <param name="length">The number of matching characters.</param>
     public TextRange(int offset, int length)
     {
         Offset = offset;
         Length = length;
     }
 
-    /// <summary>Gets the zero-based document offset.</summary>
-    public int Offset { get; }
-
-    /// <summary>Gets the number of matching characters.</summary>
-    public int Length { get; }
-
-    /// <summary>Gets the first offset after this range.</summary>
-    public int EndOffset => Offset + Length;
+    public int Offset
+    {
+        get => StartOffset;
+        set => StartOffset = value;
+    }
 }
 
 /// <summary>This class finds occurrences of a search string in a text editor's IDocument... it's like Find box without a GUI.</summary>
@@ -713,6 +710,21 @@ public sealed class TextEditorSearcher : IDisposable
         }
 
         return result;
+    }
+
+    // Validate one selection with the same matcher as Find Next.
+    internal bool IsSelectionMatch(int offset, int length)
+    {
+        if (LookFor is not { Length: > 0 } lookFor
+            || lookFor.Length != length
+            || offset < BeginOffset
+            || offset > EndOffset - length)
+        {
+            return false;
+        }
+
+        _lookFor2 = MatchCase ? lookFor : lookFor.ToUpperInvariant();
+        return FindNextIn(offset, offset + length, searchBackward: false) is not null;
     }
 
     private static bool MatchFirstCh(char a, char b, bool matchCase)
@@ -912,7 +924,9 @@ public sealed class TextEditorSearcher : IDisposable
 /// together.</summary>
 public sealed class HighlightGroup : IDisposable
 {
+    private readonly TextDocument? _document;
     private readonly TextEditor _editor;
+    private readonly List<TextRange> _markers = [];
     private readonly SearchHighlightRenderer _renderer;
 
     /// <summary>Initializes a marker group for one editor.</summary>
@@ -920,16 +934,19 @@ public sealed class HighlightGroup : IDisposable
     public HighlightGroup(TextEditor editor)
     {
         _editor = editor;
-        _renderer = new SearchHighlightRenderer(editor);
+        _document = editor.Document;
+
+        // AvaloniaEdit paints markers through the native text view rather than a document marker strategy.
+        _renderer = new SearchHighlightRenderer(editor, _document, _markers);
         editor.TextArea.TextView.BackgroundRenderers.Add(_renderer);
     }
 
-    internal IReadOnlyList<TextRange> Markers => _renderer.Markers;
+    internal IReadOnlyList<TextRange> Markers => _markers;
 
     public void Dispose()
     {
         _editor.TextArea.TextView.BackgroundRenderers.Remove(_renderer);
-        _editor.TextArea.TextView.Redraw();
+        ClearMarkers();
         GC.SuppressFinalize(this);
     }
 
@@ -937,55 +954,29 @@ public sealed class HighlightGroup : IDisposable
     /// <param name="marker">The range to highlight.</param>
     public void AddMarker(TextRange marker)
     {
-        _renderer.Markers.Add(marker);
+        _markers.Add(marker);
         _editor.TextArea.TextView.Redraw();
     }
 
     /// <summary>Removes all highlighted ranges.</summary>
     public void ClearMarkers()
     {
-        _renderer.Markers.Clear();
+        _markers.Clear();
         _editor.TextArea.TextView.Redraw();
-    }
-
-    private sealed class SearchHighlightRenderer : IBackgroundRenderer
-    {
-        private readonly TextEditor _editor;
-
-        public SearchHighlightRenderer(TextEditor editor)
-        {
-            _editor = editor;
-        }
-
-        public List<TextRange> Markers { get; } = [];
-        public KnownLayer Layer => KnownLayer.Selection;
-
-        public void Draw(AvaloniaEdit.Rendering.TextView textView, DrawingContext drawingContext)
-        {
-            if (!textView.VisualLinesValid)
-            {
-                return;
-            }
-
-            foreach (TextRange marker in Markers)
-            {
-                foreach (Rect rectangle in BackgroundGeometryBuilder.GetRectsForSegment(textView, marker))
-                {
-                    drawingContext.FillRectangle(_editor.SearchResultsBrush, rectangle);
-                }
-            }
-        }
     }
 }
 
 /// <summary>Small range helpers retained from the WinForms search implementation.</summary>
 public static class Globals
 {
-    /// <summary>Clamps a value to an inclusive range.</summary>
-    public static int InRange(int value, int lowerBound, int upperBound)
-        => value < lowerBound ? lowerBound : value > upperBound ? upperBound : value;
+    public static int InRange(int x, int lo, int hi)
+    {
+        DebugHelpers.Assert(lo <= hi, "lo <= hi");
+        return x < lo ? lo : (x > hi ? hi : x);
+    }
 
-    /// <summary>Tests whether a value is in an inclusive range.</summary>
-    public static bool IsInRange(int value, int lowerBound, int upperBound)
-        => value >= lowerBound && value <= upperBound;
+    public static bool IsInRange(int x, int lo, int hi)
+    {
+        return x >= lo && x <= hi;
+    }
 }

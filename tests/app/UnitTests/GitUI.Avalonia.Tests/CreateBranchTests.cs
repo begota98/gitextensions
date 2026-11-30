@@ -1,4 +1,5 @@
 using System.ComponentModel.Design;
+using System.Globalization;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless.NUnit;
@@ -75,6 +76,53 @@ public sealed class CreateBranchTests
     }
 
     [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void FormCreateBranch_should_fit_the_translated_revision_caption(bool orphan)
+    {
+        using TranslationTestScope translation = new("German");
+        (IGitUICommands commands, IGitModule module) = CreateCommands();
+        module.GetCurrentCheckout().Returns(default(ObjectId));
+        module.IsBareRepository().Returns(false);
+
+        using FormCreateBranch form = new(commands, orphan ? default : RevisionId, newBranchNamePrefix: "feature");
+        try
+        {
+            form.Show();
+            Dispatcher.UIThread.RunJobs();
+            form.UpdateLayout();
+
+            Label label = form.FindControl<Label>("lblCreateBranch")!;
+            TextBox branchName = form.FindControl<TextBox>("BranchNameTextBox")!;
+            CommitPickerSmallControl picker = form.FindControl<CommitPickerSmallControl>("commitPicker")!;
+            string caption = ((string)label.Content!).Replace("_", "", StringComparison.Ordinal);
+            caption.Should().Be(orphan
+                ? "Verwaister Branch wird erstellt (Repository hat keine Commits)"
+                : "Branch bei dieser Revision erstellen");
+            Typeface typeface = new(label.FontFamily, label.FontStyle, label.FontWeight, label.FontStretch);
+            FormattedText text = new(caption, CultureInfo.InvariantCulture, label.FlowDirection, typeface, label.FontSize, Brushes.Black);
+            label.Bounds.Width.Should().BeGreaterThanOrEqualTo(text.Width,
+                "the source table sizes the cell for the translated caption");
+
+            if (orphan)
+            {
+                picker.IsVisible.Should().BeFalse();
+                label.Bounds.Right.Should().Be(branchName.Bounds.Right, "the orphan caption spans both columns");
+            }
+            else
+            {
+                picker.IsVisible.Should().BeTrue();
+                picker.Bounds.Left.Should().Be(branchName.Bounds.Left, "both input controls align in the second column");
+                label.Bounds.Right.Should().BeLessThan(picker.Bounds.Left);
+            }
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
     public void CommitSummaryUserControl_should_use_existing_translation_keys_once()
     {
         CommitSummaryUserControl control = new();
@@ -142,6 +190,49 @@ public sealed class CreateBranchTests
             branches.Background.Should().BeNull();
             tags.Text.Should().Be("---");
             tags.Background.Should().BeNull();
+        }
+        finally
+        {
+            host.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void CommitSummaryUserControl_should_wrap_the_subject_without_overlapping_revision_details()
+    {
+        CommitSummaryUserControl control = new()
+        {
+            Revision = new GitRevision(RevisionId)
+            {
+                Subject = "Preserve the commit summary when a source revision has a long subject that wraps to the next line",
+                Author = "Original Author",
+            },
+        };
+        Window host = new() { Width = 350, Height = 150, Content = control };
+        try
+        {
+            host.Show();
+            host.UpdateLayout();
+            TextBlock message = control.FindControl<TextBlock>("labelMessage")!;
+            TextBlock author = control.FindControl<TextBlock>("labelAuthor")!;
+            TextBlock tags = control.FindControl<TextBlock>("labelTags")!;
+            TextBlock tagsCaption = control.FindControl<TextBlock>("labelTagsCaption")!;
+            double subjectBottom = message.TranslatePoint(default, control)!.Value.Y + message.Bounds.Height;
+            double authorTop = author.TranslatePoint(default, control)!.Value.Y;
+            double tagsBottom = tags.TranslatePoint(default, control)!.Value.Y + tags.Bounds.Height;
+
+            message.Bounds.Height.Should().BeInRange(25, 50);
+            message.TextLayout.TextLines.Should().HaveCountGreaterThan(1);
+            message.TextLayout.Height.Should().BeLessThanOrEqualTo(message.Bounds.Height);
+            subjectBottom.Should().BeLessThanOrEqualTo(authorTop);
+            tags.Bounds.Height.Should().BeGreaterThanOrEqualTo(16);
+            tags.TextLayout.Height.Should().BeLessThanOrEqualTo(tags.Bounds.Height);
+            tagsCaption.TextLayout.Height.Should().BeLessThanOrEqualTo(tagsCaption.Bounds.Height);
+            tagsBottom.Should().BeLessThanOrEqualTo(control.Bounds.Height);
+
+            host.Width = 800;
+            host.UpdateLayout();
+            message.Bounds.Height.Should().Be(15);
         }
         finally
         {
@@ -277,6 +368,89 @@ public sealed class CreateBranchTests
 
             form.DialogResult.Should().Be(WinFormsShims.DialogResult.OK);
             module.GetRefs(RefsFilter.Heads).Select(gitRef => gitRef.Name).Should().Contain("avalonia-smoke");
+        }
+        finally
+        {
+            TestDirectory.Delete(workingDirectory);
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false, null)]
+    [TestCase(true, null)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public void CreateClick_should_clear_an_orphan_branch_only_when_the_tracked_files_can_be_removed(bool clear, bool? stageLocalChange)
+    {
+        string workingDirectory = Path.Combine(Path.GetTempPath(), $"GitExtensions.Avalonia.CreateBranch-{Guid.NewGuid():N}");
+        Directory.CreateDirectory(workingDirectory);
+        try
+        {
+            using ServiceContainer services = new();
+            GitExtUtils.ServiceContainerRegistry.RegisterServices(services);
+            System.IO.Abstractions.FileSystem fileSystem = new();
+            GitDirectoryResolver gitDirectoryResolver = new(fileSystem);
+            services.AddService<System.IO.Abstractions.IFileSystem>(fileSystem);
+            services.AddService<IGitDirectoryResolver>(gitDirectoryResolver);
+            GitCommands.ServiceContainerRegistry.RegisterServices(services);
+
+            IGitExecutorProvider provider = services.GetRequiredService<IGitExecutorProvider>();
+            GitModule module = new(provider, workingDirectory);
+            module.GitExecutable.RunCommand("init --quiet --template=").Should().BeTrue();
+            module = new GitModule(provider, workingDirectory);
+            module.SetSetting("user.name", "Avalonia Test");
+            module.SetSetting("user.email", "avalonia@example.com");
+            string trackedFile = Path.Combine(workingDirectory, "nested", "tracked.txt");
+            Directory.CreateDirectory(Path.GetDirectoryName(trackedFile)!);
+            File.WriteAllText(trackedFile, "original");
+            module.GitExecutable.RunCommand("add -- nested/tracked.txt").Should().BeTrue();
+            module.GitExecutable.RunCommand("commit --quiet -m initial").Should().BeTrue();
+            ObjectId initial = module.GetCurrentCheckout();
+            string initialBranch = module.GitExecutable.GetOutput("symbolic-ref --short HEAD").Trim();
+
+            if (stageLocalChange.HasValue)
+            {
+                File.WriteAllText(trackedFile, "local edit");
+                if (stageLocalChange.Value)
+                {
+                    module.GitExecutable.RunCommand("add -- nested/tracked.txt").Should().BeTrue();
+                }
+            }
+
+            string untrackedFile = Path.Combine(workingDirectory, "untracked.txt");
+            File.WriteAllText(untrackedFile, "keep me");
+            string initialStatus = module.GitExecutable.GetOutput("status --porcelain --untracked-files=no");
+
+            IGitUICommands commands = Substitute.For<IGitUICommands>();
+            commands.Module.Returns(module);
+            commands.GetService(Arg.Any<Type>()).Returns(call => services.GetService(call.Arg<Type>()));
+            commands.StartGitCommandProcessDialog(Arg.Any<WinFormsShims.IWin32Window>(), Arg.Any<ArgumentString>())
+                .Returns(call => module.GitExecutable.RunCommand(call.ArgAt<ArgumentString>(1)));
+
+            using FormCreateBranch form = new(commands, initial);
+            form.Show();
+            form.FindControl<TextBox>("BranchNameTextBox")!.Text = "new-root";
+            form.FindControl<CheckBox>("chkCreateOrphan")!.IsChecked = true;
+            form.FindControl<CheckBox>("chkClearOrphan")!.IsChecked = clear;
+            form.FindControl<Button>("cmdOk")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            File.ReadAllText(untrackedFile).Should().Be("keep me");
+            if (stageLocalChange.HasValue)
+            {
+                File.Exists(trackedFile).Should().BeTrue("the clear option must preserve unpublished edits");
+                File.ReadAllText(trackedFile).Should().Be("local edit");
+                form.DialogResult.Should().Be(WinFormsShims.DialogResult.None);
+                form.IsVisible.Should().BeTrue();
+                module.GetCurrentCheckout().Should().Be(initial);
+                module.GitExecutable.GetOutput("symbolic-ref --short HEAD").Trim().Should().Be(initialBranch);
+                module.GitExecutable.GetOutput("status --porcelain --untracked-files=no").Should().Be(initialStatus);
+                return;
+            }
+
+            form.DialogResult.Should().Be(WinFormsShims.DialogResult.OK);
+            module.GitExecutable.GetOutput("symbolic-ref --short HEAD").Trim().Should().Be("new-root");
+            File.Exists(trackedFile).Should().Be(!clear);
+            module.GitExecutable.GetOutput("ls-files -- nested/tracked.txt").Trim().Should().Be(clear ? string.Empty : "nested/tracked.txt");
         }
         finally
         {

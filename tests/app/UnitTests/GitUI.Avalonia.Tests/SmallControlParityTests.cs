@@ -1,5 +1,7 @@
 ﻿using Avalonia.Controls;
 using Avalonia.Headless.NUnit;
+using Avalonia.Input;
+using Avalonia.Media;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using GitCommands;
@@ -51,7 +53,7 @@ public sealed class SmallControlParityTests
     public void BranchSelector_should_preserve_named_fields_and_local_default()
     {
         BranchSelector control = new();
-        BranchSelector.TestAccessor accessor = control.GetTestAccessor();
+        SmallControlTestSupport.BranchSelectorAccessor accessor = control.GetTestAccessor();
 
         accessor.LocalBranch.IsChecked.Should().BeTrue();
         accessor.Remotebranch.IsChecked.Should().NotBeTrue();
@@ -100,7 +102,7 @@ public sealed class SmallControlParityTests
         IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
         source.UICommands.Returns(commands);
         BranchSelector control = new() { UICommandsSource = source };
-        BranchSelector.TestAccessor accessor = control.GetTestAccessor();
+        SmallControlTestSupport.BranchSelectorAccessor accessor = control.GetTestAccessor();
 
         control.Initialize(remote: false, containObjectIds: null);
         accessor.Branches.ItemsSource.Should().BeEquivalentTo(new[] { "main" });
@@ -135,10 +137,11 @@ public sealed class SmallControlParityTests
         accessor.HasConflicts.Should().Be(conflicts);
         if (accessor.Visible)
         {
-            accessor.IconWidth.Should().Be(28);
-            accessor.IconHeight.Should().Be(34);
-            accessor.Icon.Should().BeSameAs(conflicts ? Images.SolveMerge : Images.Information);
-            accessor.TextLabel.Text.Should().Be(ExpectedMessage(action, conflicts));
+            GitUI.Compat.WinFormsControls.PictureBox icon = control.FindControl<GitUI.Compat.WinFormsControls.PictureBox>("IconBox")!;
+            icon.Width.Should().Be(28);
+            icon.Height.Should().Be(34);
+            icon.Source.Should().BeSameAs(conflicts ? Images.SolveMerge : Images.Information);
+            control.FindControl<TextBlock>("TextLabel")!.Text.Should().Be(ExpectedMessage(action, conflicts));
         }
 
         switch (action)
@@ -187,7 +190,7 @@ public sealed class SmallControlParityTests
     public void SettingsCheckBox_should_forward_text_checked_state_and_tooltip()
     {
         SettingsCheckBox control = new();
-        SettingsCheckBox.TestAccessor accessor = control.GetTestAccessor();
+        SmallControlTestSupport.SettingsCheckBoxAccessor accessor = control.GetTestAccessor();
         int checkedChanges = 0;
         control.CheckedChanged += (_, _) => checkedChanges++;
 
@@ -249,6 +252,82 @@ public sealed class SmallControlParityTests
     }
 
     [AvaloniaTest]
+    [TestCase(false, "#6D6D6D")]
+    [TestCase(true, "#969696")]
+    public void WatermarkComboBox_should_hide_its_rendered_caption_during_keyboard_editing(bool dark, string color)
+    {
+        const string caption = "Find paths";
+        WatermarkComboBox control = new() { Watermark = caption };
+        Button other = new() { Content = "Other" };
+        StackPanel panel = new() { Children = { control, other } };
+        Window window = new()
+        {
+            Content = panel,
+            RequestedThemeVariant = dark ? Avalonia.Styling.ThemeVariant.Dark : Avalonia.Styling.ThemeVariant.Light,
+        };
+        window.Show();
+        try
+        {
+            other.Focus();
+            Dispatcher.UIThread.RunJobs();
+            TextBox editor = control.GetVisualDescendants().OfType<TextBox>()
+                .Single(textBox => textBox.Name == "PART_EditableTextBox");
+            GetVisibleCaptions().Should().ContainSingle();
+
+            editor.Focus();
+            Dispatcher.UIThread.RunJobs();
+            GetVisibleCaptions().Should().BeEmpty();
+
+            other.Focus();
+            Dispatcher.UIThread.RunJobs();
+            TextBlock watermark = GetVisibleCaptions().Should().ContainSingle().Which;
+            watermark.FontStyle.Should().Be(Avalonia.Media.FontStyle.Italic);
+            ((Avalonia.Media.ISolidColorBrush)watermark.Foreground!).Color.Should().Be(Avalonia.Media.Color.Parse(color));
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        IEnumerable<TextBlock> GetVisibleCaptions()
+            => control.GetVisualDescendants().OfType<TextBlock>()
+                .Where(block => block.IsEffectivelyVisible && block.Text == caption);
+    }
+
+    [AvaloniaTest]
+    public void WatermarkComboBox_should_keep_its_visible_caption_out_of_the_public_text()
+    {
+        const string caption = "Find paths";
+        WatermarkComboBox control = new() { Watermark = caption };
+        Button other = new() { Content = "Other" };
+        StackPanel panel = new() { Children = { control, other } };
+        Window window = new() { Content = panel };
+        window.Show();
+        try
+        {
+            other.Focus();
+            Dispatcher.UIThread.RunJobs();
+            control.IsWatermarkVisible.Should().BeTrue();
+
+            control.Text = caption;
+
+            control.Text.Should().BeNullOrEmpty();
+            control.IsWatermarkVisible.Should().BeTrue();
+
+            TextBox editor = control.GetVisualDescendants().OfType<TextBox>()
+                .Single(textBox => textBox.Name == "PART_EditableTextBox");
+            editor.Focus();
+            editor.Text = caption;
+            control.Text.Should().Be(caption);
+            control.IsWatermarkVisible.Should().BeFalse();
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
     public void CaseSensitiveComboBox_should_select_only_an_exact_case_match()
     {
         CaseSensitiveComboBox control = new() { ItemsSource = new[] { "Main", "main" } };
@@ -260,13 +339,13 @@ public sealed class SmallControlParityTests
             Dispatcher.UIThread.RunJobs();
 
             control.Text = "main";
-            control.NotifyAutoCompleteForTest();
+            control.RaiseEvent(new FocusChangedEventArgs(InputElement.LostFocusEvent));
 
             control.SelectedIndex.Should().Be(1);
             control.Text.Should().Be("main");
 
             control.Text = "Main";
-            control.NotifyAutoCompleteForTest();
+            control.RaiseEvent(new FocusChangedEventArgs(InputElement.LostFocusEvent));
 
             control.SelectedIndex.Should().Be(0);
             control.Text.Should().Be("Main");
@@ -276,6 +355,81 @@ public sealed class SmallControlParityTests
         finally
         {
             window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void CaseSensitiveComboBox_should_select_the_completed_text_on_validation()
+    {
+        CaseSensitiveComboBox control = new() { ItemsSource = new[] { "Main", "main" } };
+        Button other = new();
+        StackPanel panel = new() { Children = { control, other } };
+        Window window = new() { Content = panel };
+        window.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            TextBox editor = control.GetVisualDescendants().OfType<TextBox>()
+                .Single(textBox => textBox.Name == "PART_EditableTextBox");
+            editor.Focus();
+            control.Text = "main";
+            editor.SelectionStart = editor.SelectionEnd = 2;
+            other.Focus();
+
+            control.SelectedIndex.Should().Be(1);
+            editor.SelectionStart.Should().Be(0);
+            editor.SelectionEnd.Should().Be(4);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void WaitSpinner_should_reuse_the_brush_ramp_until_the_active_color_changes()
+    {
+        const string resource = "GitExtensionsKnownColorControlDarkDarkBrush";
+        Color firstColor = Color.FromRgb(48, 72, 96);
+        Color secondColor = Color.FromRgb(112, 136, 160);
+        WaitSpinner control = new() { Width = 48, Height = 48, IsAnimating = false };
+        Window window = new() { Content = control };
+        try
+        {
+            DrawFrame().Should().HaveCount(11);
+            control.Resources[resource] = new SolidColorBrush(firstColor);
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            ISolidColorBrush[] first = DrawFrame();
+            control.SetProgressForCapture(7);
+            ISolidColorBrush[] second = DrawFrame();
+            first.Should().HaveCount(11);
+            second.Should().HaveCount(11);
+            first.Concat(second).Distinct(ReferenceEqualityComparer.Instance).Should().HaveCount(
+                11, "successive frames use the same brush ramp for the current theme color");
+
+            control.Resources[resource] = new SolidColorBrush(secondColor);
+            ISolidColorBrush[] afterThemeChange = DrawFrame();
+            afterThemeChange.Select(brush => brush.Color).Should().Equal(first.Select(brush =>
+                Color.FromArgb(brush.Color.A, secondColor.R, secondColor.G, secondColor.B)));
+            first.Should().OnlyContain(brush => brush.Color.R == firstColor.R
+                && brush.Color.G == firstColor.G && brush.Color.B == firstColor.B);
+            afterThemeChange.Concat(DrawFrame()).Distinct(ReferenceEqualityComparer.Instance).Should().HaveCount(11);
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        ISolidColorBrush[] DrawFrame()
+        {
+            DrawingGroup drawing = new();
+            using (DrawingContext context = drawing.Open())
+            {
+                control.Render(context);
+            }
+
+            return [.. drawing.Children.OfType<GeometryDrawing>().Select(item => (ISolidColorBrush)item.Brush!)];
         }
     }
 

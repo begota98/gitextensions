@@ -152,8 +152,6 @@ public static partial class AppSettings
         set => SetBool("TelemetryEnabled", value);
     }
 
-    public static BooleanSetting AutoNormaliseBranchName { get; } = new(RootSettingsPath, nameof(AutoNormaliseBranchName), defaultValue: true);
-
     public static string AutoNormaliseSymbol
     {
         // when persisted "" is treated as null, so use "+" instead
@@ -317,12 +315,6 @@ public static partial class AppSettings
         set => WriteStringRegValue("CascadeShellMenuItems", value);
     }
 
-    public static IntegerSetting FileStatusFindInFilesGitGrepTypeIndex { get; } = new(FileStatusSettingsPath, nameof(FileStatusFindInFilesGitGrepTypeIndex), defaultValue: 1);
-
-    public static BooleanSetting FileStatusMergeSingleItemWithFolder { get; } = new(FileStatusSettingsPath, nameof(FileStatusMergeSingleItemWithFolder), defaultValue: false);
-
-    public static BooleanSetting FileStatusShowGroupNodesInFlatList { get; } = new(FileStatusSettingsPath, nameof(FileStatusShowGroupNodesInFlatList), defaultValue: false);
-
     public static string SshPath
     {
         get => ReadStringRegValue("gitssh", "");
@@ -413,10 +405,6 @@ public static partial class AppSettings
         set => SetBool("stashkeepindex", value);
     }
 
-    // History: The setting had originally been called 'StashConfirmDropShow', and then it was inverted.
-    // To maintain the compatibility with the existing user settings, negate the retrieved value.
-    public static InvertedBooleanSetting DontConfirmStashDrop { get; } = new(RootSettingsPath, "stashconfirmdropshow", defaultValue: false);
-
     public static bool ApplyPatchIgnoreWhitespace
     {
         get => GetBool("applypatchignorewhitespace", false);
@@ -460,8 +448,6 @@ public static partial class AppSettings
         set => SetInt("commitDialogNumberOfPreviousMessages", value);
     }
 
-    public static BooleanSetting CommitDialogSelectStagedOnEnterMessage { get; } = new(DialogSettingsPath, nameof(CommitDialogSelectStagedOnEnterMessage), defaultValue: true);
-
     public static bool CommitDialogShowOnlyMyMessages
     {
         get => GetBool("commitDialogShowOnlyMyMessages", false);
@@ -484,37 +470,6 @@ public static partial class AppSettings
     {
         get => GetBool("showresetallchanges", true);
         set => SetBool("showresetallchanges", value);
-    }
-
-    public static BooleanSetting ShowConEmuTab { get; } = new(DetailedSettingsPath, nameof(ShowConEmuTab), defaultValue: true);
-
-    public static TextSetting ConsoleEmulatorName { get; } = new(DetailedSettingsPath, nameof(ConsoleEmulatorName), "ConEmu");
-
-    public static TextSetting ConEmuStyle { get; } = new(DetailedSettingsPath, nameof(ConEmuStyle), "Default");
-
-    public static TextSetting ConEmuTerminal { get; } = new(DetailedSettingsPath, nameof(ConEmuTerminal), defaultValue: "bash");
-    public static IntegerSetting OutputHistoryDepth { get; } = new(DetailedSettingsPath, nameof(OutputHistoryDepth), defaultValue: 20);
-    public static BooleanSetting OutputHistoryPanelVisible { get; } = new(DetailedSettingsPath, nameof(OutputHistoryPanelVisible), defaultValue: false);
-    public static BooleanSetting ShowOutputHistoryAsTab { get; } = new(DetailedSettingsPath, nameof(ShowOutputHistoryAsTab), defaultValue: true);
-    public static BooleanSetting UseBrowseForFileHistory { get; } = new(DetailedSettingsPath, nameof(UseBrowseForFileHistory), defaultValue: true);
-    public static BooleanSetting UseDiffViewerForBlame { get; } = new(DetailedSettingsPath, nameof(UseDiffViewerForBlame), defaultValue: false);
-    public static BooleanSetting ShowGpgInformation { get; } = new(DetailedSettingsPath, nameof(ShowGpgInformation), defaultValue: true);
-
-    public static CommitInfoPosition CommitInfoPosition
-    {
-        get => ((ISettingsValueGetter)DetailedSettingsPath).GetValue<CommitInfoPosition>("CommitInfoPosition") ?? (
-            DetailedSettingsPath.GetBool("ShowRevisionInfoNextToRevisionGrid") == true // legacy setting
-                ? CommitInfoPosition.RightwardFromList
-                : CommitInfoPosition.BelowList);
-        set => DetailedSettingsPath.SetEnum("CommitInfoPosition", value);
-    }
-
-    public static BooleanSetting MessageEditorWordWrap { get; } = new(DetailedSettingsPath, nameof(MessageEditorWordWrap), defaultValue: false);
-
-    public static bool ShowSplitViewLayout
-    {
-        get => DetailedSettingsPath.GetBool("ShowSplitViewLayout", true);
-        set => DetailedSettingsPath.SetBool("ShowSplitViewLayout", value);
     }
 
     public static bool ProvideAutocompletion
@@ -540,8 +495,6 @@ public static partial class AppSettings
         get => GetBool("showgitstatusforartificialcommits", true);
         set => SetBool("showgitstatusforartificialcommits", value);
     }
-
-    public static EnumRuntimeSetting<RevisionSortOrder> RevisionSortOrder { get; } = new(RootSettingsPath, nameof(RevisionSortOrder), GitCommands.RevisionSortOrder.GitDefault);
 
     public static bool CommitInfoShowContainedInBranches => CommitInfoShowContainedInBranchesLocal ||
                                                             CommitInfoShowContainedInBranchesRemote ||
@@ -1023,8 +976,6 @@ public static partial class AppSettings
         set => SetEnum("checkoutbranchaction", value);
     }
 
-    public static BooleanSetting CheckoutOtherBranchAfterReset { get; } = new(DialogSettingsPath, nameof(CheckoutOtherBranchAfterReset), defaultValue: true);
-
     public static bool UseDefaultCheckoutBranchAction
     {
         get => GetBool("UseDefaultCheckoutBranchAction", false);
@@ -1042,14 +993,6 @@ public static partial class AppSettings
         get => GetBool("AlwaysShowAdvOpt", false);
         set => SetBool("AlwaysShowAdvOpt", value);
     }
-
-    public static BooleanSetting DontConfirmAmend { get; } = new(RootSettingsPath, nameof(DontConfirmAmend), defaultValue: false);
-
-    public static BooleanSetting DontConfirmDeleteUnmergedBranch { get; } = new(RootSettingsPath, nameof(DontConfirmDeleteUnmergedBranch), defaultValue: false);
-
-    public static BooleanSetting DontConfirmCommitIfNoBranch { get; } = new(RootSettingsPath, nameof(DontConfirmCommitIfNoBranch), defaultValue: false);
-
-    public static BooleanSetting ConfirmBranchCheckout { get; } = new(ConfirmationsSettingsPath, nameof(ConfirmBranchCheckout), defaultValue: false);
 
     public static bool? AutoPopStashAfterPull
     {
@@ -1069,24 +1012,6 @@ public static partial class AppSettings
         set => SetNullableEnum("AutoPullOnPushRejectedAction", value);
     }
 
-    public static BooleanSetting DontConfirmPushNewBranch { get; } = new(RootSettingsPath, nameof(DontConfirmPushNewBranch), defaultValue: false);
-
-    public static BooleanSetting DontConfirmAddTrackingRef { get; } = new(RootSettingsPath, nameof(DontConfirmAddTrackingRef), defaultValue: false);
-
-    public static BooleanSetting DontConfirmCommitAfterConflictsResolved { get; } = new(RootSettingsPath, nameof(DontConfirmCommitAfterConflictsResolved), defaultValue: false);
-
-    public static BooleanSetting DontConfirmSecondAbortConfirmation { get; } = new(RootSettingsPath, nameof(DontConfirmSecondAbortConfirmation), defaultValue: false);
-
-    public static BooleanSetting DontConfirmRebase { get; } = new(RootSettingsPath, nameof(DontConfirmRebase), defaultValue: false);
-
-    public static BooleanSetting DontConfirmResolveConflicts { get; } = new(RootSettingsPath, nameof(DontConfirmResolveConflicts), defaultValue: false);
-
-    public static BooleanSetting DontConfirmUndoLastCommit { get; } = new(RootSettingsPath, nameof(DontConfirmUndoLastCommit), defaultValue: false);
-
-    public static BooleanSetting DontConfirmFetchAndPruneAll { get; } = new(RootSettingsPath, nameof(DontConfirmFetchAndPruneAll), defaultValue: false);
-
-    public static BooleanSetting DontConfirmSwitchWorktree { get; } = new(RootSettingsPath, nameof(DontConfirmSwitchWorktree), defaultValue: false);
-
     public static bool IncludeUntrackedFilesInAutoStash
     {
         get => GetBool("includeUntrackedFilesInAutoStash", false);
@@ -1104,8 +1029,6 @@ public static partial class AppSettings
         get => GetBool("showRemoteBranches", true);
         set => SetBool("showRemoteBranches", value);
     }
-
-    public static BoolRuntimeSetting ShowReflogReferences { get; } = new(RootSettingsPath, nameof(ShowReflogReferences), false);
 
     public static bool ShowStashes
     {
@@ -1142,8 +1065,6 @@ public static partial class AppSettings
         get => GetBool("updateSubmodulesOnCheckout");
         set => SetBool("updateSubmodulesOnCheckout", value);
     }
-
-    public static NullableBooleanSetting DontConfirmUpdateSubmodulesOnCheckout { get; } = new(RootSettingsPath, "dontConfirmUpdateSubmodulesOnCheckout");
 
     public static string Dictionary
     {
@@ -1270,17 +1191,11 @@ public static partial class AppSettings
         set => SetBool("closeprocessdialog", value);
     }
 
-    public static BooleanSetting ShowProcessDialogPasswordInput { get; } = new(DetailedSettingsPath, nameof(ShowProcessDialogPasswordInput), defaultValue: false);
-
-    public static BoolRuntimeSetting ShowCurrentBranchOnly { get; } = new(RootSettingsPath, nameof(ShowCurrentBranchOnly), defaultValue: false);
-
     public static bool ShowSimplifyByDecoration
     {
         get => GetBool("showsimplifybydecoration", false);
         set => SetBool("showsimplifybydecoration", value);
     }
-
-    public static BoolRuntimeSetting BranchFilterEnabled { get; } = new(RootSettingsPath, nameof(BranchFilterEnabled), defaultValue: false);
 
     public static bool ShowOnlyFirstParent
     {
@@ -1354,11 +1269,16 @@ public static partial class AppSettings
         set => SetInt("diffverticalrulerposition", value);
     }
 
-    public static TextSetting GitGrepUserArguments { get; } = new(DialogSettingsPath, nameof(GitGrepUserArguments), defaultValue: "");
-
-    public static BooleanSetting GitGrepIgnoreCase { get; } = new(DialogSettingsPath, nameof(GitGrepIgnoreCase), defaultValue: false);
-
-    public static BooleanSetting GitGrepMatchWholeWord { get; } = new(DialogSettingsPath, nameof(GitGrepMatchWholeWord), defaultValue: false);
+    /// <summary>
+    ///  Max file size for the diff view in MB. 0 means unlimited. Values are
+    ///  clamped to 0..100 on write and on read so that an invalid persisted
+    ///  value cannot break the diff viewer.
+    /// </summary>
+    public static int MaxDiffFileSizeMb
+    {
+        get => Math.Clamp(GetInt("maxdifffilesize", 5), 0, 100);
+        set => SetInt("maxdifffilesize", Math.Clamp(value, 0, 100));
+    }
 
     [MaybeNull]
     public static string RecentWorkingDir
@@ -1513,29 +1433,11 @@ public static partial class AppSettings
         set => SetBool("FillRefLabels", value);
     }
 
-    public static BooleanSetting MergeGraphLanesHavingCommonParent { get; } = new(RevisionGraphSettingsPath, nameof(MergeGraphLanesHavingCommonParent), defaultValue: true);
-
-    public static BooleanSetting RenderGraphWithDiagonals { get; } = new(RevisionGraphSettingsPath, nameof(RenderGraphWithDiagonals), defaultValue: true);
-
-    public static BooleanSetting StraightenGraphDiagonals { get; } = new(RevisionGraphSettingsPath, nameof(StraightenGraphDiagonals), defaultValue: true);
-
-    /// <summary>
-    ///  The limit when to skip the straightening of revision graph segments.
-    /// </summary>
-    /// <remarks>
-    ///  Straightening needs to call the expensive RevisionGraphRow.BuildSegmentLanes function.<br></br>
-    ///  Straightening inserts gaps making the graph wider. If it already has to display many segments, i.e. parallel branches, there would be a low benefit of straightening.<br></br>
-    ///  So rather skip the - in this case particularly expensive - RevisionGraphRow.BuildSegmentLanes function and call it only if the row is visible.
-    /// </remarks>
-    public static IntegerSetting StraightenGraphSegmentsLimit { get; } = new(RevisionGraphSettingsPath, nameof(StraightenGraphSegmentsLimit), defaultValue: 80);
-
     public static string LastFormatPatchDir
     {
         get => GetString("lastformatpatchdir", "");
         set => SetString("lastformatpatchdir", value);
     }
-
-    public static EnumRuntimeSetting<IgnoreWhitespaceKind> IgnoreWhitespaceKind { get; } = new(RootSettingsPath, nameof(IgnoreWhitespaceKind), Settings.IgnoreWhitespaceKind.None);
 
     public static bool RememberIgnoreWhiteSpacePreference
     {
@@ -1543,15 +1445,11 @@ public static partial class AppSettings
         set => SetBool("rememberIgnoreWhiteSpacePreference", value);
     }
 
-    public static BoolRuntimeSetting ShowNonPrintingChars { get; } = new(RootSettingsPath, nameof(ShowNonPrintingChars), false);
-
     public static bool RememberShowNonPrintingCharsPreference
     {
         get => GetBool("RememberShowNonPrintableCharsPreference", false);
         set => SetBool("RememberShowNonPrintableCharsPreference", value);
     }
-
-    public static BoolRuntimeSetting ShowEntireFile { get; } = new(RootSettingsPath, nameof(ShowEntireFile), false);
 
     public static bool RememberShowEntireFilePreference
     {
@@ -1562,8 +1460,6 @@ public static partial class AppSettings
     /// <summary>
     /// Diff appearance, alternatives to "patch" viewer.
     /// </summary>
-    public static EnumRuntimeSetting<DiffDisplayAppearance> DiffDisplayAppearance { get; } = new(RootSettingsPath, nameof(DiffDisplayAppearance), Settings.DiffDisplayAppearance.Patch);
-
     public static int NumberOfContextLines
     {
         get
@@ -1585,8 +1481,6 @@ public static partial class AppSettings
         get => GetBool("RememberNumberOfContextLines", false);
         set => SetBool("RememberNumberOfContextLines", value);
     }
-
-    public static BoolRuntimeSetting ShowSyntaxHighlightingInDiff { get; } = new(RootSettingsPath, nameof(ShowSyntaxHighlightingInDiff), true);
 
     public static bool RememberShowSyntaxHighlightingInDiff
     {
@@ -1687,8 +1581,6 @@ public static partial class AppSettings
         get => GetInt("history size", 30);
         set => SetInt("history size", value);
     }
-
-    public static BooleanSetting HideTopRepositoriesFromRecentList { get; } = new(RecentRepositories, nameof(HideTopRepositoriesFromRecentList), defaultValue: false);
 
     // Currently not configurable in UI (Set manually in settings file)
     public static int RemotesCacheLength
@@ -1816,8 +1708,6 @@ public static partial class AppSettings
         get => GetBool("OmitUninterestingDiff", false);
         set => SetBool("OmitUninterestingDiff", value);
     }
-
-    public static BooleanSetting UseConsoleEmulatorForCommands { get; } = new(RootSettingsPath, nameof(UseConsoleEmulatorForCommands), defaultValue: true);
 
     public static GitRefsSortBy RefsSortBy
     {
@@ -2066,10 +1956,6 @@ public static partial class AppSettings
     {
         get => GetBool("GitAsyncWhenMinimized", false);
     }
-
-    public static BooleanSetting IsEditorSettingsMigrated { get; } = new(MigrationSettingsPath, nameof(IsEditorSettingsMigrated), defaultValue: false);
-
-    public static TextSetting UninformativeRepoNameRegex { get; } = new(DetailedSettingsPath, nameof(UninformativeRepoNameRegex), defaultValue: "app|(repo(sitory)?)");
 
     [SupportedOSPlatform("windows")]
     private static IEnumerable<(string name, string? value)> GetSettingsFromRegistry()

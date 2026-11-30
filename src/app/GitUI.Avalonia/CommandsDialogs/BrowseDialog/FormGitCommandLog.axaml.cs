@@ -1,4 +1,5 @@
-﻿using System.Collections;
+using System.Collections;
+using System.Runtime.CompilerServices;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Templates;
@@ -15,6 +16,9 @@ namespace GitUI.CommandsDialogs.BrowseDialog;
 
 public sealed partial class FormGitCommandLog : GitExtensionsForm
 {
+    // parity-scaffolding: substitutes only the chooser process boundary in export tests.
+    internal IXdgDesktopPortal DesktopPortal { get; init; } = new XdgDesktopPortal();
+
     // parity-scaffolding: Avalonia's view inventory and designer require a public parameterless constructor.
     public FormGitCommandLog()
         : base(enablePositionRestore: true)
@@ -89,8 +93,22 @@ public sealed partial class FormGitCommandLog : GitExtensionsForm
         if (ReferenceEquals(TabControl.SelectedItem, tabPageCommandLog))
         {
             RefreshListBox(LogItems, CommandLog.Commands.ToArray());
+
+            // Commands are frequently run synchronously from the UI thread, which blocks the message
+            // loop and thus the paint of the list. Repaint it right away instead, so that a command
+            // is listed while it runs rather than once it finished.
+            if (LogItems.IsEffectivelyVisible && LogItems.TranslatePoint(default, this) is Avalonia.Point position)
+            {
+                // Avalonia's synchronous platform paint commits existing visuals, so realize new rows first.
+                LogItems.UpdateLayout();
+                HandlePaint(this, new Rect(position, LogItems.Bounds.Size));
+            }
         }
     }
+
+    // Avalonia's synchronous native paint callback is private. It commits the frame without pumping input.
+    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "HandlePaint")]
+    private static extern void HandlePaint(TopLevel topLevel, Rect dirtyRect);
 
     private void RefreshCommandCacheItems()
     {
@@ -200,12 +218,13 @@ public sealed partial class FormGitCommandLog : GitExtensionsForm
 
     private async Task SaveToFileAsync()
     {
-        if (!await PortalPickerGuard.IsAvailableAsync())
+        if (!await PortalPickerGuard.IsAvailableAsync(DesktopPortal) || !IsVisible)
         {
             return;
         }
 
-        IStorageFile? file = await PortalPickerGuard.SaveFilePickerAsync(StorageProvider, new FilePickerSaveOptions
+        // The Linux portal can return a new output path before a storage file exists.
+        string? targetPath = await PortalPickerGuard.SaveFilePathAsync(StorageProvider, new FilePickerSaveOptions
         {
             Title = Name,
             DefaultExtension = "txt",
@@ -215,15 +234,15 @@ public sealed partial class FormGitCommandLog : GitExtensionsForm
                 new FilePickerFileType("CSV files (*.csv)") { Patterns = ["*.csv"] },
                 new FilePickerFileType("All files *.*") { Patterns = ["*.*"] },
             ],
-        });
+        }, DesktopPortal, OperatingSystem.IsLinux);
 
-        string? targetPath = file?.TryGetLocalPath();
-        if (string.IsNullOrEmpty(targetPath))
+        // The asynchronous chooser can report a path after the command log closes.
+        if (!IsVisible || string.IsNullOrEmpty(targetPath))
         {
             return;
         }
 
-        string separator = targetPath.EndsWith("csv") ?
+        string separator = Path.GetExtension(targetPath).Equals(".csv", StringComparison.OrdinalIgnoreCase) ?
             System.Globalization.CultureInfo.CurrentCulture.TextInfo.ListSeparator :
             "\t";
         File.WriteAllLines(

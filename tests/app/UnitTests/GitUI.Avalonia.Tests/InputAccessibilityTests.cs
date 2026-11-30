@@ -51,7 +51,21 @@ public sealed class InputAccessibilityTests
                 Path.Combine(repositoryRoot, "src", "plugins", "Gource")),
         ]));
         WinFormsInputMetadata.ByType.Should().HaveCount(143);
-        WinFormsInputMetadata.ByType.Values.Sum(controls => controls.Count).Should().Be(1531);
+        WinFormsInputMetadata.ByType.Values.Sum(controls => controls.Count).Should().Be(1547);
+        WinFormsInputMetadata.ByType["GitUI.CommandsDialogs.FormSettings"]
+            .Single(control => control.FieldName == "label10")
+            .TabIndex.Should().Be(19);
+        WinFormsInputMetadata.ByType["GitUI.ScriptsEngine.FormFilePrompt"]
+            .Single(control => control.FieldName == "tableLayoutPanel1")
+            .TabIndex.Should().Be(0);
+        WinFormsInputMetadata.ByType["GitUI.UserControls.PasswordInput"]
+            .Single(control => control.FieldName == "TableLayoutPanel")
+            .TabIndex.Should().Be(1);
+        WinFormsInputMetadata.ByType["GitUI.HelperDialogs.FormResetCurrentBranch"]
+            .Single(control => control.FieldName == "gbResetType")
+            .IsTabStop.Should().BeFalse();
+        WinFormsInputMetadata.ByType["GitUI.CommandsDialogs.SettingsDialog.Pages.RevisionLinksSettingsPage"]
+            .Select(control => control.FieldName).Should().Contain(["panel1", "tableLayoutPanel1", "tableLayoutPanel3"]);
         WinFormsInputMetadata.SourceByType.Should().ContainKey("GitUI.CommandsDialogs.FormBrowse");
         WinFormsInputMetadata.SourceByType["GitUI.CommandsDialogs.FormBrowse"]
             .Single(item => item.FieldName == "toolStripButtonPull")
@@ -199,7 +213,7 @@ public sealed class InputAccessibilityTests
         IGitUICommands commands = Substitute.For<IGitUICommands>();
         commands.Module.Returns(module);
         FormCompareToBranch form = new(commands, default);
-        GitUI.UserControls.BranchSelector.TestAccessor accessor = form.GetTestAccessor().BranchSelector.GetTestAccessor();
+        SmallControlTestSupport.BranchSelectorAccessor accessor = form.GetTestAccessor().BranchSelector.GetTestAccessor();
 
         KeyboardNavigation.GetIsTabStop(accessor.LocalBranch).Should().BeFalse();
         KeyboardNavigation.GetIsTabStop(accessor.Remotebranch).Should().BeTrue();

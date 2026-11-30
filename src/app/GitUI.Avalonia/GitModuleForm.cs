@@ -22,6 +22,11 @@ public class GitModuleForm : GitExtensionsForm, IGitUICommandsSource, ResourceMa
     /// <inheritdoc />
     public event EventHandler<GitUICommandsChangedEventArgs>? UICommandsChanged;
 
+    /// <summary>
+    /// Indicates that the process is run by unit tests runner.
+    /// </summary>
+    internal static bool IsUnitTestActive { get; set; }
+
     public IHotkeySettingsLoader HotkeySettingsReader
         => _hotkeySettingsLoader ??= UICommands.GetRequiredService<IHotkeySettingsLoader>();
 
@@ -58,6 +63,11 @@ public class GitModuleForm : GitExtensionsForm, IGitUICommandsSource, ResourceMa
     /// <summary>For the visual designer and construction tests only, like WinForms.</summary>
     protected GitModuleForm()
     {
+        if (!IsDesignMode && !IsUnitTestActive)
+        {
+            throw new InvalidOperationException(
+                "This constructor is only to be called by the Avalonia previewer, and the translation unit tests.");
+        }
     }
 
     protected GitModuleForm(IGitUICommands? commands, bool enablePositionRestore)
@@ -71,13 +81,28 @@ public class GitModuleForm : GitExtensionsForm, IGitUICommandsSource, ResourceMa
         }
     }
 
+    protected GitModuleForm([NotNull] IGitUICommands commands)
+        : this(commands, enablePositionRestore: true)
+    {
+    }
+
     protected override bool ExecuteCommand(int command)
     {
-        IScriptsManager scriptsManager = UICommands.GetRequiredService<IScriptsManager>();
-        ScriptInfo? script = scriptsManager.GetScript(command);
-        return script is not null
-            ? ScriptsRunner.RunScript(script, this, UICommands, GetScriptOptionsProvider())
-            : base.ExecuteCommand(command);
+        return ExecuteScriptCommand()
+            || base.ExecuteCommand(command);
+
+        bool ExecuteScriptCommand()
+        {
+            IScriptsManager scriptsManager = UICommands.GetRequiredService<IScriptsManager>();
+            ScriptInfo? scriptInfo = scriptsManager.GetScript(command);
+            if (scriptInfo is null)
+            {
+                return false;
+            }
+
+            _ = ScriptsRunner.RunScript(scriptInfo, owner: this, UICommands, GetScriptOptionsProvider());
+            return true;
+        }
     }
 
     public override bool ProcessHotkey(WinFormsShims.Keys keyData)
@@ -137,7 +162,7 @@ public class GitModuleForm : GitExtensionsForm, IGitUICommandsSource, ResourceMa
         UICommandsChanged?.Invoke(this, e);
     }
 
-    public override bool TryGetUICommands([NotNullWhen(true)] out IGitUICommands? commands)
+    public override bool TryGetUICommands([NotNullWhen(returnValue: true)] out IGitUICommands? commands)
     {
         commands = _uiCommands;
         return commands is not null;

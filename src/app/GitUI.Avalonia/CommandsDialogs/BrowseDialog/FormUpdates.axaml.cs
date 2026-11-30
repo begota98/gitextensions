@@ -62,6 +62,7 @@ public partial class FormUpdates : GitExtensionsDialog
         InitializeComponent();
         linkChangeLog.Click += linkChangeLog_LinkClicked;
         linkDirectDownload.Click += linkDirectDownload_LinkClicked;
+        linkRequiredDotNetRuntime.LinkArea = (0, 0);
         linkRequiredDotNetRuntime.InfoClicked += linkRequiredDotNetRuntime_InfoClicked;
         linkRequiredDotNetRuntime.LinkClicked += linkRequiredDotNetRuntime_LinkClicked;
         btnUpdateNow.Click += btnUpdateNow_Click;
@@ -297,7 +298,12 @@ public partial class FormUpdates : GitExtensionsDialog
         string versionText1 = requiredNetRuntimeVersion.ToString(fieldCount: 2);
         string versionText2 = requiredNetRuntimeVersion.ToString(fieldCount: 3);
         string versionText3 = requiredNetRuntimeVersion.ToString(fieldCount: 1);
-        linkRequiredDotNetRuntime.Text = string.Format(format, versionText1, versionText2, versionText3);
+        string text = string.Format(format, versionText1, versionText2, versionText3);
+        linkRequiredDotNetRuntime.Text = text;
+
+        int start = text.IndexOf(versionText2, StringComparison.Ordinal);
+        int length = versionText2.Length;
+        linkRequiredDotNetRuntime.LinkArea = start < 0 ? (0, 0) : (start, length);
 
         // The aka.ms/dotnet-core-applaunch URL expects the architecture and RID in lowercase (e.g. x64, arm64).
         string arch = RuntimeInformation.OSArchitecture.ToString().ToLowerInvariant();
@@ -359,29 +365,8 @@ public partial class FormUpdates : GitExtensionsDialog
             try
             {
                 await TaskScheduler.Default;
-                string fileName = Path.GetFileName(new Uri(_updateUrl).LocalPath);
-                string installerPath = Path.Combine(Path.GetTempPath(), fileName);
-                using HttpResponseMessage response = await HttpClient.GetAsync(
-                    _updateUrl,
-                    HttpCompletionOption.ResponseHeadersRead,
-                    cancellationToken);
-                response.EnsureSuccessStatusCode();
-                await using Stream source = await response.Content.ReadAsStreamAsync(cancellationToken);
-                await using FileStream destination = File.Create(installerPath);
-                await source.CopyToAsync(destination, cancellationToken);
-
-                string msiexecPath = Path.Combine(
-                    Environment.GetFolderPath(Environment.SpecialFolder.System),
-                    "msiexec.exe");
-                ProcessStartInfo startInfo = new(msiexecPath)
-                {
-                    UseShellExecute = false,
-                };
-                startInfo.ArgumentList.Add("/i");
-                startInfo.ArgumentList.Add(installerPath);
-                startInfo.ArgumentList.Add("/qb");
-                startInfo.ArgumentList.Add("LAUNCH=1");
-                Process.Start(startInfo);
+                await DownloadAndInstallUpdateAsync(
+                    HttpClient, new Uri(_updateUrl), static startInfo => Process.Start(startInfo)?.Dispose(), cancellationToken);
 
                 await _operations.JoinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);
                 progressBar1.IsVisible = false;
@@ -419,6 +404,36 @@ public partial class FormUpdates : GitExtensionsDialog
                     WinFormsShims.MessageBoxIcon.Warning);
             }
         });
+    }
+
+    internal static async Task DownloadAndInstallUpdateAsync(
+        HttpClient client,
+        Uri updateUri,
+        Action<ProcessStartInfo> startInstaller,
+        CancellationToken cancellationToken)
+    {
+        using HttpResponseMessage response = await client.GetAsync(updateUri, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
+        response.EnsureSuccessStatusCode();
+
+        using TemporaryFileExport installer = new(Path.GetFileName(updateUri.LocalPath));
+
+        // HttpClient leaves the output stream to its caller. Close it before Windows Installer opens the file.
+        await using (Stream source = await response.Content.ReadAsStreamAsync(cancellationToken))
+        await using (FileStream destination = File.Create(installer.FileName))
+        {
+            await source.CopyToAsync(destination, cancellationToken);
+        }
+
+        cancellationToken.ThrowIfCancellationRequested();
+
+        string msiexecPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "msiexec.exe");
+        ProcessStartInfo startInfo = new(msiexecPath) { UseShellExecute = false };
+        startInfo.ArgumentList.Add("/i");
+        startInfo.ArgumentList.Add(installer.FileName);
+        startInfo.ArgumentList.Add("/qb");
+        startInfo.ArgumentList.Add("LAUNCH=1");
+        startInstaller(startInfo);
+        _ = installer.Retain();
     }
 
     private void OwnerWindow_Closed(object? sender, EventArgs e)

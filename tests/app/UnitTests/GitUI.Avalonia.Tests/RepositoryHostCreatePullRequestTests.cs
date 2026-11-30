@@ -243,7 +243,7 @@ public sealed class RepositoryHostCreatePullRequestTests
 
         body.Focus().Should().BeTrue();
         Dispatcher.UIThread.RunJobs();
-        body.GetTestAccessor().TextBox.IsFocused.Should().BeTrue();
+        body.GetSpellTestAccessor().TextBox.IsFocused.Should().BeTrue();
 
         form.Close();
     }
@@ -256,7 +256,7 @@ public sealed class RepositoryHostCreatePullRequestTests
             Path.Combine(_workingDirectory, ".github", "PULL_REQUEST_TEMPLATE.md"),
             "Template body");
         using CreatePullRequestForm form = CreateForm(fixture, chooseRemote: "upstream", chooseBranch: "feature");
-        CreatePullRequestForm.TestAccessor accessor = form.GetTestAccessor();
+        CreatePullRequestFormTestSupport.Accessor accessor = form.GetTestAccessor();
 
         await accessor.InitializeAsync().WaitAsync(TimeSpan.FromSeconds(5));
         await accessor.JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
@@ -267,6 +267,106 @@ public sealed class RepositoryHostCreatePullRequestTests
         accessor.Title.Should().Be("Suggested title");
         accessor.Body.Should().Be("Template body");
         accessor.CreateEnabled.Should().BeTrue();
+    }
+
+    [AvaloniaTest]
+    public async Task CreatePullRequestForm_should_suggest_the_remote_branch_title_when_a_tag_has_the_same_name()
+    {
+        GitModule module = new(_serviceContainer.GetRequiredService<IGitExecutorProvider>(), _workingDirectory);
+        module.GitExecutable.RunCommand("init --quiet -b main").Should().BeTrue();
+        module.SetSetting("user.name", "Avalonia Test");
+        module.SetSetting("user.email", "avalonia@example.com");
+        module.GitExecutable.RunCommand("commit --quiet --allow-empty -m tag-title").Should().BeTrue();
+        module.GitExecutable.RunCommand("tag origin/feature").Should().BeTrue();
+        module.GitExecutable.RunCommand("commit --quiet --allow-empty -m remote-branch-title").Should().BeTrue();
+        module.GitExecutable.RunCommand("update-ref refs/remotes/origin/feature HEAD").Should().BeTrue();
+
+        PullRequestFixture fixture = CreateFixture();
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        using CreatePullRequestForm form = new(commands, fixture.Host, "upstream", "feature");
+        CreatePullRequestFormTestSupport.Accessor accessor = form.GetTestAccessor();
+
+        await accessor.InitializeAsync().WaitAsync(TimeSpan.FromSeconds(5));
+        await accessor.JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
+
+        accessor.SourceBranches.SelectedItem.Should().Be("feature");
+        accessor.Title.Should().Be("remote-branch-title");
+    }
+
+    [AvaloniaTest]
+    public async Task CreatePullRequestForm_should_suggest_a_title_after_a_branch_without_commit_messages()
+    {
+        PullRequestFixture fixture = CreateFixture();
+        using CreatePullRequestForm form = CreateForm(fixture, chooseRemote: "upstream", chooseBranch: "main");
+        form.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            await form.GetTestAccessor().JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            ComboBox sourceBranches = form.FindControl<ComboBox>("_yourBranchesCB")!;
+            TextBox title = form.FindControl<TextBox>("_titleTB")!;
+            sourceBranches.SelectedItem.Should().Be("main");
+            title.Text.Should().BeNullOrEmpty();
+
+            sourceBranches.SelectedItem = "feature";
+            await form.GetTestAccessor().JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            title.Text.Should().Be("Suggested title");
+
+            title.Text = "My pull request";
+            sourceBranches.SelectedItem = "main";
+            await form.GetTestAccessor().JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
+            title.Text.Should().Be("My pull request");
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task CreatePullRequestForm_should_discard_a_title_suggestion_when_the_source_branch_is_cleared()
+    {
+        using ManualResetEventSlim releaseSuggestion = new();
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        TaskCompletionSource suggestionStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        IGitModule module = Substitute.For<IGitModule>();
+        module.WorkingDir.Returns(_workingDirectory);
+        module.IsValidGitWorkingDir().Returns(true);
+        module.GetSelectedBranch().Returns("main");
+        module.GetPreviousCommitMessages(1,
+                Arg.Is<string>(revision => revision.EndsWith("origin/feature", StringComparison.Ordinal)), string.Empty)
+            .Returns(_ =>
+            {
+                suggestionStarted.TrySetResult();
+                releaseSuggestion.Wait(deadline.Token);
+                return ["stale title"];
+            });
+
+        PullRequestFixture fixture = CreateFixture();
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        using CreatePullRequestForm form = new(commands, fixture.Host, "upstream", "main");
+        CreatePullRequestFormTestSupport.Accessor accessor = form.GetTestAccessor();
+
+        await accessor.InitializeAsync().WaitAsync(deadline.Token);
+        await accessor.JoinOperationsAsync().WaitAsync(deadline.Token);
+        accessor.Title.Should().BeNullOrEmpty();
+        accessor.SourceBranches.SelectedItem = "feature";
+        try
+        {
+            await suggestionStarted.Task.WaitAsync(deadline.Token);
+            accessor.SourceBranches.SelectedItem = null;
+        }
+        finally
+        {
+            releaseSuggestion.Set();
+        }
+
+        await accessor.JoinOperationsAsync().WaitAsync(deadline.Token);
+
+        accessor.Title.Should().BeNullOrEmpty();
+        accessor.CreateEnabled.Should().BeFalse();
     }
 
     [AvaloniaTest]
@@ -283,7 +383,7 @@ public sealed class RepositoryHostCreatePullRequestTests
                 return [fixture.SourceRemote, fixture.TargetRemote];
             });
         using CreatePullRequestForm form = CreateForm(fixture, chooseRemote: "upstream", chooseBranch: "feature");
-        CreatePullRequestForm.TestAccessor accessor = form.GetTestAccessor();
+        CreatePullRequestFormTestSupport.Accessor accessor = form.GetTestAccessor();
 
         form.Show();
         Dispatcher.UIThread.RunJobs();
@@ -310,7 +410,7 @@ public sealed class RepositoryHostCreatePullRequestTests
                 enumerationStarted,
                 releaseEnumeration));
         using CreatePullRequestForm form = CreateForm(fixture, chooseRemote: "upstream", chooseBranch: "feature");
-        CreatePullRequestForm.TestAccessor accessor = form.GetTestAccessor();
+        CreatePullRequestFormTestSupport.Accessor accessor = form.GetTestAccessor();
 
         form.Show();
         Dispatcher.UIThread.RunJobs();
@@ -333,7 +433,7 @@ public sealed class RepositoryHostCreatePullRequestTests
         PullRequestFixture fixture = CreateFixture();
         fixture.Host.GetHostedRemotesForModule().Returns(_ => throw new InvalidOperationException("remote load failed"));
         using CreatePullRequestForm form = CreateForm(fixture, chooseRemote: "upstream", chooseBranch: "feature");
-        CreatePullRequestForm.TestAccessor accessor = form.GetTestAccessor();
+        CreatePullRequestFormTestSupport.Accessor accessor = form.GetTestAccessor();
         form.Mask();
 
         Func<Task> act = () => accessor.InitializeAsync();
@@ -348,7 +448,7 @@ public sealed class RepositoryHostCreatePullRequestTests
     {
         PullRequestFixture fixture = CreateFixture();
         using CreatePullRequestForm form = CreateForm(fixture, chooseRemote: "missing", chooseBranch: "feature");
-        CreatePullRequestForm.TestAccessor accessor = form.GetTestAccessor();
+        CreatePullRequestFormTestSupport.Accessor accessor = form.GetTestAccessor();
 
         await accessor.InitializeAsync().WaitAsync(TimeSpan.FromSeconds(5));
         await accessor.JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
@@ -364,7 +464,7 @@ public sealed class RepositoryHostCreatePullRequestTests
         PullRequestFixture fixture = CreateFixture();
         fixture.Host.GetHostedRemotesForModule().Returns([fixture.TargetRemote]);
         using CreatePullRequestForm form = CreateForm(fixture, chooseRemote: "upstream", chooseBranch: "feature");
-        CreatePullRequestForm.TestAccessor accessor = form.GetTestAccessor();
+        CreatePullRequestFormTestSupport.Accessor accessor = form.GetTestAccessor();
 
         await accessor.InitializeAsync().WaitAsync(TimeSpan.FromSeconds(5));
         await accessor.JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
@@ -380,7 +480,7 @@ public sealed class RepositoryHostCreatePullRequestTests
         PullRequestFixture fixture = CreateFixture();
         fixture.TargetRepository.GetBranches().Returns(_ => throw new InvalidOperationException("branch load failed"));
         using CreatePullRequestForm form = CreateForm(fixture, chooseRemote: "upstream", chooseBranch: "feature");
-        CreatePullRequestForm.TestAccessor accessor = form.GetTestAccessor();
+        CreatePullRequestFormTestSupport.Accessor accessor = form.GetTestAccessor();
 
         await accessor.InitializeAsync().WaitAsync(TimeSpan.FromSeconds(5));
         await accessor.JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
@@ -414,7 +514,7 @@ public sealed class RepositoryHostCreatePullRequestTests
         fixture.Host.GetHostedRemotesForModule().Returns(
             [fixture.SourceRemote, fixture.TargetRemote, secondRemote]);
         using CreatePullRequestForm form = CreateForm(fixture, chooseRemote: "upstream", chooseBranch: "feature");
-        CreatePullRequestForm.TestAccessor accessor = form.GetTestAccessor();
+        CreatePullRequestFormTestSupport.Accessor accessor = form.GetTestAccessor();
 
         await accessor.InitializeAsync().WaitAsync(TimeSpan.FromSeconds(5));
         await firstLoadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -442,7 +542,7 @@ public sealed class RepositoryHostCreatePullRequestTests
                 return CreateBranches("stale");
             });
         using CreatePullRequestForm form = CreateForm(fixture, chooseRemote: "upstream", chooseBranch: "feature");
-        CreatePullRequestForm.TestAccessor accessor = form.GetTestAccessor();
+        CreatePullRequestFormTestSupport.Accessor accessor = form.GetTestAccessor();
 
         await accessor.InitializeAsync().WaitAsync(TimeSpan.FromSeconds(5));
         await loadStarted.Task.WaitAsync(TimeSpan.FromSeconds(5));
@@ -460,7 +560,7 @@ public sealed class RepositoryHostCreatePullRequestTests
     {
         PullRequestFixture fixture = CreateFixture();
         using CreatePullRequestForm form = CreateForm(fixture, chooseRemote: "upstream", chooseBranch: "feature");
-        CreatePullRequestForm.TestAccessor accessor = form.GetTestAccessor();
+        CreatePullRequestFormTestSupport.Accessor accessor = form.GetTestAccessor();
         await accessor.InitializeAsync().WaitAsync(TimeSpan.FromSeconds(5));
         await accessor.JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
         accessor.Title = "Portable PR";
@@ -493,7 +593,7 @@ public sealed class RepositoryHostCreatePullRequestTests
                     providerRelease.Task.Wait(TimeSpan.FromSeconds(5)).Should().BeTrue();
                 });
         using CreatePullRequestForm form = CreateForm(fixture, chooseRemote: "upstream", chooseBranch: "feature");
-        CreatePullRequestForm.TestAccessor accessor = form.GetTestAccessor();
+        CreatePullRequestFormTestSupport.Accessor accessor = form.GetTestAccessor();
         await accessor.InitializeAsync().WaitAsync(TimeSpan.FromSeconds(5));
         await accessor.JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
         accessor.Title = "Portable PR";
@@ -513,7 +613,7 @@ public sealed class RepositoryHostCreatePullRequestTests
     {
         PullRequestFixture fixture = CreateFixture();
         using CreatePullRequestForm form = CreateForm(fixture, chooseRemote: "upstream", chooseBranch: "feature");
-        CreatePullRequestForm.TestAccessor accessor = form.GetTestAccessor();
+        CreatePullRequestFormTestSupport.Accessor accessor = form.GetTestAccessor();
         await accessor.InitializeAsync().WaitAsync(TimeSpan.FromSeconds(5));
         await accessor.JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
         accessor.Title = "  ";
@@ -535,7 +635,7 @@ public sealed class RepositoryHostCreatePullRequestTests
             .When(repository => repository.CreatePullRequest("feature", "develop", "Portable PR", "Body"))
             .Do(_ => throw new InvalidOperationException("provider failed"));
         using CreatePullRequestForm form = CreateForm(fixture, chooseRemote: "upstream", chooseBranch: "feature");
-        CreatePullRequestForm.TestAccessor accessor = form.GetTestAccessor();
+        CreatePullRequestFormTestSupport.Accessor accessor = form.GetTestAccessor();
         await accessor.InitializeAsync().WaitAsync(TimeSpan.FromSeconds(5));
         await accessor.JoinOperationsAsync().WaitAsync(TimeSpan.FromSeconds(5));
         accessor.Title = "Portable PR";
@@ -611,7 +711,7 @@ public sealed class RepositoryHostCreatePullRequestTests
         module.GetSelectedBranch().Returns("main");
         module.GetPreviousCommitMessages(
                 count: 1,
-                revision: "origin/feature",
+                revision: "refs/remotes/origin/feature",
                 authorPattern: string.Empty)
             .Returns(["Suggested title\nDetails"]);
         IGitUICommands commands = Substitute.For<IGitUICommands>();

@@ -1,3 +1,4 @@
+using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Interactivity;
 using GitCommands;
@@ -17,8 +18,6 @@ public sealed partial class GeneralSettingsPage : SettingsPageWithHeader
     private readonly TranslationString _fetch = new("Fetch");
     private readonly TranslationString _fetchAll = new("Fetch all");
     private readonly TranslationString _fetchAndPruneAll = new("Fetch and prune all");
-    private readonly PullActionItem[] _pullActions;
-
     public GeneralSettingsPage()
         : this(EmptyServiceProvider.Instance)
     {
@@ -29,18 +28,16 @@ public sealed partial class GeneralSettingsPage : SettingsPageWithHeader
     {
         InitializeComponent();
         WireEvents();
+        Loaded += (_, _) => OnRuntimeLoad();
         InitializeComplete();
 
-        _pullActions =
-        [
-            new(_openPullDialog, GitPullAction.None),
-            new(_pullMerge, GitPullAction.Merge),
-            new(_pullRebase, GitPullAction.Rebase),
-            new(_fetch, GitPullAction.Fetch),
-            new(_fetchAll, GitPullAction.FetchAll),
-            new(_fetchAndPruneAll, GitPullAction.FetchPruneAll),
-        ];
-        cboDefaultPullAction.ItemsSource = _pullActions;
+        // The native selector stores each action alongside its source caption.
+        AddPullAction(_openPullDialog, GitPullAction.None);
+        AddPullAction(_pullMerge, GitPullAction.Merge);
+        AddPullAction(_pullRebase, GitPullAction.Rebase);
+        AddPullAction(_fetch, GitPullAction.Fetch);
+        AddPullAction(_fetchAll, GitPullAction.FetchAll);
+        AddPullAction(_fetchAndPruneAll, GitPullAction.FetchPruneAll);
         cboDefaultPullAction.SelectedIndex = 0;
 
         if (serviceProvider is IGitUICommands)
@@ -53,10 +50,26 @@ public sealed partial class GeneralSettingsPage : SettingsPageWithHeader
                 .Distinct(StringComparer.CurrentCultureIgnoreCase)
                 .ToArray();
         }
+
+        void AddPullAction(TranslationString caption, GitPullAction action)
+        {
+            ComboBoxItem item = new() { Content = caption, Tag = action };
+            AutomationProperties.SetName(item, caption.Text);
+            cboDefaultPullAction.Items.Add(item);
+        }
     }
 
     public static SettingsPageReference GetPageReference()
         => new SettingsPageReferenceByType(typeof(GeneralSettingsPage));
+
+    protected override void OnRuntimeLoad()
+    {
+        base.OnRuntimeLoad();
+
+        // align 1st columns across all tables
+        tlpnlBehaviour.AdjustWidthToSize(0, lblDefaultCloneDestination);
+        tlpnlTelemetry.AdjustWidthToSize(0, lblDefaultCloneDestination);
+    }
 
     private void SetSubmoduleStatus()
     {
@@ -91,8 +104,9 @@ public sealed partial class GeneralSettingsPage : SettingsPageWithHeader
         GitPullAction pullAction = AppSettings.DefaultPullAction == GitPullAction.Default
             ? GitPullAction.None
             : AppSettings.DefaultPullAction;
-        cboDefaultPullAction.SelectedItem = _pullActions.FirstOrDefault(item => item.Value == pullAction)
-            ?? _pullActions[0];
+        cboDefaultPullAction.SelectedItem = cboDefaultPullAction.Items.OfType<ComboBoxItem>()
+            .FirstOrDefault(item => item.Tag is GitPullAction action && action == pullAction)
+            ?? cboDefaultPullAction.Items[0];
         chkFollowRenamesInFileHistoryExact.IsChecked = AppSettings.FollowRenamesInFileHistoryExactOnly;
         chkTelemetry.IsChecked = AppSettings.TelemetryEnabled ?? false;
         SetSubmoduleStatus();
@@ -102,13 +116,11 @@ public sealed partial class GeneralSettingsPage : SettingsPageWithHeader
 
     private void WireEvents()
     {
-        chkShowGitStatusInToolbar.IsCheckedChanged += (_, _) => SetSubmoduleStatus();
-        chkShowGitStatusForArtificialCommits.IsCheckedChanged += (_, _) => SetSubmoduleStatus();
-        lblCommitsLimit.IsCheckedChanged += (_, _) =>
-            _NO_TRANSLATE_MaxCommits.IsEnabled = lblCommitsLimit.IsChecked == true;
+        chkShowGitStatusInToolbar.CheckedChanged += ShowGitStatus_CheckedChanged;
+        chkShowGitStatusForArtificialCommits.CheckedChanged += ShowGitStatus_CheckedChanged;
+        lblCommitsLimit.CheckedChanged += lblCommitsLimit_CheckedChanged;
         btnDefaultDestinationBrowse.Click += DefaultCloneDestinationBrowseClick;
-        llblTelemetryPrivacyLink.Click += (_, _) => OsShellUtil.OpenUrlInDefaultBrowser(
-            "https://github.com/gitextensions/gitextensions/blob/master/setup/assets/PrivacyPolicy.md");
+        llblTelemetryPrivacyLink.Click += LlblTelemetryPrivacyLink_LinkClicked;
     }
 
     protected override void PageToSettings()
@@ -129,7 +141,9 @@ public sealed partial class GeneralSettingsPage : SettingsPageWithHeader
         AppSettings.ShowAheadBehindData = chkShowAheadBehindDataInBrowseWindow.IsChecked == true;
         AppSettings.ShowSubmoduleStatus = chkShowSubmoduleStatusInBrowse.IsChecked == true;
         AppSettings.DefaultCloneDestinationPath = cbDefaultCloneDestination.Text ?? string.Empty;
-        AppSettings.DefaultPullAction = (cboDefaultPullAction.SelectedItem as PullActionItem)?.Value ?? GitPullAction.None;
+        AppSettings.DefaultPullAction = (cboDefaultPullAction.SelectedItem as ComboBoxItem)?.Tag is GitPullAction action
+            ? action
+            : GitPullAction.None;
         AppSettings.FollowRenamesInFileHistoryExactOnly = chkFollowRenamesInFileHistoryExact.IsChecked == true;
         AppSettings.TelemetryEnabled = chkTelemetry.IsChecked == true;
 
@@ -146,29 +160,18 @@ public sealed partial class GeneralSettingsPage : SettingsPageWithHeader
         }
     }
 
-    internal TestAccessor GetTestAccessor() => new(this);
-
-    internal readonly struct TestAccessor(GeneralSettingsPage page)
+    private void ShowGitStatus_CheckedChanged(object? sender, EventArgs e)
     {
-        public CheckBox ShowGitStatusInToolbar => page.chkShowGitStatusInToolbar;
-
-        public CheckBox ShowGitStatusForArtificialCommits => page.chkShowGitStatusForArtificialCommits;
-
-        public CheckBox ShowSubmoduleStatusInBrowse => page.chkShowSubmoduleStatusInBrowse;
-
-        public CheckBox LimitCommits => page.lblCommitsLimit;
-
-        public NumericUpDown MaxCommits => page._NO_TRANSLATE_MaxCommits;
-
-        public CheckBox UpdateModules => page.chkUpdateModules;
-
-        public ComboBox DefaultPullAction => page.cboDefaultPullAction;
-
-        public ComboBox DefaultCloneDestination => page.cbDefaultCloneDestination;
+        SetSubmoduleStatus();
     }
 
-    private sealed record PullActionItem(TranslationString Key, GitPullAction Value)
+    private void LlblTelemetryPrivacyLink_LinkClicked(object? sender, RoutedEventArgs e)
     {
-        public override string ToString() => Key.Text;
+        OsShellUtil.OpenUrlInDefaultBrowser(@"https://github.com/gitextensions/gitextensions/blob/master/setup/assets/PrivacyPolicy.md");
+    }
+
+    private void lblCommitsLimit_CheckedChanged(object? sender, EventArgs e)
+    {
+        _NO_TRANSLATE_MaxCommits.IsEnabled = lblCommitsLimit.IsChecked == true;
     }
 }

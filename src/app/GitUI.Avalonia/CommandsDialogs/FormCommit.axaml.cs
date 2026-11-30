@@ -24,18 +24,24 @@ using GitUI.Compat;
 using GitUI.Editor;
 using GitUI.HelperDialogs;
 using GitUI.ScriptsEngine;
+using GitUI.SpellChecker;
 using GitUI.UserControls;
 using GitUIPluginInterfaces;
 using Microsoft;
 using Microsoft.VisualStudio.Threading;
 using ResourceManager;
 using ContextMenuStrip = GitUI.Compat.WinFormsControls.ContextMenuStrip;
+using ToolTip = GitUI.Compat.Components.ToolTip;
 using WinFormsShims = GitExtensions.Shims.WinForms;
 
 namespace GitUI.CommandsDialogs;
 
 public sealed partial class FormCommit : GitModuleForm
 {
+#pragma warning disable SX1309 // Preserve the original Designer component name.
+    private readonly ToolTip fileTooltip = new();
+#pragma warning restore SX1309
+
     private const string _resetSoftRevision = "HEAD~1";
 
     private readonly TranslationString _amendCommit = new(
@@ -138,8 +144,10 @@ public sealed partial class FormCommit : GitModuleForm
     private CommitKind _commitKind;
     private bool _changingSelection;
     private bool _commitInProgress;
+    private bool _stageForCommitInProgress;
     private bool _indexOperationInProgress;
     private FileStatusList? _indexOperationFilesList;
+    private FileStatusList? _rescanFocusSource;
     private FileStatusList _currentFilesList = null!;
     private bool _skipUpdate;
     private FileStatusItem? _currentItem;
@@ -185,6 +193,7 @@ public sealed partial class FormCommit : GitModuleForm
         }
     }
 
+    // Avalonia previewing constructs this compiled view without a repository.
     public FormCommit()
     {
         InitializeComponent();
@@ -356,6 +365,80 @@ public sealed partial class FormCommit : GitModuleForm
         }
 
         base.OnApplicationActivated();
+
+        if (_rescanFocusSource is FileStatusList source)
+        {
+            _rescanFocusSource = null;
+            FileStatusList destination = source == Staged ? Unstaged : Staged;
+            IReadOnlyList<GitItemStatus> selection = destination.SelectedGitItems;
+
+            // Avalonia restores the window's focus scope after raising Activated. If it restores
+            // focus to the pane emptied by the rescan, finish the same handoff as an active rescan.
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (IsVisible && source.IsEmpty && source.IsKeyboardFocusWithin && !destination.IsEmpty)
+                {
+                    destination.SelectedGitItems = selection;
+                    destination.Focus();
+                }
+            });
+        }
+    }
+
+    protected override void OnFormClosed(EventArgs e)
+    {
+        bool wasVisibleWhenClosing = _wasVisibleWhenClosing;
+
+        // Do not attempt to store if the form was hidden when closing. OnClosed also runs for an unshown form.
+        if (wasVisibleWhenClosing)
+        {
+            _splitterManager.SaveSplitters();
+        }
+
+        DispatcherPump.Wait(async () =>
+        {
+            await CompleteLifecycleTasksAsync();
+            return true;
+        });
+
+        // Do not remember commit message of fixup or squash commits, since they have
+        // a special meaning, and can be dangerous if used inappropriately.
+        if (wasVisibleWhenClosing
+            && !_messageConsumed
+            && !_commitInProgress
+            && _commitMessageManager is not null
+            && CommitKind is CommitKind.Normal or CommitKind.Amend)
+        {
+            string message = Message.Text ?? string.Empty;
+            bool amend = Amend.IsChecked == true;
+
+            // Run async as we're closing the form
+            _closePersistenceTask = PersistCommitMessageAsync();
+#pragma warning disable VSTHRD003 // The persistence task is created immediately above on this context and retained until it completes.
+            ThreadHelper.FileAndForget(() => _closePersistenceTask);
+#pragma warning restore VSTHRD003
+
+            async Task PersistCommitMessageAsync()
+            {
+                try
+                {
+                    await _commitMessageManager.SetMergeOrCommitMessageAsync(message);
+                    await _commitMessageManager.SetAmendStateAsync(amend);
+                }
+                finally
+                {
+                    _commitMessageManagerOwner.Dispose();
+                }
+            }
+        }
+        else
+        {
+            _commitMessageManagerOwner?.Dispose();
+        }
+
+        _closePersistenceTask = Task.WhenAll(_closePersistenceTask, _unstagedTask);
+
+        base.OnFormClosed(e);
     }
 
     protected override void OnLoad(EventArgs e)
@@ -378,7 +461,7 @@ public sealed partial class FormCommit : GitModuleForm
     {
         _splitterManager.AddSplitter(splitMain, nameof(splitMain), FixedPanel.Panel1);
         _splitterManager.AddSplitter(splitRight, nameof(splitRight), FixedPanel.Panel2);
-        _splitterManager.AddSplitter(splitLeft, nameof(splitLeft));
+        _splitterManager.AddSplitter(splitLeft, nameof(splitLeft), FixedPanel.None);
         _splitterManager.RestoreSplitters();
     }
 
@@ -727,12 +810,17 @@ public sealed partial class FormCommit : GitModuleForm
         {
             // Dirty submodules need to be kept in unstaged, update the status
             // if this is a submodule, update the status, may be dirty
-            return Module.GetAllChangedFilesWithSubmodulesStatus(
+            IReadOnlyList<GitItemStatus> statuses = Module.GetAllChangedFilesWithSubmodulesStatus(
                 excludeIgnoredFiles,
-                excludeAssumeUnchangedFiles,
-                excludeSkipWorktreeFiles,
+                excludeAssumeUnchangedFiles: true,
+                excludeSkipWorktreeFiles: true,
                 untrackedFilesMode,
                 cancellationToken);
+
+            // The index listing uses NUL-delimited names so shown flags point to real worktree files.
+            return excludeAssumeUnchangedFiles && excludeSkipWorktreeFiles
+                ? statuses
+                : [.. statuses, .. GitIndexPaths.ReadIndexFlags(Module, excludeAssumeUnchangedFiles, excludeSkipWorktreeFiles, cancellationToken)];
         }
 
         if (doAsync)
@@ -881,6 +969,7 @@ public sealed partial class FormCommit : GitModuleForm
         // Replacing Avalonia's item source can detach the focused row before selection is restored.
         bool stagedHadFocus = Staged.IsKeyboardFocusWithin;
         bool unstagedHadFocus = Unstaged.IsKeyboardFocusWithin;
+        FileStatusList? inactivePane = !IsKeyboardFocusWithin && !_currentFilesList.IsEmpty ? _currentFilesList : null;
         _changingSelection = true;
         Unstaged.SetDiffs(indexRev, workTreeRev, unstagedFiles);
         Staged.SetDiffs(headRev, indexRev, stagedFiles);
@@ -907,6 +996,11 @@ public sealed partial class FormCommit : GitModuleForm
         bool focusUnstaged = Staged.IsEmpty && (stagedHadFocus || _indexOperationFilesList == Staged);
         bool focusStaged = _indexOperationFilesList is null && !Staged.IsEmpty && Unstaged.IsEmpty && unstagedHadFocus;
         RestoreSelectedFiles(unstagedFiles, stagedFiles, lastSelection);
+        if (inactivePane is { IsEmpty: true } && !_currentFilesList.IsEmpty)
+        {
+            _rescanFocusSource = inactivePane;
+        }
+
         if (focusUnstaged)
         {
             Unstaged.Focus();
@@ -1030,8 +1124,8 @@ public sealed partial class FormCommit : GitModuleForm
 
         Task viewTask = SelectedDiff.ViewChangesAsync(
             item,
-            OpenWithDiffTool,
-            _viewChangesSequence.Next());
+            openWithDiffTool: OpenWithDiffTool,
+            cancellationToken: _viewChangesSequence.Next());
         TrackViewTask(viewTask);
 #pragma warning disable VSTHRD003 // The hot task starts on this context immediately above and is retained for close-time cancellation.
         SelectedDiff.InvokeAndForget(() => viewTask);
@@ -1098,10 +1192,16 @@ public sealed partial class FormCommit : GitModuleForm
         }
     }
 
-    private void RunIndexOperation(IReadOnlyList<GitItemStatus> items, bool stage)
+    private void RunIndexOperation(IReadOnlyList<GitItemStatus> items, bool stage, Action? afterReload = null)
     {
-        if (_indexOperationInProgress || items.Count == 0 || Module.IsBareRepository())
+        if (_indexOperationInProgress || _stageForCommitInProgress || _commitInProgress || Module.IsBareRepository())
         {
+            return;
+        }
+
+        if (items.Count == 0)
+        {
+            afterReload?.Invoke();
             return;
         }
 
@@ -1146,11 +1246,11 @@ public sealed partial class FormCommit : GitModuleForm
             {
                 if (stage)
                 {
-                    success = module.StageFiles(items, out output);
+                    success = GitIndexPaths.StageFiles(module, items, out output);
                 }
                 else
                 {
-                    _ = module.BatchUnstageFiles(items, eventArgs =>
+                    GitIndexPaths.BatchUnstageFiles(module, items, eventArgs =>
                     {
                         // Framework constraint: Git runs off-thread, so each progress update must reach Avalonia's UI thread before the next batch.
                         ThreadHelper.JoinableTaskFactory.Run(async () =>
@@ -1194,16 +1294,34 @@ public sealed partial class FormCommit : GitModuleForm
                 }
             }
 
-            if (success)
+            if (stage || success)
             {
                 toolStripProgressBar1.Value = toolStripProgressBar1.Maximum;
+            }
 
+            if (success)
+            {
                 // Avalonia refreshes the file lists asynchronously, so retain the source until the selection can be restored.
                 _indexOperationFilesList = stage ? Unstaged : Staged;
             }
 
             toolStripProgressBar1.IsVisible = false;
+            if (afterReload is not null)
+            {
+                // Avalonia reloads asynchronously, so complete keyboard focus routing once the file lists are published.
+                OnStageAreaLoaded += StageAreaLoaded;
+            }
+
             ReloadChanges();
+
+            void StageAreaLoaded()
+            {
+                OnStageAreaLoaded -= StageAreaLoaded;
+                if (IsVisible)
+                {
+                    afterReload?.Invoke();
+                }
+            }
         });
     }
 
@@ -1257,7 +1375,7 @@ public sealed partial class FormCommit : GitModuleForm
 
     private void UpdateStageButtons()
     {
-        bool actionsEnabled = !_indexOperationInProgress && !_commitInProgress;
+        bool actionsEnabled = !_indexOperationInProgress && !_stageForCommitInProgress && !_commitInProgress;
         toolStageItem.IsEnabled = actionsEnabled;
         toolStageAllItem.IsEnabled = actionsEnabled;
         toolUnstageItem.IsEnabled = actionsEnabled;
@@ -1355,13 +1473,13 @@ public sealed partial class FormCommit : GitModuleForm
 
     private void Unstaged_FilterChanged(object? sender, EventArgs e)
     {
-        ToolTip.SetTip(toolStageAllItem, Unstaged.IsFilterActive ? _stageFiltered.Text : _stageAll.Text);
+        Avalonia.Controls.ToolTip.SetTip(toolStageAllItem, Unstaged.IsFilterActive ? _stageFiltered.Text : _stageAll.Text);
         UpdateStageButtons();
     }
 
     private void Staged_FilterChanged(object? sender, EventArgs e)
     {
-        ToolTip.SetTip(toolUnstageAllItem, Staged.IsFilterActive ? _unstageFiltered.Text : _unstageAll.Text);
+        Avalonia.Controls.ToolTip.SetTip(toolUnstageAllItem, Staged.IsFilterActive ? _unstageFiltered.Text : _unstageAll.Text);
         UpdateStageButtons();
     }
 
@@ -1405,7 +1523,17 @@ public sealed partial class FormCommit : GitModuleForm
 
     private void StageAllAccordingToFilter()
     {
-        Stage([.. Unstaged.GitItemFilteredStatuses.Where(CanStage)]);
+        RunIndexOperation([.. Unstaged.GitItemFilteredStatuses.Where(CanStage)], stage: true, afterReload: () =>
+        {
+            if (Unstaged.IsEmpty)
+            {
+                Message.Focus();
+            }
+            else
+            {
+                Staged.Focus();
+            }
+        });
         Unstaged.SetFilter(string.Empty);
     }
 
@@ -1421,12 +1549,12 @@ public sealed partial class FormCommit : GitModuleForm
         {
             matchCount = Unstaged.SetSelectionFilter(filterText);
             selectionFilter.Classes.Set("file-filter-invalid", false);
-            ToolTip.SetTip(selectionFilter, _selectionFilterToolTip.Text);
+            Avalonia.Controls.ToolTip.SetTip(selectionFilter, _selectionFilterToolTip.Text);
         }
         catch (ArgumentException exception)
         {
             selectionFilter.Classes.Set("file-filter-invalid", true);
-            ToolTip.SetTip(selectionFilter, string.Format(_selectionFilterErrorToolTip.Text, exception.Message));
+            Avalonia.Controls.ToolTip.SetTip(selectionFilter, string.Format(_selectionFilterErrorToolTip.Text, exception.Message));
         }
 
         if (matchCount > 0)
@@ -1547,7 +1675,13 @@ public sealed partial class FormCommit : GitModuleForm
     }
 
     private void Stage(IReadOnlyList<GitItemStatus> items)
-        => RunIndexOperation(items, stage: true);
+        => RunIndexOperation(items, stage: true, afterReload: () =>
+        {
+            if (Unstaged.IsEmpty)
+            {
+                Message.Focus();
+            }
+        });
 
     private void ResetSoftClick(object? sender, EventArgs e)
     {
@@ -1816,7 +1950,7 @@ public sealed partial class FormCommit : GitModuleForm
 
     private async Task CheckForStagedAndCommitAsync(bool push)
     {
-        if (_commitInProgress)
+        if (_indexOperationInProgress || _stageForCommitInProgress || _commitInProgress)
         {
             return;
         }
@@ -1860,7 +1994,9 @@ public sealed partial class FormCommit : GitModuleForm
                 page.Buttons.Add(TaskDialogButton.Cancel);
 
                 // Option 1: there are no staged files, but there are unstaged files. Most probably user forgot to stage them.
-                if (Unstaged.GitItemFilteredStatuses.Any(CanStage))
+                // The native confirmation can dispatch status refreshes while it is open.
+                GitItemStatus[] files = [.. Unstaged.GitItemFilteredStatuses.Where(CanStage)];
+                if (files.Length != 0)
                 {
                     string stageText = Unstaged.IsFilterActive
                         ? _noFilesStagedCommitAllFilteredUnstagedOption.Text
@@ -1879,13 +2015,34 @@ public sealed partial class FormCommit : GitModuleForm
 
                 if (stageAll)
                 {
-                    GitItemStatus[] files = [.. Unstaged.GitItemFilteredStatuses.Where(CanStage)];
-                    (bool success, string output) = await Task.Run(() =>
+                    // Avalonia keeps the window responsive while Git stages the confirmed files.
+                    _stageForCommitInProgress = true;
+                    UpdateStageButtons();
+                    bool success;
+                    string output;
+                    try
                     {
-                        bool staged = Module.StageFiles(files, out string stageOutput);
-                        return (staged, stageOutput);
-                    });
-                    await this.SwitchToMainThreadAsync();
+                        (success, output) = await Task.Run(() =>
+                        {
+                            bool staged = GitIndexPaths.StageFiles(Module, files, out string stageOutput);
+                            return (staged, stageOutput);
+                        });
+                        await this.SwitchToMainThreadAsync();
+                    }
+                    finally
+                    {
+                        _stageForCommitInProgress = false;
+                        if (IsVisible)
+                        {
+                            UpdateStageButtons();
+                        }
+                    }
+
+                    if (!IsVisible)
+                    {
+                        return;
+                    }
+
                     if (!success)
                     {
                         FormStatus.ShowErrorDialog(this, UICommands, Text ?? string.Empty, output);
@@ -2448,20 +2605,21 @@ public sealed partial class FormCommit : GitModuleForm
 
         // Add registered templates
         bool addedTemplate = false;
-        foreach (CommitTemplateItem template in _commitTemplateManager.RegisteredTemplates
-
-            // Add templates from settings
-            .Concat(CommitTemplateItem.LoadFromSettings() ?? []))
+        foreach (CommitTemplateItem template in _commitTemplateManager.RegisteredTemplates)
         {
-            if (string.IsNullOrEmpty(template.Name))
-            {
-                continue;
-            }
+            addedTemplate |= CreateToolStripItem(template);
+        }
 
-            MenuItem item = new() { Header = template.Name };
-            item.Click += (_, _) => ReplaceMessage(template.Text, template.IsRegex);
-            flyout.Items.Add(item);
-            addedTemplate = true;
+        if (addedTemplate)
+        {
+            flyout.Items.Add(new Separator());
+            addedTemplate = false;
+        }
+
+        // Add templates from settings
+        foreach (CommitTemplateItem template in CommitTemplateItem.LoadFromSettings() ?? [])
+        {
+            addedTemplate |= CreateToolStripItem(template);
         }
 
         if (addedTemplate)
@@ -2469,7 +2627,11 @@ public sealed partial class FormCommit : GitModuleForm
             flyout.Items.Add(new Separator());
         }
 
-        _conventionalCommitItem = new() { Header = AvaloniaTranslationUtils.ToAvaloniaMnemonics(_conventionalCommit.Text) };
+        _conventionalCommitItem = new()
+        {
+            Header = AvaloniaTranslationUtils.ToAvaloniaMnemonics(_conventionalCommit.Text),
+            Icon = new Image { Width = 16, Height = 16, Source = Properties.Images.GitCommandLog },
+        };
         foreach (string keyword in _headerCommitTypes)
         {
             MenuItem item = new() { Header = keyword };
@@ -2521,6 +2683,38 @@ public sealed partial class FormCommit : GitModuleForm
             _shouldReloadCommitTemplates = true;
         };
         flyout.Items.Add(settingsItem);
+
+        return;
+
+        bool CreateToolStripItem(CommitTemplateItem item)
+        {
+            if (string.IsNullOrEmpty(item.Name))
+            {
+                return false;
+            }
+
+            MenuItem toolStripItem = new() { Header = item.Name };
+
+            // The portable image shim carries an Avalonia image for native menu rendering.
+            if (item.Icon?.PlatformImage is Avalonia.Media.IImage image)
+            {
+                toolStripItem.Icon = new Image { Width = 16, Height = 16, Source = image };
+            }
+
+            toolStripItem.Click += (_, _) =>
+            {
+                try
+                {
+                    ReplaceMessage(item.Text, item.IsRegex);
+                    Message.Focus();
+                }
+                catch
+                {
+                }
+            };
+            flyout.Items.Add(toolStripItem);
+            return true;
+        }
 
         void AddFooter(string messageText, bool keepCursorPosition)
         {
@@ -2693,7 +2887,6 @@ public sealed partial class FormCommit : GitModuleForm
 
     protected override void OnClosed(EventArgs e)
     {
-        bool wasVisibleWhenClosing = _wasVisibleWhenClosing;
         if (_subscribedToRepositoryChanges)
         {
             UICommands.PostRepositoryChanged -= UICommands_PostRepositoryChanged;
@@ -2715,56 +2908,6 @@ public sealed partial class FormCommit : GitModuleForm
         // closed and access the detached list view.
         _selectionFilterSubscription?.Dispose();
         _selectionFilterSubject.Dispose();
-
-        // Do not attempt to store if the form was hidden when closing. OnClosed also runs for an unshown form.
-        if (wasVisibleWhenClosing)
-        {
-            _splitterManager.SaveSplitters();
-        }
-
-        DispatcherPump.Wait(async () =>
-        {
-            await CompleteLifecycleTasksAsync();
-            return true;
-        });
-
-        // Do not remember commit message of fixup or squash commits, since they have
-        // a special meaning, and can be dangerous if used inappropriately.
-        if (wasVisibleWhenClosing
-            && !_messageConsumed
-            && !_commitInProgress
-            && _commitMessageManager is not null
-            && CommitKind is CommitKind.Normal or CommitKind.Amend)
-        {
-            string message = Message.Text ?? string.Empty;
-            bool amend = Amend.IsChecked == true;
-
-            // Run async as we're closing the form
-            _closePersistenceTask = PersistCommitMessageAsync();
-#pragma warning disable VSTHRD003 // The persistence task is created immediately above on this context and retained until it completes.
-            ThreadHelper.FileAndForget(() => _closePersistenceTask);
-#pragma warning restore VSTHRD003
-
-            async Task PersistCommitMessageAsync()
-            {
-                try
-                {
-                    await _commitMessageManager.SetMergeOrCommitMessageAsync(message);
-                    await _commitMessageManager.SetAmendStateAsync(amend);
-                }
-                finally
-                {
-                    _commitMessageManagerOwner.Dispose();
-                }
-            }
-        }
-        else
-        {
-            _commitMessageManagerOwner?.Dispose();
-        }
-
-        _closePersistenceTask = Task.WhenAll(_closePersistenceTask, _unstagedTask);
-
         base.OnClosed(e);
     }
 
@@ -2773,9 +2916,9 @@ public sealed partial class FormCommit : GitModuleForm
         base.TranslateItems(translation);
         commitTemplatesOverflowMenuItem.Header = commitTemplatesToolStripMenuItem.Content;
         createBranchOverflowMenuItem.Header = createBranchToolStripButton.Content;
-        ToolTip.SetTip(toolStageAllItem, _stageAll.Text);
-        ToolTip.SetTip(toolUnstageAllItem, _unstageAll.Text);
-        ToolTip.SetTip(modifyCommitMessageButton, _modifyCommitMessageButtonToolTip.Text);
+        Avalonia.Controls.ToolTip.SetTip(toolStageAllItem, _stageAll.Text);
+        Avalonia.Controls.ToolTip.SetTip(toolUnstageAllItem, _unstageAll.Text);
+        fileTooltip.SetToolTip(modifyCommitMessageButton, _modifyCommitMessageButtonToolTip.Text);
         UpdateStageButtons();
     }
 
@@ -2816,26 +2959,62 @@ public sealed partial class FormCommit : GitModuleForm
             _formCommit = formCommit;
         }
 
+        internal MenuItem EditFileToolStripMenuItem => _formCommit._currentFilesList.tsmiEditWorkingDirectoryFile;
+
+        internal IconButton StageAllToolItem => _formCommit.toolStageAllItem;
+
+        internal IconButton UnstageAllToolItem => _formCommit.toolUnstageAllItem;
+
         internal FileStatusList UnstagedList => _formCommit.Unstaged;
 
-        internal void RaiseUnstagedEnter(bool byMouse) => _formCommit.Unstaged_Enter(_formCommit.Unstaged, new EnterEventArgs(byMouse));
-        internal FileStatusList CurrentFilesList => _formCommit._currentFilesList;
-        internal void RaiseStagedEnter(bool byMouse) => _formCommit.Staged_Enter(_formCommit.Staged, new EnterEventArgs(byMouse));
-        internal Task ClosePersistenceTask => _formCommit._closePersistenceTask;
+        internal FileStatusList StagedList => _formCommit.Staged;
 
-        internal SpellChecker.EditNetSpell Message => _formCommit.Message;
+        internal void RaiseUnstagedEnter(bool byMouse) => _formCommit.Unstaged_Enter(_formCommit.Unstaged, new EnterEventArgs(byMouse));
+
+        internal void RaiseStagedEnter(bool byMouse) => _formCommit.Staged_Enter(_formCommit.Staged, new EnterEventArgs(byMouse));
+
+        internal EditNetSpell Message => _formCommit.Message;
+
+        internal FileViewer SelectedDiff => _formCommit.SelectedDiff;
+
+        internal Grid MainSplitter => _formCommit.splitMain;
+
+        internal DropDownButton CommitMessageToolStripMenuItem => _formCommit.commitMessageToolStripMenuItem;
+
+        internal HyperlinkButton CommitAuthorStatusToolStripStatusLabel => _formCommit.commitAuthorStatus;
+
+        internal TextBlock CurrentBranchNameLabelStatus => _formCommit.branchNameLabel;
+
+        internal HyperlinkButton RemoteNameLabelStatus => _formCommit.remoteNameLabel;
+
         internal bool ExecuteCommand(Command command) => _formCommit.ExecuteCommand((int)command);
 
-        internal ArgumentString CreateCommitArguments(bool amend, bool allowEmpty)
-            => _formCommit.CreateCommitArguments(amend, allowEmpty);
+        internal bool ExecuteCommand(RevisionDiffControl.Command command) => _formCommit._currentFilesList.ExecuteCommand(command);
 
-        internal void ApplySelectionFilter() => _formCommit.ApplySelectionFilter(_formCommit.selectionFilter.Text ?? string.Empty);
+        internal Rect Bounds => _formCommit.Bounds;
+
+        internal CheckBox ResetAuthor => _formCommit.ResetAuthor;
+
         internal CheckBox Amend => _formCommit.Amend;
-        internal bool IsCommitMessageValid(string message) => _formCommit.IsCommitMessageValid(message);
-        internal void PopulateCommitMessageHistory() => _formCommit.CommitMessageToolStripMenuItemDropDownOpening(_formCommit.commitMessageToolStripMenuItem, EventArgs.Empty);
-        internal void PopulateCommitTemplates() => _formCommit.commitTemplatesToolStripMenuItem_DropDownOpening(_formCommit.commitTemplatesToolStripMenuItem, EventArgs.Empty);
-        internal (string message, int selectionStart) PrefixOrReplaceKeyword(string keyword) => _formCommit.PrefixOrReplaceKeyword(keyword);
+
+        internal Button Commit => _formCommit.Commit;
+
+        internal Button CommitAndPush => _formCommit.CommitAndPush;
+
+        internal string CommitAndForcePushText => _formCommit._commitAndForcePush.Text;
+
+        internal Button ResetSoft => _formCommit.ResetSoft;
+
+        internal void RescanChanges() => _formCommit.RescanChanges();
+
+        internal void Unstage() => _formCommit.Unstage();
+
+        internal (string message, int selectionStart) PrefixOrReplaceKeyword(string keyword)
+            => _formCommit.PrefixOrReplaceKeyword(keyword);
+
         internal bool IncludeFeatureParentheses { set => _formCommit._insertScopeParentheses = value; }
+
+        internal void ReplaceMessage(string message, bool regexEnabled) => _formCommit.ReplaceMessage(message, regexEnabled);
 
         internal void SetMessageState(string text, int position)
         {

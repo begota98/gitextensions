@@ -71,10 +71,11 @@ public partial class FormCleanupRepository : GitModuleForm
         ArgumentString cleanUpCmd = Commands.Clean(mode, dryRun, directories: RemoveDirectories.IsChecked == true,
             paths: includePathArgument, excludes: excludePathArguments);
 
-        string cmdOutput = FormProcess.ReadDialog(this, UICommands, arguments: cleanUpCmd, Module.WorkingDir, input: null, useDialogSettings: true);
+        bool cleanSucceeded = FormProcess.ShowDialog(this, UICommands, arguments: cleanUpCmd, Module.WorkingDir, input: null, useDialogSettings: true, out string cmdOutput);
         PreviewOutput.Text = EnvUtils.ReplaceLinuxNewLinesDependingOnPlatform(cmdOutput);
 
-        if (CleanSubmodules.IsChecked == true)
+        // Continue into submodules only after the repository command reports success.
+        if (cleanSucceeded && CleanSubmodules.IsChecked == true)
         {
             ArgumentString cleanSubmodulesCmd = Commands.CleanSubmodules(mode, dryRun, directories: RemoveDirectories.IsChecked == true, paths: includePathArgument);
             cmdOutput = FormProcess.ReadDialog(this, UICommands, arguments: cleanSubmodulesCmd, Module.WorkingDir, input: null, useDialogSettings: true);
@@ -262,26 +263,4 @@ public partial class FormCleanupRepository : GitModuleForm
     // WinForms TextBox.Lines has no Avalonia equivalent; split the text on newline boundaries.
     private static string[] Lines(TextBox textBox)
         => (textBox.Text ?? "").Replace("\r\n", "\n").Split('\n');
-
-    internal TestAccessor GetTestAccessor() => new(this);
-
-    internal readonly struct TestAccessor(FormCleanupRepository form)
-    {
-        public RadioButton RemoveAll => form.RemoveAll;
-        public RadioButton RemoveNonIgnored => form.RemoveNonIgnored;
-        public RadioButton RemoveIgnored => form.RemoveIgnored;
-        public CheckBox RemoveDirectories => form.RemoveDirectories;
-        public CheckBox CleanSubmodules => form.CleanSubmodules;
-        public CheckBox IncludePathFilter => form.checkBoxIncludePathFilter;
-        public CheckBox ExcludePathFilter => form.checkBoxExcludePathFilter;
-        public TextBox IncludePaths => form.textBoxIncludePaths;
-        public TextBox ExcludePaths => form.textBoxExcludePaths;
-        public TextBox PreviewOutput => form.PreviewOutput;
-        public Button PreviewButton => form.Preview;
-        public Button CleanupButton => form.Cleanup;
-
-        public CleanMode GetCleanMode() => form.GetCleanMode();
-        public string? GetInclusivePathArgumentFromGui() => form.GetInclusivePathArgumentFromGui();
-        public string? GetExclusivePathArgumentFromGui() => form.GetExclusivePathArgumentFromGui();
-    }
 }

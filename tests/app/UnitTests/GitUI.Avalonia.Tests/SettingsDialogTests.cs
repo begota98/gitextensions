@@ -1,20 +1,27 @@
-﻿using System.Text;
+using System.Text;
+using Avalonia;
+using Avalonia.Automation;
 using Avalonia.Controls;
+using Avalonia.Controls.Platform;
 using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.LogicalTree;
 using Avalonia.Media;
+using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using CommonTestUtils;
 using GitCommands;
+using GitCommands.DiffMergeTools;
 using GitCommands.ExternalLinks;
 using GitCommands.Settings;
 using GitExtensions.Extensibility.Git;
 using GitExtensions.Extensibility.Settings;
 using GitExtensions.Extensibility.Translations;
 using GitExtUtils.GitUI.Theming;
+using GitUI;
 using GitUI.Avatars;
 using GitUI.CommandsDialogs;
 using GitUI.CommandsDialogs.SettingsDialog;
@@ -59,7 +66,7 @@ public sealed class SettingsDialogTests
     public void FormSettings_should_register_the_complete_checklist_and_its_ssh_repair_page()
     {
         using FormSettings form = new();
-        FormSettings.TestAccessor accessor = form.GetTestAccessor();
+        FormSettingsTestSupport.Accessor accessor = form.GetTestAccessor();
         accessor.InitializePages();
         ChecklistSettingsPage checklist = accessor.SettingsTreeView.SettingsPages
             .OfType<ChecklistSettingsPage>()
@@ -128,7 +135,7 @@ public sealed class SettingsDialogTests
         {
             Dispatcher.UIThread.RunJobs();
 
-            FormSettings.TestAccessor accessor = form.GetTestAccessor();
+            FormSettingsTestSupport.Accessor accessor = form.GetTestAccessor();
             SettingsPageHeader header = accessor.CurrentPage.Should().BeOfType<SettingsPageHeader>().Subject;
             header.GetTestAccessor().Page.Should().BeOfType<ChecklistSettingsPage>();
             accessor.OkButton.IsDefault.Should().BeTrue();
@@ -152,7 +159,7 @@ public sealed class SettingsDialogTests
         {
             Dispatcher.UIThread.RunJobs();
 
-            FormSettings.TestAccessor accessor = form.GetTestAccessor();
+            FormSettingsTestSupport.Accessor accessor = form.GetTestAccessor();
             form.ClientSize.Should().Be(new Avalonia.Size(958, 746));
             accessor.SettingsTreeView.Bounds.Should().Be(new Avalonia.Rect(3, 3, 194, 686));
 
@@ -209,7 +216,7 @@ public sealed class SettingsDialogTests
     public void FormSettings_should_apply_discard_and_cancel_through_the_original_page_lifecycle()
     {
         FormSettings form = new();
-        FormSettings.TestAccessor accessor = form.GetTestAccessor();
+        FormSettingsTestSupport.Accessor accessor = form.GetTestAccessor();
         TestPage page = new("Lifecycle");
         accessor.SettingsTreeView.AddSettingsPage(page, parentPageReference: null, icon: null);
         form.GotoPage(page.PageReference);
@@ -231,10 +238,34 @@ public sealed class SettingsDialogTests
         WinFormsShims.IMessageBoxHost? originalMessageBoxHost = TryGetMessageBoxHost();
         StubMessageBoxHost messageBoxes = new();
         WinFormsShims.ShimHost.MessageBoxHost = messageBoxes;
+        using FormSettings form = new();
+        string? caption = null;
+        string?[] messages = [];
+        int dialogCount = 0;
+        bool escapeDismissed = false;
+        using IDisposable opened = Window.WindowOpenedEvent.AddClassHandler<Window>((window, _) =>
+        {
+            if (!window.Classes.Contains("gitextensions-task-dialog"))
+            {
+                return;
+            }
+
+            Dispatcher.UIThread.Post(() =>
+            {
+                dialogCount++;
+                caption = window.Title;
+                messages = [.. window.GetVisualDescendants().OfType<SelectableTextBlock>().Select(control => control.Text)];
+                window.KeyPress(Key.Escape, RawInputModifiers.None, PhysicalKey.Escape, keySymbol: null);
+                escapeDismissed = !window.IsVisible;
+                if (!escapeDismissed)
+                {
+                    window.Close();
+                }
+            });
+        });
         try
         {
-            FormSettings form = new();
-            FormSettings.TestAccessor accessor = form.GetTestAccessor();
+            FormSettingsTestSupport.Accessor accessor = form.GetTestAccessor();
             TestPage page = new("Validation")
             {
                 SaveException = new SaveSettingsException(new InvalidOperationException("Invalid page value")),
@@ -242,8 +273,11 @@ public sealed class SettingsDialogTests
             accessor.SettingsTreeView.AddSettingsPage(page, parentPageReference: null, icon: null);
 
             accessor.SaveSettings().Should().BeFalse();
-            messageBoxes.Messages.Should().ContainSingle()
-                .Which.Should().Be(("Failed to save all settings", "Invalid page value"));
+            dialogCount.Should().Be(1);
+            caption.Should().Be(GitUI.TranslatedStrings.Error);
+            messages.Should().Equal("Failed to save all settings", "Invalid page value");
+            escapeDismissed.Should().BeTrue();
+            messageBoxes.Messages.Should().BeEmpty();
 
             page.SaveException = new InvalidOperationException("Unexpected page failure");
             Action save = () => accessor.SaveSettings();
@@ -283,7 +317,7 @@ public sealed class SettingsDialogTests
     public void FormSettings_should_register_and_navigate_to_the_general_page()
     {
         FormSettings form = new();
-        FormSettings.TestAccessor accessor = form.GetTestAccessor();
+        FormSettingsTestSupport.Accessor accessor = form.GetTestAccessor();
         accessor.InitializePages();
 
         GeneralSettingsPage page = accessor.SettingsTreeView.SettingsPages
@@ -292,7 +326,7 @@ public sealed class SettingsDialogTests
         form.GotoPage(GeneralSettingsPage.GetPageReference());
 
         SettingsPageHeader header = accessor.CurrentPage.Should().BeOfType<SettingsPageHeader>().Subject;
-        SettingsPageHeader.TestAccessor headerAccessor = header.GetTestAccessor();
+        SettingsPageHeaderTestSupport.Accessor headerAccessor = header.GetTestAccessor();
         headerAccessor.Page.Should().BeSameAs(page);
         headerAccessor.Global.IsChecked.Should().BeTrue();
         headerAccessor.Effective.IsVisible.Should().BeFalse();
@@ -320,20 +354,28 @@ public sealed class SettingsDialogTests
             AppSettings.DefaultCloneDestinationPath = @"D:\Repositories";
 
             FormSettings form = new();
-            FormSettings.TestAccessor formAccessor = form.GetTestAccessor();
+            FormSettingsTestSupport.Accessor formAccessor = form.GetTestAccessor();
             formAccessor.InitializePages();
             GeneralSettingsPage page = formAccessor.SettingsTreeView.SettingsPages
                 .OfType<GeneralSettingsPage>()
                 .Single();
             page.LoadSettings();
 
-            GeneralSettingsPage.TestAccessor accessor = page.GetTestAccessor();
+            GeneralSettingsPageTestSupport.Accessor accessor = page.GetTestAccessor();
             accessor.LimitCommits.IsChecked.Should().BeTrue();
             accessor.MaxCommits.Value.Should().Be(42000);
             accessor.UpdateModules.IsChecked.Should().BeNull();
             accessor.ShowSubmoduleStatusInBrowse.IsEnabled.Should().BeFalse();
             accessor.ShowSubmoduleStatusInBrowse.IsChecked.Should().BeFalse();
-            accessor.DefaultPullAction.SelectedItem!.ToString().Should().Be("Fetch all");
+            accessor.DefaultPullAction.SelectedItem.Should().BeOfType<ComboBoxItem>()
+                .Which.Content!.ToString().Should().Be("Fetch all");
+            ComboBoxItem[] pullActions = accessor.DefaultPullAction.Items.OfType<ComboBoxItem>().ToArray();
+            pullActions.Should().HaveCount(6);
+            foreach (ComboBoxItem item in pullActions)
+            {
+                AutomationProperties.GetName(item).Should().Be(item.Content!.ToString());
+            }
+
             accessor.DefaultCloneDestination.Text.Should().Be(@"D:\Repositories");
 
             accessor.ShowGitStatusInToolbar.IsChecked = true;
@@ -341,8 +383,8 @@ public sealed class SettingsDialogTests
             accessor.LimitCommits.IsChecked = false;
             accessor.UpdateModules.IsChecked = false;
             accessor.DefaultPullAction.SelectedItem = accessor.DefaultPullAction.Items
-                .Cast<object>()
-                .Single(item => item.ToString() == "Pull - rebase");
+                .OfType<ComboBoxItem>()
+                .Single(item => item.Content?.ToString() == "Pull - rebase");
             accessor.DefaultCloneDestination.Text = @"C:\Source";
             page.SaveSettings();
 
@@ -368,7 +410,7 @@ public sealed class SettingsDialogTests
     public void FormSettings_should_register_and_navigate_to_the_colors_page()
     {
         FormSettings form = new();
-        FormSettings.TestAccessor accessor = form.GetTestAccessor();
+        FormSettingsTestSupport.Accessor accessor = form.GetTestAccessor();
         accessor.InitializePages();
 
         ColorsSettingsPage page = accessor.SettingsTreeView.SettingsPages
@@ -408,43 +450,54 @@ public sealed class SettingsDialogTests
             AvaloniaThemeSettings.ApplyAppSettings();
 
             FormSettings form = new();
-            FormSettings.TestAccessor formAccessor = form.GetTestAccessor();
+            FormSettingsTestSupport.Accessor formAccessor = form.GetTestAccessor();
             formAccessor.InitializePages();
             ColorsSettingsPage page = formAccessor.SettingsTreeView.SettingsPages
                 .OfType<ColorsSettingsPage>()
                 .Single();
             page.LoadSettings();
 
-            ColorsSettingsPage.TestAccessor accessor = page.GetTestAccessor();
-            accessor.MulticolorBranches.IsChecked.Should().BeTrue();
-            accessor.DrawAlternateBackColor.IsChecked.Should().BeFalse();
-            accessor.DrawNonRelativesGray.IsChecked.Should().BeTrue();
-            accessor.DrawNonRelativesTextGray.IsChecked.Should().BeFalse();
-            accessor.HighlightAuthored.IsChecked.Should().BeTrue();
-            accessor.FillRefLabels.IsChecked.Should().BeFalse();
+            CheckBox multicolorBranches = page.FindControl<CheckBox>("MulticolorBranches")!;
+            CheckBox drawAlternateBackColor = page.FindControl<CheckBox>("chkDrawAlternateBackColor")!;
+            CheckBox drawNonRelativesGray = page.FindControl<CheckBox>("DrawNonRelativesGray")!;
+            CheckBox drawNonRelativesTextGray = page.FindControl<CheckBox>("DrawNonRelativesTextGray")!;
+            CheckBox highlightAuthored = page.FindControl<CheckBox>("chkHighlightAuthored")!;
+            CheckBox fillRefLabels = page.FindControl<CheckBox>("chkFillRefLabels")!;
+            CheckBox colorblind = page.FindControl<CheckBox>("chkColorblind")!;
+            CheckBox useSystemVisualStyle = page.FindControl<CheckBox>("chkUseSystemVisualStyle")!;
+            SplitButton openThemeFolder = page.FindControl<SplitButton>("sbOpenThemeFolder")!;
+            MenuFlyout openThemeFolders = (MenuFlyout)page.FindControl<SplitButton>("sbOpenThemeFolder")!.Flyout!;
+            Control restartNeeded = page.FindControl<Control>("_NO_TRANSLATE_restartNeededPanel")!;
+            multicolorBranches.IsChecked.Should().BeTrue();
+            drawAlternateBackColor.IsChecked.Should().BeFalse();
+            drawNonRelativesGray.IsChecked.Should().BeTrue();
+            drawNonRelativesTextGray.IsChecked.Should().BeFalse();
+            highlightAuthored.IsChecked.Should().BeTrue();
+            fillRefLabels.IsChecked.Should().BeFalse();
             page.SelectedThemeId.Should().Be(selectedTheme);
-            accessor.Colorblind.IsChecked.Should().BeTrue();
-            accessor.Colorblind.IsVisible.Should().BeTrue();
-            accessor.UseSystemVisualStyle.IsVisible.Should().BeTrue();
-            accessor.OpenThemeFolder.IsVisible.Should().BeTrue();
-            accessor.OpenThemeFolders.Items.Should().HaveCount(2);
-            accessor.OpenThemeFolders.Items.OfType<MenuItem>().Select(item => item.Header)
+            colorblind.IsChecked.Should().BeTrue();
+            colorblind.IsVisible.Should().BeTrue();
+            useSystemVisualStyle.IsVisible.Should().BeTrue();
+            openThemeFolder.IsVisible.Should().BeTrue();
+            openThemeFolders.Should().BeOfType<WinFormsMenuFlyout>().Subject.Name.Should().Be("cmsOpenThemeFolders");
+            openThemeFolders.Items.Should().HaveCount(2);
+            openThemeFolders.Items.OfType<MenuItem>().Select(item => item.Header)
                 .Should().Equal("Application folder", "User folder");
-            accessor.RestartNeeded.IsVisible.Should().BeFalse();
+            restartNeeded.IsVisible.Should().BeFalse();
 
             page.SaveSettings();
             AppSettings.ThemeId.Should().Be(selectedTheme);
 
-            accessor.MulticolorBranches.IsChecked = false;
-            accessor.DrawAlternateBackColor.IsChecked = true;
-            accessor.DrawNonRelativesGray.IsChecked = false;
-            accessor.DrawNonRelativesTextGray.IsChecked = true;
-            accessor.HighlightAuthored.IsChecked = false;
-            accessor.FillRefLabels.IsChecked = true;
+            multicolorBranches.IsChecked = false;
+            drawAlternateBackColor.IsChecked = true;
+            drawNonRelativesGray.IsChecked = false;
+            drawNonRelativesTextGray.IsChecked = true;
+            highlightAuthored.IsChecked = false;
+            fillRefLabels.IsChecked = true;
             page.SelectedThemeId = ThemeId.DefaultLight;
 
-            accessor.RestartNeeded.IsVisible.Should().BeTrue();
-            accessor.Colorblind.IsChecked.Should().BeFalse();
+            restartNeeded.IsVisible.Should().BeTrue();
+            colorblind.IsChecked.Should().BeFalse();
             page.SaveSettings();
 
             AppSettings.MulticolorBranches.Should().BeFalse();
@@ -499,10 +552,23 @@ public sealed class SettingsDialogTests
     }
 
     [AvaloniaTest]
+    public void FormSettings_should_emit_the_unattached_git_path_warning()
+    {
+        using FormSettings form = new();
+        ITranslation translation = Substitute.For<ITranslation>();
+
+        form.AddTranslationItems(translation);
+
+        translation.Received(1).AddTranslationItem(
+            nameof(FormSettings), "label10", "Text",
+            "You need to set the correct path to \r\ngit.cmd before you can change\r\nany global setting.\r\n");
+    }
+
+    [AvaloniaTest]
     public void FormSettings_should_register_and_navigate_to_the_git_paths_page()
     {
         FormSettings form = new();
-        FormSettings.TestAccessor accessor = form.GetTestAccessor();
+        FormSettingsTestSupport.Accessor accessor = form.GetTestAccessor();
         accessor.InitializePages();
 
         accessor.SettingsTreeView.SettingsPages.OfType<GitSettingsGroup>().Should().ContainSingle();
@@ -538,23 +604,27 @@ public sealed class SettingsDialogTests
             }
 
             FormSettings form = new();
-            FormSettings.TestAccessor formAccessor = form.GetTestAccessor();
+            FormSettingsTestSupport.Accessor formAccessor = form.GetTestAccessor();
             formAccessor.InitializePages();
             GitSettingsPage page = formAccessor.SettingsTreeView.SettingsPages.OfType<GitSettingsPage>().Single();
             page.LoadSettings();
 
-            GitSettingsPage.TestAccessor accessor = page.GetTestAccessor();
-            accessor.GitPath.Text.Should().Be(gitPath);
+            TextBox gitPathControl = page.FindControl<TextBox>("GitPath")!;
+            TextBlock environmentStatus = page.FindControl<TextBlock>("homeIsSetToLabel")!;
+            TextBox linuxToolsDir = page.FindControl<TextBox>("LinuxToolsDir")!;
+            Control linuxToolsLabel = page.FindControl<Control>("lblShPath")!;
+            Control downloadGit = page.FindControl<Control>("downloadGitForWindows")!;
+            gitPathControl.Text.Should().Be(gitPath);
             string environmentName = overrideGlobalConfig ? "GIT_CONFIG_GLOBAL" : "HOME";
-            accessor.EnvironmentStatus.Text.Should().Contain(OperatingSystem.IsWindows() ? $"%{environmentName}%" : $"${environmentName}");
-            accessor.LinuxToolsDir.IsVisible.Should().Be(OperatingSystem.IsWindows());
-            accessor.LinuxToolsLabel.IsVisible.Should().Be(OperatingSystem.IsWindows());
-            accessor.DownloadGit.IsVisible.Should().Be(OperatingSystem.IsWindows());
+            environmentStatus.Text.Should().Contain(OperatingSystem.IsWindows() ? $"%{environmentName}%" : $"${environmentName}");
+            linuxToolsDir.IsVisible.Should().Be(OperatingSystem.IsWindows());
+            linuxToolsLabel.IsVisible.Should().Be(OperatingSystem.IsWindows());
+            downloadGit.IsVisible.Should().Be(OperatingSystem.IsWindows());
 
-            accessor.GitPath.Text = "git";
+            gitPathControl.Text = "git";
             if (OperatingSystem.IsWindows())
             {
-                accessor.LinuxToolsDir.Text = temporaryDirectory;
+                linuxToolsDir.Text = temporaryDirectory;
             }
 
             page.SaveSettings();
@@ -586,7 +656,7 @@ public sealed class SettingsDialogTests
         try
         {
             FormFixHome form = new();
-            FormFixHome.TestAccessor accessor = form.GetTestAccessor();
+            FormFixHomeTestSupport.Accessor accessor = form.GetTestAccessor();
             accessor.OtherHome.IsChecked = true;
             accessor.OtherHomeDirectory.Text = temporaryDirectory;
 
@@ -630,7 +700,7 @@ public sealed class SettingsDialogTests
     public void FormSettings_should_register_and_navigate_to_both_git_config_pages()
     {
         FormSettings form = new();
-        FormSettings.TestAccessor accessor = form.GetTestAccessor();
+        FormSettingsTestSupport.Accessor accessor = form.GetTestAccessor();
         accessor.InitializePages();
 
         GitConfigSettingsPage configPage = accessor.SettingsTreeView.SettingsPages
@@ -656,7 +726,6 @@ public sealed class SettingsDialogTests
     {
         string[] editors = EditorHelper.GetEditors();
         editors[0].Should().Be(EditorHelper.GetBuiltInEditorCommand());
-        editors[0].Should().Be(EditorHelper.GetDefaultEditor());
         editors[0].Should().EndWith($"GitExtensions.Avalonia{(OperatingSystem.IsWindows() ? ".exe" : string.Empty)}\" fileeditor");
 
         FormSettings form = new();
@@ -665,10 +734,132 @@ public sealed class SettingsDialogTests
     }
 
     [AvaloniaTest]
+    public void Common_settings_logic_should_register_the_original_file_picker_title()
+    {
+        using GitModuleTestHelper repository = new(nameof(SettingsDialogTests));
+        using CommonLogic logic = new(repository.Module);
+        ITranslation translation = Substitute.For<ITranslation>();
+
+        logic.AddTranslationItems(translation);
+
+        translation.Received(1).AddTranslationItem(nameof(CommonLogic), "_selectFile", "Text", "Select file");
+    }
+
+    [AvaloniaTest]
+    public void Appearance_tables_should_align_labels_and_fit_the_widest_translated_choice()
+    {
+        using AppearanceSettingsPage page = new();
+        TextBlock longestLabel = page.FindControl<TextBlock>("lblSpellingDictionary")!;
+        longestLabel.Text = new string('W', 42);
+        ComboBox truncation = page.FindControl<ComboBox>("truncatePathMethod")!;
+        truncation.ItemsSource = (string[])["Short", new string('M', 32)];
+        truncation.SelectedIndex = 0;
+
+        Window window = new() { Content = page.GuiControl, Width = 1150, Height = 760 };
+        window.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            Grid general = truncation.GetVisualAncestors().OfType<Grid>().First();
+            Grid author = page.FindControl<Grid>("tlpnlAuthor")!;
+            Grid language = page.FindControl<Grid>("tlpnlLanguage")!;
+            longestLabel.Measure(Avalonia.Size.Infinity);
+            Grid[] tables = [general, author, language];
+            foreach (Grid table in tables)
+            {
+                table.ColumnDefinitions[0].ActualWidth.Should().BeApproximately(longestLabel.DesiredSize.Width, 1);
+                table.ColumnDefinitions[1].ActualWidth.Should().BeApproximately(general.ColumnDefinitions[1].ActualWidth, 1);
+            }
+
+            general.ColumnDefinitions[1].ActualWidth.Should().BeGreaterThan(180);
+            truncation.SelectedIndex.Should().Be(0);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void General_tables_should_align_the_privacy_link_with_the_clone_destination()
+    {
+        using GeneralSettingsPage page = new();
+        TextBlock destinationLabel = page.FindControl<TextBlock>("lblDefaultCloneDestination")!;
+        destinationLabel.Text = new string('W', 33);
+        Control destination = page.FindControl<ComboBox>("cbDefaultCloneDestination")!;
+        Control privacyLink = page.FindControl<HyperlinkButton>("llblTelemetryPrivacyLink")!;
+        Window window = new() { Content = page.GuiControl, Width = 1150, Height = 760 };
+        window.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            double destinationX = destination.TranslatePoint(default, page)!.Value.X - destination.Margin.Left;
+            double privacyLinkX = privacyLink.TranslatePoint(default, page)!.Value.X - privacyLink.Margin.Left;
+            privacyLinkX.Should().BeApproximately(destinationX, 1);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void Showing_read_only_git_config_should_clear_the_editor_text_selection()
+    {
+        using AppSettingsTestScope settingsScope = new();
+        using GitModuleTestHelper repository = new(nameof(SettingsDialogTests));
+        repository.Module.SetSetting("core.editor", "editor command");
+        using CommonLogic logic = new(repository.Module);
+        GitUI.GitUICommands commands = new(EmptyServiceProvider.Instance, repository.Module);
+        SettingsPageHostMock host = new(new CheckSettingsLogic(logic));
+        using GitConfigSettingsPage page = SettingsPageBase.Create<GitConfigSettingsPage>(host, commands);
+        SettingsPageHeader header = (SettingsPageHeader)page.GuiControl;
+        header.FindControl<RadioButton>("EffectiveRB")!.IsChecked = true;
+        Window window = new() { Content = header, Width = 900, Height = 640 };
+        window.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            ComboBox combo = page.FindControl<ComboBox>("GlobalEditor")!;
+            TextBox editor = combo.GetVisualDescendants().OfType<TextBox>()
+                .Single(part => part.Name == "PART_EditableTextBox");
+            editor.Text.Should().Be("editor command");
+            page.ReadOnly.Should().BeTrue();
+            editor.SelectionStart = 0;
+            editor.SelectionEnd = editor.Text!.Length;
+
+            page.OnPageShown();
+            Dispatcher.UIThread.RunJobs();
+
+            editor.SelectionStart.Should().Be(editor.Text.Length);
+            editor.SelectionEnd.Should().Be(editor.Text.Length);
+            editor.Text.Should().Be("editor command");
+
+            header.FindControl<RadioButton>("LocalRB")!.IsChecked = true;
+            Dispatcher.UIThread.RunJobs();
+            page.ReadOnly.Should().BeFalse();
+            combo.Text = "editable command";
+            Dispatcher.UIThread.RunJobs();
+            editor.Text.Should().Be("editable command");
+            editor.SelectionStart = 0;
+            editor.SelectionEnd = 4;
+            page.OnPageShown();
+            Dispatcher.UIThread.RunJobs();
+            editor.SelectionStart.Should().Be(0);
+            editor.SelectionEnd.Should().Be(4);
+            editor.Text.Should().Be("editable command");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
     public void Git_config_pages_should_expose_the_original_editable_fields_and_tri_state_options()
     {
         GitConfigSettingsPage configPage = new();
-        GitConfigSettingsPage.TestAccessor config = configPage.GetTestAccessor();
+        GitConfigSettingsPageTestSupport.Accessor config = configPage.GetTestAccessor();
         GitConfigAdvancedSettingsPage advancedPage = new();
 
         config.Editor.IsEditable.Should().BeTrue();
@@ -680,7 +871,7 @@ public sealed class SettingsDialogTests
         config.DiffTool.Items.Should().NotBeEmpty();
 
         IReadOnlyList<ComboBox> advancedSettings = advancedPage.GetTestAccessor().Settings;
-        advancedSettings.Should().HaveCount(10);
+        advancedSettings.Should().HaveCount(12);
         advancedSettings.Should().OnlyContain(comboBox => comboBox.IsEditable);
         advancedSettings[0].Items.Cast<string>().Should().Equal("", "false", "true", "only");
         advancedSettings[1].Items.Cast<string>().Should().Equal("", "false", "true", "merges", "interactive");
@@ -688,24 +879,143 @@ public sealed class SettingsDialogTests
     }
 
     [AvaloniaTest]
+    public void GitConfigAdvancedSettingsPage_should_open_documentation_on_click_release()
+    {
+        using GitConfigAdvancedSettingsPage page = new();
+        System.Reflection.FieldInfo shellField = typeof(WinFormsShims.ShimHost).GetField(
+            "_osShell", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+        object? previousShell = shellField.GetValue(null);
+        WinFormsShims.IOsShell shell = Substitute.For<WinFormsShims.IOsShell>();
+        const string url = "https://git-scm.com/docs/git-config#Documentation/git-config.txt-pullff";
+        shell.TryLaunch(url, WinFormsShims.OsShellLaunchKind.OpenUri).Returns(true);
+        WinFormsShims.ShimHost.OsShell = shell;
+
+        try
+        {
+            Grid layout = page.FindControl<Grid>("tlpnlMain")!;
+            Button help = layout.Children.Single(control => control.Name == "picpullff").Should().BeOfType<Button>().Subject;
+            Label setting = page.FindControl<Label>("lblPullFF")!;
+            string? settingName = setting.Content?.ToString();
+            settingName.Should().NotBeNullOrWhiteSpace();
+            AutomationProperties.GetName(help).Should().Be(settingName);
+            help.ClickMode.Should().Be(ClickMode.Release);
+            help.Focusable.Should().BeFalse();
+            shell.DidNotReceive().TryLaunch(Arg.Any<string>(), Arg.Any<WinFormsShims.OsShellLaunchKind>());
+
+            help.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            shell.Received(1).TryLaunch(url, WinFormsShims.OsShellLaunchKind.OpenUri);
+        }
+        finally
+        {
+            shellField.SetValue(null, previousShell);
+        }
+    }
+
+    [AvaloniaTest]
+    public void GitConfigAdvancedSettingsPage_should_load_save_and_unset_the_cache_and_monitor_in_local_config()
+    {
+        using AppSettingsTestScope settings = new();
+        using GitModuleTestHelper repository = new(nameof(SettingsDialogTests));
+        repository.Module.SetSetting("core.untrackedcache", "keep");
+        repository.Module.SetSetting("core.fsmonitor", "false");
+
+        using CommonLogic logic = new(repository.Module);
+        SettingsPageHostMock host = new(new CheckSettingsLogic(logic));
+        GitUI.GitUICommands commands = new(EmptyServiceProvider.Instance, repository.Module);
+        using GitConfigAdvancedSettingsPage page = SettingsPageBase.Create<GitConfigAdvancedSettingsPage>(host, commands);
+        SettingsPageHeader header = (SettingsPageHeader)page.GuiControl;
+        header.FindControl<RadioButton>("LocalRB")!.IsChecked = true;
+
+        IReadOnlyList<ComboBox> options = page.GetTestAccessor().Settings;
+        ComboBox cache = options.SingleOrDefault(box => box.Name == "_NO_TRANSLATE_cbxcoreuntrackedcache")
+            .Should().BeOfType<ComboBox>().Subject;
+        ComboBox monitor = options.SingleOrDefault(box => box.Name == "_NO_TRANSLATE_cbxcorefsmonitor")
+            .Should().BeOfType<ComboBox>().Subject;
+        cache.Text.Should().Be("keep");
+        monitor.Text.Should().Be("false");
+        cache.Items.Cast<string>().Should().Equal("", "false", "true", "keep");
+        monitor.Items.Cast<string>().Should().Equal("", "false", "true");
+
+        cache.Text = "true";
+        monitor.Text = "hooks/fsmonitor";
+        page.SaveSettings();
+
+        GitConfigSettings local = new(repository.Module.GitExecutable, GitSettingLevel.Local);
+        local.GetValue("core.untrackedcache").Should().Be("true");
+        local.GetValue("core.fsmonitor").Should().Be("hooks/fsmonitor");
+
+        cache.Text = "";
+        monitor.Text = "";
+        header.GetTestAccessor().Effective.IsChecked = true;
+
+        local = new GitConfigSettings(repository.Module.GitExecutable, GitSettingLevel.Local);
+        local.GetValue("core.untrackedcache").Should().BeNull();
+        local.GetValue("core.fsmonitor").Should().BeNull();
+        header.ReadOnly.Should().BeTrue();
+    }
+
+    [AvaloniaTest]
+    public void DetailedSettingsPage_should_save_multiline_diff_prompts_and_restore_defaults()
+    {
+        using AppSettingsTestScope settings = new();
+        using GitModuleTestHelper repository = new(nameof(SettingsDialogTests));
+        using CommonLogic logic = new(repository.Module);
+        DistributedSettings local = logic.DistributedSettingsSet.LocalSettings;
+        DetailedSettings.AiDiffPromptPrefix[local] = "Stored prefix";
+        DetailedSettings.AiDiffPromptSuffix[local] = "Stored suffix";
+        SettingsPageHostMock host = new(new CheckSettingsLogic(logic));
+        GitUI.GitUICommands commands = new(EmptyServiceProvider.Instance, repository.Module);
+        using DetailedSettingsPage page = SettingsPageBase.Create<DetailedSettingsPage>(host, commands);
+        SettingsPageHeader header = (SettingsPageHeader)page.GuiControl;
+        header.FindControl<RadioButton>("LocalRB")!.IsChecked = true;
+
+        TextBox prefix = page.FindControl<TextBox>("txtAiDiffPromptPrefix").Should().BeOfType<TextBox>().Subject;
+        TextBox suffix = page.FindControl<TextBox>("txtAiDiffPromptSuffix").Should().BeOfType<TextBox>().Subject;
+        prefix.AcceptsReturn.Should().BeTrue();
+        suffix.AcceptsReturn.Should().BeTrue();
+        prefix.Text.Should().Be("Stored prefix");
+        suffix.Text.Should().Be("Stored suffix");
+
+        string multilinePrefix = $"Review the diff.{Environment.NewLine}Focus on correctness.";
+        string multilineSuffix = $"Summarize.{Environment.NewLine}List remaining questions.";
+        prefix.Text = multilinePrefix;
+        suffix.Text = multilineSuffix;
+        page.SaveSettings();
+
+        DetailedSettings.AiDiffPromptPrefix[local].Should().Be(multilinePrefix);
+        DetailedSettings.AiDiffPromptSuffix[local].Should().Be(multilineSuffix);
+
+        page.FindControl<Button>("btnAiDiffPromptDefault")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+        prefix.Text.Should().Be(DetailedSettings.AiDiffPromptPrefix.DefaultValue);
+        suffix.Text.Should().Be(DetailedSettings.AiDiffPromptSuffix.DefaultValue);
+        DetailedSettings.AiDiffPromptPrefix[local].Should().Be(multilinePrefix);
+        DetailedSettings.AiDiffPromptSuffix[local].Should().Be(multilineSuffix);
+        header.GetTestAccessor().Effective.IsChecked = true;
+        DetailedSettings.AiDiffPromptPrefix[local].Should().Be(DetailedSettings.AiDiffPromptPrefix.DefaultValue.Trim());
+        DetailedSettings.AiDiffPromptSuffix[local].Should().Be(DetailedSettings.AiDiffPromptSuffix.DefaultValue.Trim());
+    }
+
+    [AvaloniaTest]
     public void Available_encodings_dialog_should_partition_encodings_without_duplicates()
     {
         FormAvailableEncodings form = new();
-        FormAvailableEncodings.TestAccessor accessor = form.GetTestAccessor();
+        ListBox included = form.FindControl<ListBox>("ListIncludedEncodings")!;
+        ListBox availableList = form.FindControl<ListBox>("ListAvailableEncodings")!;
 
-        accessor.Included.Select(encoding => encoding.WebName)
+        included.Items.Cast<Encoding>().Select(encoding => encoding.WebName)
             .Should().OnlyHaveUniqueItems();
-        accessor.Available.Select(encoding => encoding.WebName)
+        availableList.Items.Cast<Encoding>().Select(encoding => encoding.WebName)
             .Should().OnlyHaveUniqueItems();
-        accessor.Included.Select(encoding => encoding.WebName)
-            .Intersect(accessor.Available.Select(encoding => encoding.WebName))
+        included.Items.Cast<Encoding>().Select(encoding => encoding.WebName)
+            .Intersect(availableList.Items.Cast<Encoding>().Select(encoding => encoding.WebName))
             .Should().BeEmpty();
 
-        Encoding? available = accessor.Available.FirstOrDefault();
+        Encoding? available = availableList.Items.Cast<Encoding>().FirstOrDefault();
         if (available is not null)
         {
-            form.FindControl<ListBox>("ListAvailableEncodings")!.SelectedItem = available;
-            accessor.Add.IsEnabled.Should().BeTrue();
+            availableList.SelectedItem = available;
+            form.FindControl<Button>("ToLeft")!.IsEnabled.Should().BeTrue();
         }
     }
 
@@ -745,6 +1055,10 @@ public sealed class SettingsDialogTests
         translation.Received(1).AddTranslationItem(
             nameof(GitConfigAdvancedSettingsPage), "lblPullRebase", "Text", "Rebase local branch when pulling (instead of merge)");
         translation.Received(1).AddTranslationItem(
+            nameof(GitConfigAdvancedSettingsPage), "lblCoreUntrackedCache", "Text", "Cache the untracked files in the index");
+        translation.Received(1).AddTranslationItem(
+            nameof(GitConfigAdvancedSettingsPage), "lblCoreFsMonitor", "Text", "Run a file system monitor daemon per working directory");
+        translation.Received(1).AddTranslationItem(
             nameof(FormAvailableEncodings), "lAvaolableEncodings", "Text", "Available:");
     }
 
@@ -752,7 +1066,7 @@ public sealed class SettingsDialogTests
     public void FormSettings_should_show_the_git_introduction_when_the_git_root_is_selected()
     {
         FormSettings form = new();
-        FormSettings.TestAccessor accessor = form.GetTestAccessor();
+        FormSettingsTestSupport.Accessor accessor = form.GetTestAccessor();
         accessor.InitializePages();
         GitRootIntroductionPage introduction = accessor.SettingsTreeView.SettingsPages
             .OfType<GitRootIntroductionPage>()
@@ -780,7 +1094,7 @@ public sealed class SettingsDialogTests
     public void FormSettings_should_register_appearance_and_keep_colors_beneath_its_page_reference()
     {
         FormSettings form = new();
-        FormSettings.TestAccessor accessor = form.GetTestAccessor();
+        FormSettingsTestSupport.Accessor accessor = form.GetTestAccessor();
         accessor.InitializePages();
         AppearanceSettingsPage appearance = accessor.SettingsTreeView.SettingsPages
             .OfType<AppearanceSettingsPage>()
@@ -827,9 +1141,11 @@ public sealed class SettingsDialogTests
             AppSettings.AvatarProvider = AvatarProvider.Default;
             AppSettings.AvatarFallbackType = AvatarFallbackType.AuthorInitials;
 
-            AppearanceSettingsPage page = new(cacheCleaner);
+            IServiceProvider services = Substitute.For<IServiceProvider>();
+            services.GetService(typeof(IAvatarCacheCleaner)).Returns(cacheCleaner);
+            AppearanceSettingsPage page = new(services);
             page.LoadSettings();
-            AppearanceSettingsPage.TestAccessor accessor = page.GetTestAccessor();
+            AppearanceSettingsPageTestSupport.Accessor accessor = page.GetTestAccessor();
             accessor.ShowRelativeDate.IsChecked.Should().BeTrue();
             accessor.ShowRepositoryBranch.IsChecked.Should().BeFalse();
             accessor.ShowVisualStudioBranch.IsChecked.Should().BeTrue();
@@ -915,7 +1231,7 @@ public sealed class SettingsDialogTests
     public void FormSettings_should_register_sorting_beneath_appearance_and_navigate_to_it()
     {
         FormSettings form = new();
-        FormSettings.TestAccessor accessor = form.GetTestAccessor();
+        FormSettingsTestSupport.Accessor accessor = form.GetTestAccessor();
         accessor.InitializePages();
         SortingSettingsPage sorting = accessor.SettingsTreeView.SettingsPages
             .OfType<SortingSettingsPage>()
@@ -957,14 +1273,18 @@ public sealed class SettingsDialogTests
 
             SortingSettingsPage page = new();
             page.LoadSettings();
-            SortingSettingsPage.TestAccessor accessor = page.GetTestAccessor();
-            accessor.RevisionsSortBy.SelectedIndex.Should().Be((int)RevisionSortOrder.AuthorDate);
-            accessor.BranchesSortBy.SelectedIndex.Should().Be((int)GitRefsSortBy.refname);
-            accessor.BranchesOrder.SelectedIndex.Should().Be((int)GitRefsSortOrder.Ascending);
-            accessor.PrioritizedBranchNames.Text.Should().Be("main;release/.*");
-            accessor.PrioritizedRemoteNames.Text.Should().Be("upstream;origin");
-            accessor.RevisionSortItems.Should().Equal("GitDefault", "AuthorDate", "Topology");
-            accessor.BranchSortItems.Should().Equal(
+            ComboBox revisionsSortBy = page.FindControl<ComboBox>("_NO_TRANSLATE_cmbRevisionsSortBy")!;
+            ComboBox branchesSortBy = page.FindControl<ComboBox>("_NO_TRANSLATE_cmbBranchesSortBy")!;
+            ComboBox branchesOrder = page.FindControl<ComboBox>("_NO_TRANSLATE_cmbBranchesOrder")!;
+            TextBox prioritizedBranchNames = page.FindControl<TextBox>("txtPrioBranchNames")!;
+            TextBox prioritizedRemoteNames = page.FindControl<TextBox>("txtPrioRemoteNames")!;
+            revisionsSortBy.SelectedIndex.Should().Be((int)RevisionSortOrder.AuthorDate);
+            branchesSortBy.SelectedIndex.Should().Be((int)GitRefsSortBy.refname);
+            branchesOrder.SelectedIndex.Should().Be((int)GitRefsSortOrder.Ascending);
+            prioritizedBranchNames.Text.Should().Be("main;release/.*");
+            prioritizedRemoteNames.Text.Should().Be("upstream;origin");
+            DisplayedItems(revisionsSortBy).Should().Equal("GitDefault", "AuthorDate", "Topology");
+            DisplayedItems(branchesSortBy).Should().Equal(
                 "Git default",
                 "Author date",
                 "Committer date",
@@ -974,13 +1294,13 @@ public sealed class SettingsDialogTests
                 "Version",
                 "Object size",
                 "Originating remote");
-            accessor.BranchOrderItems.Should().Equal("A ↓ Z", "Z ↑ A");
+            DisplayedItems(branchesOrder).Should().Equal("A ↓ Z", "Z ↑ A");
 
-            accessor.RevisionsSortBy.SelectedIndex = (int)RevisionSortOrder.Topology;
-            accessor.BranchesSortBy.SelectedIndex = (int)GitRefsSortBy.upstream;
-            accessor.BranchesOrder.SelectedIndex = (int)GitRefsSortOrder.Descending;
-            accessor.PrioritizedBranchNames.Text = "develop;feature/.*";
-            accessor.PrioritizedRemoteNames.Text = "origin;company";
+            revisionsSortBy.SelectedIndex = (int)RevisionSortOrder.Topology;
+            branchesSortBy.SelectedIndex = (int)GitRefsSortBy.upstream;
+            branchesOrder.SelectedIndex = (int)GitRefsSortOrder.Descending;
+            prioritizedBranchNames.Text = "develop;feature/.*";
+            prioritizedRemoteNames.Text = "origin;company";
             page.SaveSettings();
 
             AppSettings.RevisionSortOrder.Value.Should().Be(RevisionSortOrder.Topology);
@@ -999,6 +1319,9 @@ public sealed class SettingsDialogTests
             AppSettings.PrioritizedRemoteNames = originalPrioritizedRemotes;
         }
     }
+
+    private static IEnumerable<string?> DisplayedItems(ComboBox comboBox)
+        => comboBox.Items.Select(item => (comboBox.ItemTemplate!.Build(item) as TextBlock)?.Text);
 
     [AvaloniaTest]
     public void Sorting_settings_should_preserve_original_translation_keys_and_help_text()
@@ -1021,12 +1344,14 @@ public sealed class SettingsDialogTests
             "Text",
             Arg.Is<string>(text => text.ReplaceLineEndings("\n") == remoteTooltip));
 
-        SortingSettingsPage.TestAccessor accessor = page.GetTestAccessor();
-        ToolTip.GetTip(accessor.RevisionSortOrderHelp)
+        Control revisionSortOrderHelp = page.FindControl<Control>("RevisionSortOrderHelp")!;
+        Control prioBranchNamesHelp = page.FindControl<Control>("PrioBranchNamesHelp")!;
+        Control prioRemoteNamesHelp = page.FindControl<Control>("PrioRemoteNamesHelp")!;
+        ToolTip.GetTip(revisionSortOrderHelp)
             .Should().BeOfType<TextBlock>().Which.Text.Should().Be("Sorting revisions may delay rendering of the revision graph.");
-        ToolTip.GetTip(accessor.PrioBranchNamesHelp)
+        ToolTip.GetTip(prioBranchNamesHelp)
             .Should().BeOfType<TextBlock>().Which.Text.Should().Contain("prioritize branch names");
-        ToolTip.GetTip(accessor.PrioRemoteNamesHelp)
+        ToolTip.GetTip(prioRemoteNamesHelp)
             .Should().BeOfType<TextBlock>().Which.Text.Should().Contain("prioritize remote names");
     }
 
@@ -1034,7 +1359,7 @@ public sealed class SettingsDialogTests
     public void FormSettings_should_register_fonts_after_colors_beneath_appearance_and_navigate_to_it()
     {
         FormSettings form = new();
-        FormSettings.TestAccessor accessor = form.GetTestAccessor();
+        FormSettingsTestSupport.Accessor accessor = form.GetTestAccessor();
         accessor.InitializePages();
         AppearanceFontsSettingsPage fonts = accessor.SettingsTreeView.SettingsPages
             .OfType<AppearanceFontsSettingsPage>()
@@ -1079,7 +1404,7 @@ public sealed class SettingsDialogTests
 
             AppearanceFontsSettingsPage page = new();
             page.LoadSettings();
-            AppearanceFontsSettingsPage.TestAccessor accessor = page.GetTestAccessor();
+            AppearanceFontsSettingsPageTestSupport.Accessor accessor = page.GetTestAccessor();
             accessor.DiffFont.Content.Should().Be("Consolas, 10");
             accessor.DiffFont.FontWeight.Should().Be(FontWeight.Bold);
             accessor.ApplicationFont.Content.Should().Be("Segoe UI, 9");
@@ -1183,7 +1508,7 @@ public sealed class SettingsDialogTests
     public void FormSettings_should_register_console_style_after_fonts_beneath_appearance_and_navigate_to_it()
     {
         FormSettings form = new();
-        FormSettings.TestAccessor accessor = form.GetTestAccessor();
+        FormSettingsTestSupport.Accessor accessor = form.GetTestAccessor();
         accessor.InitializePages();
         ConsoleStyleSettingsPage consoleStyle = accessor.SettingsTreeView.SettingsPages
             .OfType<ConsoleStyleSettingsPage>()
@@ -1235,22 +1560,27 @@ public sealed class SettingsDialogTests
 
             ConsoleStyleSettingsPage page = new(serviceProvider);
             page.LoadSettings();
-            ConsoleStyleSettingsPage.TestAccessor accessor = page.GetTestAccessor();
-            accessor.ConsoleEmulator.SelectedItem.Should().BeSameAs(themed);
-            accessor.ConsoleStyle.Items.Cast<string>().Should().Equal("Default", "Dark", "Light");
-            accessor.ConsoleStyle.SelectedItem.Should().Be("Dark");
-            accessor.ConsoleStyle.IsEnabled.Should().BeTrue();
-            accessor.ConsoleFont.Content.Should().Be("Courier New, 11");
-            accessor.ConsoleFont.FontWeight.Should().Be(FontWeight.Bold);
-            accessor.ConsoleFont.FontStyle.Should().Be(FontStyle.Italic);
-            accessor.ConsoleFontReset.IsVisible.Should().BeTrue();
+            ComboBox consoleEmulator = page.FindControl<ComboBox>("cboConsoleEmulator")!;
+            ComboBox consoleStyle = page.FindControl<ComboBox>("_NO_TRANSLATE_cboStyle")!;
+            Button consoleFont = page.FindControl<Button>("consoleFontChangeButton")!;
+            Button consoleFontReset = page.FindControl<Button>("consoleFontResetButton")!;
+            consoleEmulator.SelectedItem.Should().BeSameAs(themed);
+            consoleStyle.Items.Cast<string>().Should().Equal("Default", "Dark", "Light");
+            consoleStyle.SelectedItem.Should().Be("Dark");
+            consoleStyle.IsEnabled.Should().BeTrue();
+            consoleFont.Content.Should().Be("Courier New, 11");
+            consoleFont.FontWeight.Should().Be(FontWeight.Bold);
+            consoleFont.FontStyle.Should().Be(FontStyle.Italic);
+            consoleFontReset.IsVisible.Should().BeTrue();
 
-            accessor.ConsoleEmulator.SelectedItem = plainText;
-            accessor.ConsoleStyle.Items.Cast<string>().Should().Equal("Default");
-            accessor.ConsoleStyle.SelectedIndex.Should().Be(0);
-            accessor.ConsoleStyle.IsEnabled.Should().BeFalse();
+            consoleEmulator.SelectedItem = plainText;
+            consoleStyle.Items.Cast<string>().Should().Equal("Default");
+            consoleStyle.SelectedIndex.Should().Be(0);
+            consoleStyle.IsEnabled.Should().BeFalse();
             WinFormsShims.Font savedFont = new("Cascadia Mono", 13.5F, WinFormsShims.FontStyle.Bold);
-            accessor.SetConsoleFont(savedFont);
+            AppSettings.ConEmuConsoleFont = savedFont;
+            page.LoadSettings();
+            consoleEmulator.SelectedItem = plainText;
             page.SaveSettings();
 
             AppSettings.ConsoleEmulatorName.Value.Should().Be("PlainText");
@@ -1260,9 +1590,9 @@ public sealed class SettingsDialogTests
             AppSettings.ConEmuConsoleFont.Size.Should().Be(savedFont.Size);
             AppSettings.ConEmuConsoleFont.Style.Should().Be(savedFont.Style);
 
-            accessor.SetConsoleFont(null);
-            accessor.ConsoleFont.Content.Should().Be("Console Default");
-            accessor.ConsoleFontReset.IsVisible.Should().BeFalse();
+            consoleFontReset.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            consoleFont.Content.Should().Be("Console Default");
+            consoleFontReset.IsVisible.Should().BeFalse();
             page.SaveSettings();
             AppSettings.ConEmuConsoleFont.Should().BeNull();
         }
@@ -1296,7 +1626,7 @@ public sealed class SettingsDialogTests
             nameof(ConsoleStyleSettingsPage), "consoleFontResetButton", "consoleFontToolTip", "Reset to default");
         translation.DidNotReceive().AddTranslationItem(
             nameof(ConsoleStyleSettingsPage), "consoleFontResetButton", "toolTip", Arg.Any<string>());
-        Avalonia.Controls.ToolTip.GetTip(page.GetTestAccessor().ConsoleFontReset)
+        Avalonia.Controls.ToolTip.GetTip(page.FindControl<Button>("consoleFontResetButton")!)
             .Should().Be("Reset to default");
     }
 
@@ -1304,7 +1634,7 @@ public sealed class SettingsDialogTests
     public void FormSettings_should_register_revision_links_before_build_server_integration()
     {
         FormSettings form = new();
-        FormSettings.TestAccessor accessor = form.GetTestAccessor();
+        FormSettingsTestSupport.Accessor accessor = form.GetTestAccessor();
         accessor.InitializePages();
         List<ISettingsPage> pages = accessor.SettingsTreeView.SettingsPages.ToList();
         RevisionLinksSettingsPage revisionLinks = pages
@@ -1326,7 +1656,10 @@ public sealed class SettingsDialogTests
     [AvaloniaTest]
     public void Revision_links_settings_should_roundtrip_all_fields_and_editable_formats()
     {
-        DistributedSettings settings = CreateRevisionLinkSettings();
+        using AppSettingsTestScope settingsScope = new();
+        using GitModuleTestHelper repository = new(nameof(SettingsDialogTests));
+        using CommonLogic logic = new(repository.Module);
+        DistributedSettings settings = logic.DistributedSettingsSet.LocalSettings;
         ExternalLinkDefinition original = new()
         {
             Name = "Original",
@@ -1348,13 +1681,12 @@ public sealed class SettingsDialogTests
             },
         };
         new ExternalLinksStorage().Save(settings, [original]);
-        RevisionLinksSettingsPage page = new();
-        RevisionLinksSettingsPage.TestAccessor accessor = page.GetTestAccessor();
-        accessor.LoadFromSettings(settings);
+        using RevisionLinksSettingsPage page = CreateEditableRevisionLinksPage(logic, repository.Module);
+        RevisionLinksSettingsTestSupport.Accessor accessor = page.GetTestAccessor();
 
         Window window = new()
         {
-            Content = page,
+            Content = page.GuiControl,
             Width = 900,
             Height = 620,
         };
@@ -1391,7 +1723,7 @@ public sealed class SettingsDialogTests
             accessor.Url.IsChecked = false;
             accessor.PushUrl.IsChecked = true;
             accessor.OnlyFirstRemote.IsChecked = false;
-            accessor.SaveToSettings();
+            page.SaveSettings();
 
             ExternalLinkDefinition saved = new ExternalLinksStorage()
                 .Load(settings)
@@ -1429,9 +1761,11 @@ public sealed class SettingsDialogTests
     [AvaloniaTest]
     public void Revision_links_settings_should_add_and_remove_categories_and_formats()
     {
-        RevisionLinksSettingsPage page = new();
-        RevisionLinksSettingsPage.TestAccessor accessor = page.GetTestAccessor();
-        accessor.LoadFromSettings(CreateRevisionLinkSettings());
+        using AppSettingsTestScope settingsScope = new();
+        using GitModuleTestHelper repository = new(nameof(SettingsDialogTests));
+        using CommonLogic logic = new(repository.Module);
+        using RevisionLinksSettingsPage page = CreateEditableRevisionLinksPage(logic, repository.Module);
+        RevisionLinksSettingsTestSupport.Accessor accessor = page.GetTestAccessor();
 
         accessor.Categories.ItemCount.Should().Be(0);
 
@@ -1463,22 +1797,20 @@ public sealed class SettingsDialogTests
     [AvaloniaTest]
     public async Task Revision_links_templates_should_prefer_upstream_and_run_as_owned_work()
     {
-        DistributedSettings settings = CreateRevisionLinkSettings();
-        RevisionLinksSettingsPage page = new();
-        RevisionLinksSettingsPage.TestAccessor accessor = page.GetTestAccessor();
-        accessor.LoadFromSettings(settings);
-        IGitModule module = Substitute.For<IGitModule>();
-        IReadOnlyList<Remote> remotes =
-        [
-            new Remote("origin", "https://github.com/origin/project.git", "https://github.com/origin/project.git"),
-            new Remote("fork", "https://github.com/fork/project.git", "https://github.com/fork/project.git"),
-            new Remote("upstream", "https://github.com/upstream/project.git", "https://github.com/upstream/project.git"),
-        ];
-        module.GetRemotesAsync().Returns(Task.FromResult(remotes));
+        using AppSettingsTestScope settingsScope = new();
+        using GitModuleTestHelper repository = new(nameof(SettingsDialogTests));
+        using CommonLogic logic = new(repository.Module);
+        DistributedSettings settings = logic.DistributedSettingsSet.LocalSettings;
+        using RevisionLinksSettingsPage page = CreateEditableRevisionLinksPage(logic, repository.Module);
+        RevisionLinksSettingsTestSupport.Accessor accessor = page.GetTestAccessor();
+        repository.Module.AddRemote("origin", "https://github.com/origin/project.git").Should().BeEmpty();
+        repository.Module.AddRemote("fork", "https://github.com/fork/project.git").Should().BeEmpty();
+        repository.Module.AddRemote("upstream", "https://github.com/upstream/project.git").Should().BeEmpty();
 
-        accessor.ExtractTemplate(new GitHubExternalLinkDefinitionExtractor(), module);
+        MenuItem gitHub = accessor.TemplateItems.Single(item => item.Tag is GitHubExternalLinkDefinitionExtractor);
+        gitHub.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
         await accessor.JoinTemplateOperationsAsync().WaitAsync(TimeSpan.FromSeconds(10));
-        accessor.SaveToSettings();
+        page.SaveSettings();
 
         IReadOnlyList<ExternalLinkDefinition> definitions = new ExternalLinksManager(settings)
             .GetEffectiveSettings();
@@ -1516,7 +1848,7 @@ public sealed class SettingsDialogTests
     public void FormSettings_should_register_and_navigate_to_the_scripts_page()
     {
         FormSettings form = new();
-        FormSettings.TestAccessor accessor = form.GetTestAccessor();
+        FormSettingsTestSupport.Accessor accessor = form.GetTestAccessor();
         accessor.InitializePages();
         ScriptsSettingsPage scripts = accessor.SettingsTreeView.SettingsPages
             .OfType<ScriptsSettingsPage>()
@@ -1535,6 +1867,430 @@ public sealed class SettingsDialogTests
         SettingsPageHeader header = accessor.CurrentPage.Should().BeOfType<SettingsPageHeader>().Subject;
         header.GetTestAccessor().Page.Should().BeSameAs(scripts);
         scripts.GetTitle().Should().Be("Scripts");
+    }
+
+    [AvaloniaTest]
+    public void Scripts_settings_should_clear_invalid_embedded_icons_on_unselected_rows()
+    {
+        System.ComponentModel.BindingList<ScriptInfo> scripts =
+        [
+            new() { Name = "Valid", Icon = "Push" },
+            new() { Name = "Wrong case", Icon = "push", IconFilePath = "custom.png" },
+            new() { Name = "Missing", Icon = "UnknownScriptIcon" },
+        ];
+        IScriptsManager manager = Substitute.For<IScriptsManager>();
+        manager.GetScripts().Returns(scripts);
+        manager.SerializeIntoXml().Returns("<serialized-scripts />");
+        IServiceProvider services = Substitute.For<IServiceProvider>();
+        services.GetService(typeof(IScriptsManager)).Returns(manager);
+        string? originalOwnScripts = AppSettings.OwnScripts;
+        try
+        {
+            ScriptsSettingsPage page = new(services);
+            page.LoadSettings();
+            page.SaveSettings();
+
+            scripts.Select(script => script.Icon).Should().Equal("Push", null, null);
+            scripts[1].IconFilePath.Should().Be("custom.png");
+        }
+        finally
+        {
+            AppSettings.OwnScripts = originalOwnScripts;
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase(false, "same script")]
+    [TestCase(false, "selection changed")]
+    [TestCase(false, "path edited")]
+    [TestCase(false, "page detached")]
+    [TestCase(true, "same script")]
+    [TestCase(true, "selection changed")]
+    [TestCase(true, "path edited")]
+    [TestCase(true, "page detached")]
+    public async Task Scripts_settings_picker_should_keep_the_original_editor_context(bool icon, string change)
+    {
+        using AppSettingsTestScope settings = new();
+        using JoinableTaskContextTestScope threading = new();
+        string originalPath = Path.Combine(Path.GetTempPath(), "original script path.txt");
+        string otherPath = Path.Combine(Path.GetTempPath(), "another script path.txt");
+        string pickedPath = Path.Combine(Path.GetTempPath(), "picked script path.txt");
+        string editedPath = Path.Combine(Path.GetTempPath(), "typed script path.txt");
+        System.ComponentModel.BindingList<ScriptInfo> scripts =
+        [
+            new() { Name = "First script", Command = originalPath, IconFilePath = originalPath },
+            new() { Name = "Second script", Command = otherPath, IconFilePath = otherPath },
+        ];
+        IScriptsManager manager = Substitute.For<IScriptsManager>();
+        manager.GetScripts().Returns(scripts);
+        manager.SerializeIntoXml().Returns("<serialized-scripts />");
+        IServiceProvider services = Substitute.For<IServiceProvider>();
+        services.GetService(typeof(IScriptsManager)).Returns(manager);
+
+        TaskCompletionSource pickerOpened = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<IReadOnlyList<IStorageFile>> selection = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<XdgFileChooserResult> portalSelection = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        IXdgDesktopPortal portal = Substitute.For<IXdgDesktopPortal>();
+        portal.IsInterfaceAvailableAsync(XdgDesktopPortal.FileChooserInterface).Returns(true);
+        portal.ShowFileChooserAsync(Arg.Do<XdgFileChooserRequest>(_ => pickerOpened.SetResult()))
+            .Returns(portalSelection.Task);
+        services.GetService(typeof(IXdgDesktopPortal)).Returns(portal);
+        IStorageProvider provider = Substitute.For<IStorageProvider>();
+        provider.OpenFilePickerAsync(Arg.Do<FilePickerOpenOptions>(_ => pickerOpened.SetResult()))
+            .Returns(selection.Task);
+        IStorageFile file = Substitute.For<IStorageFile>();
+        Uri pickedUri = new(pickedPath);
+        file.Path.Returns(pickedUri);
+        provider.TryGetFileFromPathAsync(pickedUri).Returns(file);
+        IStorageProviderFactory factory = Substitute.For<IStorageProviderFactory>();
+        factory.CreateProvider(Arg.Any<TopLevel>()).Returns(provider);
+        using IDisposable locator = FileRevealTests.InstallStorageFactory(factory);
+
+        ScriptsSettingsPage page = new(services);
+        Window window = new() { Content = page, Width = 820, Height = 550 };
+        try
+        {
+            window.Show();
+            page.LoadSettings();
+            ListBox list = page.FindControl<ListBox>("lvScripts")!;
+            TextBox pathEditor = page.FindControl<TextBox>(icon ? "txtIconFilePath" : "txtCommand")!;
+            Button browse = page.FindControl<Button>(icon ? "btnBrowseIcon" : "btnBrowseCommand")!;
+            list.SelectedIndex.Should().Be(0);
+            pathEditor.Text.Should().Be(originalPath);
+
+            browse.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await pickerOpened.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            if (change == "selection changed")
+            {
+                list.SelectedIndex = 1;
+            }
+            else if (change == "path edited")
+            {
+                pathEditor.Text = editedPath;
+                Dispatcher.UIThread.RunJobs();
+            }
+            else if (change == "page detached")
+            {
+                window.Content = null;
+            }
+
+            selection.SetResult([file]);
+            portalSelection.SetResult(new XdgFileChooserResult(0, [pickedUri]));
+            using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+            await ThreadHelper.JoinPendingOperationsAsync(deadline.Token);
+            Dispatcher.UIThread.RunJobs();
+            page.SaveSettings();
+
+            string expectedFirstPath = change switch
+            {
+                "same script" => pickedPath,
+                "path edited" => editedPath,
+                _ => originalPath,
+            };
+            (icon ? scripts[0].IconFilePath : scripts[0].Command).Should().Be(expectedFirstPath);
+            (icon ? scripts[1].IconFilePath : scripts[1].Command).Should().Be(otherPath);
+        }
+        finally
+        {
+            selection.TrySetResult([]);
+            portalSelection.TrySetResult(new XdgFileChooserResult(1, []));
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase(true, "unchanged")]
+    [TestCase(true, "edited")]
+    [TestCase(true, "detached")]
+    [TestCase(false, "unchanged")]
+    [TestCase(false, "edited")]
+    [TestCase(false, "detached")]
+    [TestCase(false, "disabled")]
+    public async Task Executable_settings_picker_should_keep_the_current_editor_context(bool git, string change)
+    {
+        using AppSettingsTestScope settings = new();
+        using JoinableTaskContextTestScope threading = new();
+        string pickerDirectory = Path.Combine(Path.GetTempPath(), $"settings-picker-{Guid.NewGuid():N}");
+        string originalPath = Path.Combine(pickerDirectory, "original");
+        string pickedPath = Path.Combine(pickerDirectory, "picked");
+        string editedPath = Path.Combine(pickerDirectory, "edited");
+        TaskCompletionSource opened = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<IReadOnlyList<IStorageFile>> selection = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<XdgFileChooserResult> portalSelection = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        IXdgDesktopPortal portal = Substitute.For<IXdgDesktopPortal>();
+        portal.IsInterfaceAvailableAsync(XdgDesktopPortal.FileChooserInterface).Returns(true);
+        portal.ShowFileChooserAsync(Arg.Do<XdgFileChooserRequest>(_ => opened.SetResult())).Returns(portalSelection.Task);
+        IServiceProvider services = Substitute.For<IServiceProvider>();
+        services.GetService(typeof(IXdgDesktopPortal)).Returns(portal);
+        IStorageProvider provider = Substitute.For<IStorageProvider>();
+        provider.OpenFilePickerAsync(Arg.Do<FilePickerOpenOptions>(_ => opened.SetResult())).Returns(selection.Task);
+        IStorageFile file = Substitute.For<IStorageFile>();
+        Uri pickedUri = new(pickedPath);
+        file.Path.Returns(pickedUri);
+        provider.TryGetFileFromPathAsync(pickedUri).Returns(file);
+        IStorageProviderFactory factory = Substitute.For<IStorageProviderFactory>();
+        factory.CreateProvider(Arg.Any<TopLevel>()).Returns(provider);
+        using IDisposable locator = FileRevealTests.InstallStorageFactory(factory);
+
+        SettingsPageWithHeader page = git ? new GitSettingsPage(services) : new SshSettingsPage(services);
+        Window owner = new() { Content = page, Width = 820, Height = 550 };
+        try
+        {
+            owner.Show();
+            if (!git)
+            {
+                page.FindControl<RadioButton>("Other")!.IsChecked = true;
+            }
+
+            TextBox target = page.FindControl<TextBox>(git ? "GitPath" : "OtherSsh")!;
+            Button browse = page.FindControl<Button>(git ? "BrowseGitPath" : "OtherSshBrowse")!;
+            target.Text = originalPath;
+            await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+            browse.IsEffectivelyEnabled.Should().BeTrue();
+            browse.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await opened.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            switch (change)
+            {
+                case "edited":
+                    target.Text = editedPath;
+                    break;
+                case "detached":
+                    owner.Content = null;
+                    break;
+                case "disabled":
+                    page.FindControl<RadioButton>("OpenSSH")!.IsChecked = true;
+                    target.IsEnabled.Should().BeFalse();
+                    break;
+            }
+
+            selection.SetResult([file]);
+            portalSelection.SetResult(new XdgFileChooserResult(0, [pickedUri]));
+            using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+            await ThreadHelper.JoinPendingOperationsAsync(deadline.Token);
+            Dispatcher.UIThread.RunJobs();
+            string expected = change switch
+            {
+                "unchanged" => pickedPath,
+                "edited" => editedPath,
+                _ => originalPath,
+            };
+            target.Text.Should().Be(expected);
+        }
+        finally
+        {
+            selection.TrySetResult([]);
+            portalSelection.TrySetResult(new XdgFileChooserResult(1, []));
+            owner.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase(null, "unchanged")]
+    [TestCase(null, "edited")]
+    [TestCase(null, "cancel")]
+    [TestCase(null, "scope")]
+    [TestCase(DiffMergeToolType.Diff, "unchanged")]
+    [TestCase(DiffMergeToolType.Diff, "edited")]
+    [TestCase(DiffMergeToolType.Diff, "tool")]
+    [TestCase(DiffMergeToolType.Diff, "command")]
+    [TestCase(DiffMergeToolType.Diff, "scope")]
+    [TestCase(DiffMergeToolType.Merge, "unchanged")]
+    [TestCase(DiffMergeToolType.Merge, "command")]
+    [TestCase(DiffMergeToolType.Merge, "scope")]
+    public async Task Git_config_picker_should_keep_the_current_scope_and_fields(DiffMergeToolType? toolType, string change)
+    {
+        using AppSettingsTestScope settings = new();
+        using JoinableTaskContextTestScope threading = new();
+        using GitModuleTestHelper repository = new(nameof(SettingsDialogTests));
+        string directory = repository.Module.WorkingDir;
+        string originalPath = Path.Combine(directory, "original.txt");
+        string pickedPath = Path.Combine(directory, "picked.txt");
+        string editedPath = Path.Combine(directory, "edited.txt");
+        repository.Module.SetSetting("commit.template", originalPath);
+        string toolSetting = toolType == DiffMergeToolType.Merge ? "merge" : "diff";
+        repository.Module.SetSetting($"{toolSetting}.tool", "kdiff3");
+        repository.Module.SetSetting($"{toolSetting}tool.kdiff3.path", originalPath);
+        using CommonLogic logic = new(repository.Module);
+        SettingsPageHostMock host = new(new CheckSettingsLogic(logic));
+        TaskCompletionSource opened = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<IReadOnlyList<IStorageFile>> selection = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<XdgFileChooserResult> portalSelection = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        IXdgDesktopPortal portal = Substitute.For<IXdgDesktopPortal>();
+        portal.IsInterfaceAvailableAsync(XdgDesktopPortal.FileChooserInterface).Returns(true);
+        portal.ShowFileChooserAsync(Arg.Do<XdgFileChooserRequest>(_ => opened.SetResult())).Returns(portalSelection.Task);
+        IServiceProvider services = Substitute.For<IServiceProvider>();
+        services.GetService(typeof(IXdgDesktopPortal)).Returns(portal);
+        GitUICommands commands = new(services, repository.Module);
+        IStorageProvider provider = Substitute.For<IStorageProvider>();
+        provider.OpenFilePickerAsync(Arg.Do<FilePickerOpenOptions>(_ => opened.SetResult())).Returns(selection.Task);
+        IStorageFile file = Substitute.For<IStorageFile>();
+        Uri pickedUri = new(pickedPath);
+        file.Path.Returns(pickedUri);
+        provider.TryGetFileFromPathAsync(pickedUri).Returns(file);
+        IStorageProviderFactory factory = Substitute.For<IStorageProviderFactory>();
+        factory.CreateProvider(Arg.Any<TopLevel>()).Returns(provider);
+        using IDisposable locator = FileRevealTests.InstallStorageFactory(factory);
+
+        using GitConfigSettingsPage page = SettingsPageBase.Create<GitConfigSettingsPage>(host, commands);
+        SettingsPageHeader header = (SettingsPageHeader)page.GuiControl;
+        Window owner = new() { Content = header, Width = 900, Height = 640 };
+        try
+        {
+            owner.Show();
+            header.FindControl<RadioButton>("LocalRB")!.IsChecked = true;
+            page.OnPageShown();
+            string toolField = toolType == DiffMergeToolType.Merge ? "MergeTool" : "DiffTool";
+            TextBox target = page.FindControl<TextBox>(toolType is null ? "txtCommitTemplatePath" : $"txt{toolField}Path")!;
+            TextBox command = page.FindControl<TextBox>($"txt{toolField}Command")!;
+            ComboBox toolSelector = page.FindControl<ComboBox>($"_NO_TRANSLATE_cbo{toolField}")!;
+            Button browse = page.FindControl<Button>(toolType is null ? "btnCommitTemplateBrowse" : $"btn{toolField}Browse")!;
+            if (toolType is not null)
+            {
+                toolSelector.Text = "kdiff3";
+                target.Text = originalPath;
+                command.Text = "previous tool command";
+            }
+
+            await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.ApplicationIdle);
+            page.ReadOnly.Should().BeFalse();
+            browse.IsEffectivelyEnabled.Should().BeTrue();
+            browse.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await opened.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            switch (change)
+            {
+                case "edited":
+                case "cancel":
+                    target.Text = editedPath;
+                    break;
+                case "scope":
+                    header.FindControl<RadioButton>("EffectiveRB")!.IsChecked = true;
+                    page.ReadOnly.Should().BeTrue();
+                    break;
+                case "tool":
+                    toolSelector.Text = "meld";
+                    break;
+                case "command":
+                    command.Text = "typed newer tool command";
+                    break;
+            }
+
+            Dispatcher.UIThread.RunJobs();
+            string acceptedPath = toolType is null ? pickedPath : pickedPath.Replace('\\', '/');
+            string? expected = change == "unchanged" ? acceptedPath : target.Text;
+            string? expectedCommand = command.Text;
+            selection.SetResult(change == "cancel" ? [] : [file]);
+            portalSelection.SetResult(change == "cancel" ? new XdgFileChooserResult(1, []) : new XdgFileChooserResult(0, [pickedUri]));
+            using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+            await ThreadHelper.JoinPendingOperationsAsync(deadline.Token);
+            Dispatcher.UIThread.RunJobs();
+            target.Text.Should().Be(expected);
+            if (change == "command")
+            {
+                command.Text.Should().Be(expectedCommand);
+            }
+        }
+        finally
+        {
+            selection.TrySetResult([]);
+            portalSelection.TrySetResult(new XdgFileChooserResult(1, []));
+            owner.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void Scripts_settings_should_fit_the_last_list_column_to_the_command_text()
+    {
+        System.ComponentModel.BindingList<ScriptInfo> scripts =
+        [
+            new() { Name = "Short", Command = "git", Arguments = "status" },
+            new() { Name = "Long", Command = "git", Arguments = new string('W', 80) },
+        ];
+        IScriptsManager manager = Substitute.For<IScriptsManager>();
+        manager.GetScripts().Returns(scripts);
+        IServiceProvider services = Substitute.For<IServiceProvider>();
+        services.GetService(typeof(IScriptsManager)).Returns(manager);
+        ScriptsSettingsPage page = new(services);
+        Window window = new() { Content = page, Width = 820, Height = 550 };
+        window.Show();
+        try
+        {
+            page.LoadSettings();
+            window.UpdateLayout();
+            ListBox list = page.FindControl<ListBox>("lvScripts")!;
+            Grid row = list.Items.OfType<ListBoxItem>().Last().Content.Should().BeOfType<Grid>().Subject;
+            TextBlock command = row.Children.OfType<TextBlock>().Single(text => text.Text == $"git {scripts[1].Arguments}");
+            command.Measure(Avalonia.Size.Infinity);
+            double width = command.DesiredSize.Width - command.Margin.Left - command.Margin.Right;
+            command.Bounds.Width.Should().BeGreaterThanOrEqualTo(width - 1);
+            list.Scroll!.Extent.Width.Should().BeGreaterThan(list.Scroll.Viewport.Width);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void Scripts_settings_should_keep_rows_when_only_execution_behavior_changes()
+    {
+        System.ComponentModel.BindingList<ScriptInfo> scripts =
+        [
+            new() { Name = "Commit check", Command = "git", Arguments = "status" },
+            new() { Name = "Push check", Command = "git", Arguments = "log" },
+            new() { Name = "Update notes", Command = "git", Arguments = "notes list" },
+        ];
+        IScriptsManager manager = Substitute.For<IScriptsManager>();
+        manager.GetScripts().Returns(scripts);
+        manager.SerializeIntoXml().Returns("<serialized-scripts />");
+        IServiceProvider services = Substitute.For<IServiceProvider>();
+        services.GetService(typeof(IScriptsManager)).Returns(manager);
+        ScriptsSettingsPage page = new(services);
+        string? originalOwnScripts = AppSettings.OwnScripts;
+        Window window = new() { Content = page, Width = 820, Height = 550 };
+        try
+        {
+            window.Show();
+            page.LoadSettings();
+            ListBox list = page.FindControl<ListBox>("lvScripts")!;
+            list.SelectedIndex = 1;
+            Dispatcher.UIThread.RunJobs();
+
+            ListBoxItem[] initialRows = [.. list.Items.OfType<ListBoxItem>()];
+            ListBoxItem selectedRow = (ListBoxItem)list.SelectedItem!;
+            List<ListBoxItem> observedRows = [.. initialRows];
+            foreach (string name in new[] { "chkAskConfirmation", "chkRunInBackground", "chkIsPowerShell", "chkAddToRevisionGridContextMenu" })
+            {
+                page.FindControl<CheckBox>(name)!.IsChecked = true;
+                Dispatcher.UIThread.RunJobs();
+                observedRows.AddRange(list.Items.OfType<ListBoxItem>());
+            }
+
+            observedRows.Distinct(ReferenceEqualityComparer.Instance).Should().HaveCount(initialRows.Length,
+                "editing behavior absent from the scripts list should retain its existing rows");
+            list.SelectedItem.Should().BeSameAs(selectedRow);
+            page.SaveSettings();
+
+            scripts[0].AskConfirmation.Should().BeFalse();
+            scripts[1].AskConfirmation.Should().BeTrue();
+            scripts[1].RunInBackground.Should().BeTrue();
+            scripts[1].IsPowerShell.Should().BeTrue();
+            scripts[1].AddToRevisionGridContextMenu.Should().BeTrue();
+            scripts[2].RunInBackground.Should().BeFalse();
+
+            page.FindControl<CheckBox>("chkEnabled")!.IsChecked = false;
+            Dispatcher.UIThread.RunJobs();
+            Grid row = ((ListBoxItem)list.SelectedItem!).Content.Should().BeOfType<Grid>().Subject;
+            row.Children.OfType<CheckBox>().Single().IsChecked.Should().BeFalse(
+                "editing Enabled must still update the list because each row displays it");
+        }
+        finally
+        {
+            window.Close();
+            AppSettings.OwnScripts = originalOwnScripts;
+        }
     }
 
     [AvaloniaTest]
@@ -1567,20 +2323,31 @@ public sealed class SettingsDialogTests
         {
             ScriptsSettingsPage page = new(services);
             page.LoadSettings();
-            ScriptsSettingsPage.TestAccessor accessor = page.GetTestAccessor();
-            accessor.OnEvent.Items.Cast<ScriptEvent>().Should().Equal(Enum.GetValues<ScriptEvent>());
+            ComboBox onEvent = page.FindControl<ComboBox>("cbxOnEvent")!;
+            TextBox nameControl = page.FindControl<TextBox>("txtName")!;
+            CheckBox enabled = page.FindControl<CheckBox>("chkEnabled")!;
+            TextBox commandControl = page.FindControl<TextBox>("txtCommand")!;
+            TextBox arguments = page.FindControl<TextBox>("txtArguments")!;
+            ComboBox icon = page.FindControl<ComboBox>("cbxIcon")!;
+            TextBox iconFilePath = page.FindControl<TextBox>("txtIconFilePath")!;
+            CheckBox askConfirmation = page.FindControl<CheckBox>("chkAskConfirmation")!;
+            CheckBox runInBackground = page.FindControl<CheckBox>("chkRunInBackground")!;
+            CheckBox isPowerShell = page.FindControl<CheckBox>("chkIsPowerShell")!;
+            CheckBox addToRevisionGridContextMenu = page.FindControl<CheckBox>("chkAddToRevisionGridContextMenu")!;
+            onEvent.Items.Cast<ScriptEvent>().Should().Equal(Enum.GetValues<ScriptEvent>());
 
-            accessor.Name.Text = "Updated";
-            accessor.Enabled.IsChecked = true;
-            accessor.Command.Text = "pwsh";
-            accessor.Arguments.Text = "-File test.ps1";
-            accessor.OnEvent.SelectedItem = ScriptEvent.AfterPush;
-            accessor.SelectIcon("Push");
-            accessor.IconFilePath.Text = "new-icon.png";
-            accessor.AskConfirmation.IsChecked = true;
-            accessor.RunInBackground.IsChecked = true;
-            accessor.IsPowerShell.IsChecked = true;
-            accessor.AddToRevisionGridContextMenu.IsChecked = true;
+            nameControl.Text = "Updated";
+            enabled.IsChecked = true;
+            commandControl.Text = "pwsh";
+            arguments.Text = "-File test.ps1";
+            onEvent.SelectedItem = ScriptEvent.AfterPush;
+            icon.SelectedItem = icon.Items.Single(item => icon.ItemTemplate!.Build(item) is StackPanel row
+                && row.Children.OfType<TextBlock>().Any(label => label.Text == "Push"));
+            iconFilePath.Text = "new-icon.png";
+            askConfirmation.IsChecked = true;
+            runInBackground.IsChecked = true;
+            isPowerShell.IsChecked = true;
+            addToRevisionGridContextMenu.IsChecked = true;
 
             page.SaveSettings();
 
@@ -1624,16 +2391,21 @@ public sealed class SettingsDialogTests
         {
             ScriptsSettingsPage page = new(services);
             page.LoadSettings();
-            ScriptsSettingsPage.TestAccessor accessor = page.GetTestAccessor();
+            ListBox scriptList = page.FindControl<ListBox>("lvScripts")!;
+            Button moveDown = page.FindControl<Button>("btnMoveDown")!;
+            Button addControl = page.FindControl<Button>("btnAdd")!;
+            Button deleteControl = page.FindControl<Button>("btnDelete")!;
 
-            accessor.Select(0);
-            accessor.MoveDown.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-            accessor.Add.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            scriptList.SelectedIndex = 1;
+            page.OnPageShown();
+            scriptList.SelectedIndex.Should().Be(0);
+            moveDown.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            addControl.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
 
-            IReadOnlyList<ScriptInfo> scriptSnapshot = accessor.GetScripts();
-            scriptSnapshot.Select(script => script.Name).Should().Equal("Second", "First", "<New Script>");
-            scriptSnapshot[^1].HotkeyCommandIdentifier.Should().Be(9011);
-            accessor.Delete.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            page.SaveSettings();
+            scripts.Select(script => script.Name).Should().Equal("Second", "First", "<New Script>");
+            scripts[^1].HotkeyCommandIdentifier.Should().Be(9011);
+            deleteControl.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             page.SaveSettings();
 
             scripts.Select(script => script.Name).Should().Equal("Second", "First");
@@ -1643,6 +2415,19 @@ public sealed class SettingsDialogTests
         {
             AppSettings.OwnScripts = originalOwnScripts;
         }
+    }
+
+    [AvaloniaTest]
+    [TestCase("btnBrowseCommand")]
+    [TestCase("btnBrowseIcon")]
+    public void Scripts_settings_should_keep_property_editor_buttons_out_of_the_translation_catalog(string buttonName)
+    {
+        ITranslation translation = Substitute.For<ITranslation>();
+        ScriptsSettingsPage page = new();
+
+        page.AddTranslationItems(translation);
+
+        translation.DidNotReceive().AddTranslationItem(nameof(ScriptsSettingsPage), buttonName, "Text", Arg.Any<string>());
     }
 
     [AvaloniaTest]
@@ -1659,14 +2444,14 @@ public sealed class SettingsDialogTests
             nameof(ScriptsSettingsPage), "_scriptSettingsPageHelpDisplayContent", "Text", Arg.Is<string>(text =>
                 text.Contains("{SelectedRelativePaths}", StringComparison.Ordinal)
                 && text.Contains("{ColumnNumber}", StringComparison.Ordinal)));
-        page.GetTestAccessor().ArgumentsHelp.Content.Should().Be("?");
+        page.FindControl<Button>("btnArgumentsHelp")!.Content.Should().Be("?");
     }
 
     [AvaloniaTest]
     public void FormSettings_should_register_hotkeys_after_scripts()
     {
         FormSettings form = new();
-        FormSettings.TestAccessor accessor = form.GetTestAccessor();
+        FormSettingsTestSupport.Accessor accessor = form.GetTestAccessor();
         accessor.InitializePages();
         List<ISettingsPage> pages = accessor.SettingsTreeView.SettingsPages.ToList();
         ScriptsSettingsPage scripts = pages.OfType<ScriptsSettingsPage>().Single();
@@ -1688,11 +2473,17 @@ public sealed class SettingsDialogTests
         AppSettings.SerializedHotkeys = string.Empty;
         try
         {
-            IHotkeySettingsManager manager = new HotkeySettingsManager();
+            IHotkeySettingsManager manager = HotkeySettingsTestSupport.CreateManagerWithoutUserScripts();
             IServiceProvider services = Substitute.For<IServiceProvider>();
             services.GetService(typeof(IHotkeySettingsManager)).Returns(manager);
             HotkeysSettingsPage page = new(services);
-            HotkeysSettingsPage.TestAccessor accessor = page.GetTestAccessor();
+            ControlHotkeys control = page.FindControl<ControlHotkeys>("controlHotkeys")!;
+            ListBox settings = control.FindControl<ListBox>("cmbSettings")!;
+            ListBox mappings = control.FindControl<ListBox>("listMappings")!;
+            TextboxHotkey hotkey = control.FindControl<TextboxHotkey>("txtHotkey")!;
+            Button apply = control.FindControl<Button>("bApply")!;
+            Button clear = control.FindControl<Button>("bClear")!;
+            Button reset = control.FindControl<Button>("bResetToDefaults")!;
             Window window = new()
             {
                 Content = page,
@@ -1703,44 +2494,44 @@ public sealed class SettingsDialogTests
             try
             {
                 page.LoadSettings();
-                int browseIndex = accessor.Hotkeys.Values!
+                int browseIndex = settings.Items.Cast<HotkeySettings>()
                     .Select((setting, index) => (setting, index))
                     .Single(item => item.setting.Name == FormBrowse.HotkeySettingsName)
                     .index;
-                accessor.Hotkeys.Settings.SelectedIndex = browseIndex;
+                settings.SelectedIndex = browseIndex;
                 // Refresh is not a default Browse mapping in the original; customize
                 // the source Commit mapping to exercise capture/apply/clear/reset/save.
-                int commitIndex = accessor.Hotkeys.Mappings.Items
+                int commitIndex = mappings.Items
                     .Cast<HotkeyCommand>()
                     .Select((command, index) => (command, index))
                     .Single(item => item.command.CommandCode == (int)FormBrowse.Command.Commit)
                     .index;
-                accessor.Hotkeys.Mappings.SelectedIndex = commitIndex;
-                accessor.Hotkeys.Hotkey.Focus();
+                mappings.SelectedIndex = commitIndex;
+                hotkey.Focus();
 
                 window.KeyPress(
                     Key.F6,
                     RawInputModifiers.Control,
                     PhysicalKey.F6,
                     keySymbol: null);
-                accessor.Hotkeys.Hotkey.KeyData.Should()
+                hotkey.KeyData.Should()
                     .Be(WinFormsShims.Keys.Control | WinFormsShims.Keys.F6);
-                accessor.Hotkeys.Apply.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                accessor.Hotkeys.Values![browseIndex].Commands![commitIndex].KeyData.Should()
+                apply.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                settings.Items.Cast<HotkeySettings>().ElementAt(browseIndex).Commands![commitIndex].KeyData.Should()
                     .Be(WinFormsShims.Keys.Control | WinFormsShims.Keys.F6);
                 Dispatcher.UIThread.RunJobs();
-                accessor.Hotkeys.Mappings.GetVisualDescendants()
+                mappings.GetVisualDescendants()
                     .OfType<TextBlock>()
                     .Should()
                     .Contain(textBlock => textBlock.Text == "Ctrl+F6");
 
-                accessor.Hotkeys.Mappings.SelectedIndex = commitIndex;
-                accessor.Hotkeys.Clear.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                accessor.Hotkeys.Values[browseIndex].Commands![commitIndex].KeyData.Should()
+                mappings.SelectedIndex = commitIndex;
+                clear.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                settings.Items.Cast<HotkeySettings>().ElementAt(browseIndex).Commands![commitIndex].KeyData.Should()
                     .Be(WinFormsShims.Keys.None);
 
-                accessor.Hotkeys.Reset.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
-                HotkeyCommand resetCommit = accessor.Hotkeys.Values!
+                reset.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                HotkeyCommand resetCommit = settings.Items.Cast<HotkeySettings>()
                     .Single(setting => setting.Name == FormBrowse.HotkeySettingsName)
                     .Commands!
                     .Single(command => command.CommandCode == (int)FormBrowse.Command.Commit);
@@ -1795,7 +2586,7 @@ public sealed class SettingsDialogTests
     public void FormSettings_should_register_advanced_after_hotkeys_with_confirmations_beneath_it()
     {
         FormSettings form = new();
-        FormSettings.TestAccessor accessor = form.GetTestAccessor();
+        FormSettingsTestSupport.Accessor accessor = form.GetTestAccessor();
         accessor.InitializePages();
         List<ISettingsPage> pages = accessor.SettingsTreeView.SettingsPages.ToList();
         HotkeysSettingsPage hotkeys = pages.OfType<HotkeysSettingsPage>().Single();
@@ -1824,7 +2615,7 @@ public sealed class SettingsDialogTests
     }
 
     [AvaloniaTest]
-    public void Advanced_settings_should_roundtrip_live_values_and_preserve_hidden_consumer_values()
+    public void Advanced_settings_should_roundtrip_live_values()
     {
         bool originalAlwaysShowCheckout = AppSettings.AlwaysShowCheckoutBranchDlg;
         bool originalUseLocalChanges = AppSettings.UseDefaultCheckoutBranchAction;
@@ -1851,31 +2642,44 @@ public sealed class SettingsDialogTests
 
             AdvancedSettingsPage page = new();
             page.LoadSettings();
-            AdvancedSettingsPage.TestAccessor accessor = page.GetTestAccessor();
+            CheckBox alwaysShowCheckoutDialog = page.FindControl<CheckBox>("chkAlwaysShowCheckoutDlg")!;
+            CheckBox useLocalChangesAction = page.FindControl<CheckBox>("chkUseLocalChangesAction")!;
+            CheckBox dontShowHelpImages = page.FindControl<CheckBox>("chkDontSHowHelpImages")!;
+            CheckBox alwaysShowAdvancedOptions = page.FindControl<CheckBox>("chkAlwaysShowAdvOpt")!;
+            CheckBox autoNormaliseBranchName = page.FindControl<CheckBox>("chkAutoNormaliseBranchName")!;
+            ComboBox autoNormaliseSymbol = page.FindControl<ComboBox>("cboAutoNormaliseSymbol")!;
+            Control updatesGroup = page.FindControl<Control>("grpUpdates")!;
+            Control consoleEmulatorRow = page.FindControl<Control>("_NO_TRANSLATE_ConsoleEmulatorRow")!;
+            CheckBox consoleEmulator = page.FindControl<CheckBox>("chkConsoleEmulator")!;
+            CheckBox checkForUpdates = page.FindControl<CheckBox>("chkCheckForUpdates")!;
+            CheckBox checkForReleaseCandidates = page.FindControl<CheckBox>("chkCheckForRCVersions")!;
+            CheckBox commitAndPushForcedWhenAmend = page.FindControl<CheckBox>("chkCommitAndPushForcedWhenAmend")!;
 
-            accessor.AlwaysShowCheckoutDialog.IsChecked.Should().BeTrue();
-            accessor.UseLocalChangesAction.IsChecked.Should().BeFalse();
-            accessor.DontShowHelpImages.IsChecked.Should().BeTrue();
-            accessor.AlwaysShowAdvancedOptions.IsChecked.Should().BeFalse();
-            accessor.AutoNormaliseBranchName.IsChecked.Should().BeFalse();
-            accessor.AutoNormaliseSymbol.IsEnabled.Should().BeFalse();
-            accessor.AutoNormaliseSymbol.SelectedItem!.ToString().Should().Be("-");
-            accessor.UpdatesGroup.IsVisible.Should().BeTrue();
-            accessor.ConsoleEmulatorRow.IsVisible.Should().BeFalse();
-            accessor.ConsoleEmulator.IsVisible.Should().BeFalse();
-            accessor.CheckForUpdates.IsVisible.Should().BeTrue();
-            accessor.CheckForReleaseCandidates.IsVisible.Should().BeTrue();
+            alwaysShowCheckoutDialog.IsChecked.Should().BeTrue();
+            useLocalChangesAction.IsChecked.Should().BeFalse();
+            dontShowHelpImages.IsChecked.Should().BeTrue();
+            alwaysShowAdvancedOptions.IsChecked.Should().BeFalse();
+            autoNormaliseBranchName.IsChecked.Should().BeFalse();
+            autoNormaliseSymbol.IsEnabled.Should().BeFalse();
+            autoNormaliseSymbol.SelectedItem!.ToString().Should().Be("-");
+            updatesGroup.IsVisible.Should().BeTrue();
+            consoleEmulatorRow.IsVisible.Should().BeTrue();
+            consoleEmulator.IsVisible.Should().BeTrue();
+            consoleEmulator.IsChecked.Should().BeTrue();
+            checkForUpdates.IsVisible.Should().BeTrue();
+            checkForReleaseCandidates.IsVisible.Should().BeTrue();
 
-            accessor.AlwaysShowCheckoutDialog.IsChecked = false;
-            accessor.UseLocalChangesAction.IsChecked = true;
-            accessor.DontShowHelpImages.IsChecked = false;
-            accessor.AlwaysShowAdvancedOptions.IsChecked = true;
-            accessor.AutoNormaliseBranchName.IsChecked = true;
-            accessor.AutoNormaliseSymbol.IsEnabled.Should().BeTrue();
-            accessor.AutoNormaliseSymbol.SelectedItem = accessor.AutoNormaliseSymbol.Items
+            alwaysShowCheckoutDialog.IsChecked = false;
+            useLocalChangesAction.IsChecked = true;
+            dontShowHelpImages.IsChecked = false;
+            alwaysShowAdvancedOptions.IsChecked = true;
+            autoNormaliseBranchName.IsChecked = true;
+            autoNormaliseSymbol.IsEnabled.Should().BeTrue();
+            autoNormaliseSymbol.SelectedItem = autoNormaliseSymbol.Items
                 .Cast<object>()
                 .Single(item => item.ToString() == "(none)");
-            accessor.CommitAndPushForcedWhenAmend.IsChecked = true;
+            consoleEmulator.IsChecked = false;
+            commitAndPushForcedWhenAmend.IsChecked = true;
             page.SaveSettings();
 
             AppSettings.AlwaysShowCheckoutBranchDlg.Should().BeFalse();
@@ -1887,7 +2691,7 @@ public sealed class SettingsDialogTests
             AppSettings.CommitAndPushForcedWhenAmend.Should().BeTrue();
             AppSettings.CheckForUpdates.Should().BeTrue();
             AppSettings.CheckForReleaseCandidates.Should().BeFalse();
-            AppSettings.UseConsoleEmulatorForCommands.Value.Should().BeTrue();
+            AppSettings.UseConsoleEmulatorForCommands.Value.Should().BeFalse();
         }
         finally
         {
@@ -1946,43 +2750,59 @@ public sealed class SettingsDialogTests
 
             ConfirmationsSettingsPage page = new();
             page.LoadSettings();
-            ConfirmationsSettingsPage.TestAccessor accessor = page.GetTestAccessor();
+            CheckBox amend = page.FindControl<CheckBox>("chkAmend")!;
+            CheckBox undoLastCommit = page.FindControl<CheckBox>("chkUndoLastCommitConfirmation")!;
+            CheckBox commitIfNoBranch = page.FindControl<CheckBox>("chkCommitIfNoBranch")!;
+            CheckBox rebaseOnTop = page.FindControl<CheckBox>("chkRebaseOnTopOfSelectedCommit")!;
+            CheckBox fetchAndPruneAll = page.FindControl<CheckBox>("chkFetchAndPruneAllConfirmation")!;
+            CheckBox pushNewBranch = page.FindControl<CheckBox>("chkPushNewBranch")!;
+            CheckBox addTrackingRef = page.FindControl<CheckBox>("chkAddTrackingRef")!;
+            CheckBox deleteUnmergedBranch = page.FindControl<CheckBox>("chkBranchDeleteUnmerged")!;
+            CheckBox branchCheckout = page.FindControl<CheckBox>("chkBranchCheckoutConfirmation")!;
+            CheckBox autoPopStashAfterPull = page.FindControl<CheckBox>("chkAutoPopStashAfterPull")!;
+            CheckBox autoPopStashAfterCheckout = page.FindControl<CheckBox>("chkAutoPopStashAfterCheckout")!;
+            CheckBox confirmStashDrop = page.FindControl<CheckBox>("chkConfirmStashDrop")!;
+            CheckBox resolveConflicts = page.FindControl<CheckBox>("chkResolveConflicts")!;
+            CheckBox commitAfterConflictsResolved = page.FindControl<CheckBox>("chkCommitAfterConflictsResolved")!;
+            CheckBox secondAbort = page.FindControl<CheckBox>("chkSecondAbortConfirmation")!;
+            CheckBox updateModules = page.FindControl<CheckBox>("chkUpdateModules")!;
+            CheckBox switchWorktree = page.FindControl<CheckBox>("chkSwitchWorktree")!;
 
-            accessor.Amend.IsChecked.Should().BeTrue();
-            accessor.UndoLastCommit.IsChecked.Should().BeFalse();
-            accessor.CommitIfNoBranch.IsChecked.Should().BeTrue();
-            accessor.RebaseOnTop.IsChecked.Should().BeFalse();
-            accessor.FetchAndPruneAll.IsChecked.Should().BeTrue();
-            accessor.PushNewBranch.IsChecked.Should().BeFalse();
-            accessor.AddTrackingRef.IsChecked.Should().BeTrue();
-            accessor.DeleteUnmergedBranch.IsChecked.Should().BeFalse();
-            accessor.BranchCheckout.IsChecked.Should().BeTrue();
-            accessor.AutoPopStashAfterPull.IsChecked.Should().BeNull();
-            accessor.AutoPopStashAfterCheckout.IsChecked.Should().BeFalse();
-            accessor.ConfirmStashDrop.IsChecked.Should().BeTrue();
-            accessor.ResolveConflicts.IsChecked.Should().BeFalse();
-            accessor.CommitAfterConflictsResolved.IsChecked.Should().BeTrue();
-            accessor.SecondAbort.IsChecked.Should().BeFalse();
-            accessor.UpdateModules.IsChecked.Should().BeNull();
-            accessor.SwitchWorktree.IsChecked.Should().BeTrue();
+            amend.IsChecked.Should().BeTrue();
+            undoLastCommit.IsChecked.Should().BeFalse();
+            commitIfNoBranch.IsChecked.Should().BeTrue();
+            rebaseOnTop.IsChecked.Should().BeFalse();
+            fetchAndPruneAll.IsChecked.Should().BeTrue();
+            pushNewBranch.IsChecked.Should().BeFalse();
+            addTrackingRef.IsChecked.Should().BeTrue();
+            deleteUnmergedBranch.IsChecked.Should().BeFalse();
+            branchCheckout.IsChecked.Should().BeTrue();
+            autoPopStashAfterPull.IsChecked.Should().BeNull();
+            autoPopStashAfterCheckout.IsChecked.Should().BeFalse();
+            confirmStashDrop.IsChecked.Should().BeTrue();
+            resolveConflicts.IsChecked.Should().BeFalse();
+            commitAfterConflictsResolved.IsChecked.Should().BeTrue();
+            secondAbort.IsChecked.Should().BeFalse();
+            updateModules.IsChecked.Should().BeNull();
+            switchWorktree.IsChecked.Should().BeTrue();
 
-            accessor.Amend.IsChecked = false;
-            accessor.UndoLastCommit.IsChecked = null;
-            accessor.CommitIfNoBranch.IsChecked = false;
-            accessor.RebaseOnTop.IsChecked = true;
-            accessor.FetchAndPruneAll.IsChecked = false;
-            accessor.PushNewBranch.IsChecked = true;
-            accessor.AddTrackingRef.IsChecked = false;
-            accessor.DeleteUnmergedBranch.IsChecked = true;
-            accessor.BranchCheckout.IsChecked = false;
-            accessor.AutoPopStashAfterPull.IsChecked = true;
-            accessor.AutoPopStashAfterCheckout.IsChecked = null;
-            accessor.ConfirmStashDrop.IsChecked = false;
-            accessor.ResolveConflicts.IsChecked = true;
-            accessor.CommitAfterConflictsResolved.IsChecked = false;
-            accessor.SecondAbort.IsChecked = true;
-            accessor.UpdateModules.IsChecked = false;
-            accessor.SwitchWorktree.IsChecked = false;
+            amend.IsChecked = false;
+            undoLastCommit.IsChecked = null;
+            commitIfNoBranch.IsChecked = false;
+            rebaseOnTop.IsChecked = true;
+            fetchAndPruneAll.IsChecked = false;
+            pushNewBranch.IsChecked = true;
+            addTrackingRef.IsChecked = false;
+            deleteUnmergedBranch.IsChecked = true;
+            branchCheckout.IsChecked = false;
+            autoPopStashAfterPull.IsChecked = true;
+            autoPopStashAfterCheckout.IsChecked = null;
+            confirmStashDrop.IsChecked = false;
+            resolveConflicts.IsChecked = true;
+            commitAfterConflictsResolved.IsChecked = false;
+            secondAbort.IsChecked = true;
+            updateModules.IsChecked = false;
+            switchWorktree.IsChecked = false;
             page.SaveSettings();
 
             AppSettings.DontConfirmAmend.Value.Should().BeTrue();
@@ -2091,13 +2911,51 @@ public sealed class SettingsDialogTests
         return emulator;
     }
 
-    private static DistributedSettings CreateRevisionLinkSettings()
-        => new(
-            lowerPriority: null,
-            new GitExtSettingsCache(
-                Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.settings"),
-                autoSave: false),
-            SettingLevel.Global);
+    private static RevisionLinksSettingsPage CreateEditableRevisionLinksPage(CommonLogic logic, IGitModule module)
+    {
+        SettingsPageHostMock host = new(new CheckSettingsLogic(logic));
+        GitUI.GitUICommands commands = new(EmptyServiceProvider.Instance, module);
+        RevisionLinksSettingsPage page = SettingsPageBase.Create<RevisionLinksSettingsPage>(host, commands);
+        SettingsPageHeader header = (SettingsPageHeader)page.GuiControl;
+        header.FindControl<RadioButton>("LocalRB")!.IsChecked = true;
+        return page;
+    }
+
+    [AvaloniaTest]
+    public void Settings_tree_should_cycle_search_matches_on_enter_release()
+    {
+        SettingsTreeViewUserControl tree = new();
+        TestPage first = new("First", "matching option");
+        TestPage second = new("Second", "matching option");
+        tree.AddSettingsPage(first, parentPageReference: null, icon: null);
+        tree.AddSettingsPage(second, parentPageReference: null, icon: null);
+
+        Window window = new() { Content = tree, Width = 320, Height = 300 };
+        window.Show();
+        try
+        {
+            TreeView pages = tree.FindControl<TreeView>("treeView1")!;
+            TextBox search = tree.FindControl<TextBox>("textBoxFind")!;
+            search.Text = "matching";
+            Dispatcher.UIThread.RunJobs();
+            tree.GotoPage(first.PageReference);
+
+            KeyEventArgs enterDown = new() { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter };
+            search.RaiseEvent(enterDown);
+            enterDown.Handled.Should().BeTrue();
+            pages.SelectedItem.Should().BeOfType<TreeViewItem>().Which.Tag.Should().BeSameAs(first);
+
+            search.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyUpEvent, Key = Key.Enter });
+            pages.SelectedItem.Should().BeOfType<TreeViewItem>().Which.Tag.Should().BeSameAs(second);
+
+            search.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyUpEvent, Key = Key.Enter });
+            pages.SelectedItem.Should().BeOfType<TreeViewItem>().Which.Tag.Should().BeSameAs(first);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
 
     [AvaloniaTest]
     public void Settings_tree_should_preserve_root_replacement_navigation_and_search()

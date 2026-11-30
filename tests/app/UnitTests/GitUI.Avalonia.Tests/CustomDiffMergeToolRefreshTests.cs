@@ -69,9 +69,7 @@ public sealed class CustomDiffMergeToolRefreshTests
                 try
                 {
                     // Exercise the real cancellation boundary without persisting window settings.
-                    MethodInfo closed = typeof(FormBrowse).GetMethod("OnFormClosed", BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.DeclaredOnly)
-                        ?? throw new AssertionException("The Browse close handler must exist.");
-                    closed.Invoke(_browse, [EventArgs.Empty]);
+                    ((IDisposable)_browse).Dispose();
                 }
                 catch (Exception exception)
                 {
@@ -119,6 +117,7 @@ public sealed class CustomDiffMergeToolRefreshTests
         }
         finally
         {
+            _browse = null;
             try
             {
                 using CancellationTokenSource cancellation = new(TimeSpan.FromSeconds(20));
@@ -132,12 +131,6 @@ public sealed class CustomDiffMergeToolRefreshTests
             }
             finally
             {
-                if (_browse is not null)
-                {
-                    ((IDisposable)_browse).Dispose();
-                    _browse = null;
-                }
-
                 ToolsField.SetValue(CustomDiffMergeToolCache.DiffToolCache, _previousDiffTools);
                 ToolsField.SetValue(CustomDiffMergeToolCache.MergeToolCache, _previousMergeTools);
                 AppSettings.SetString("difftools.showavailable", _showAvailableDiffTools!);
@@ -160,7 +153,7 @@ public sealed class CustomDiffMergeToolRefreshTests
         using CancellationTokenSource cancellation = new();
         await cancellation.CancelAsync();
         CustomDiffMergeToolProvider provider = new();
-        Func<Task> load = () => provider.GetTestAccessor().LoadCustomDiffMergeToolsAsync(
+        Func<Task> load = () => provider.AwaitMenuUpdateAsync(
             module, menus, isDiff: true, cancellationToken: cancellation.Token);
 
         await load.Should().ThrowAsync<OperationCanceledException>();
@@ -180,7 +173,7 @@ public sealed class CustomDiffMergeToolRefreshTests
         using ManualResetEventSlim queued = new();
         Task retired = Task.Run(async () =>
         {
-            Task load = provider.GetTestAccessor().LoadCustomDiffMergeToolsAsync(
+            Task load = provider.AwaitMenuUpdateAsync(
                 oldModule, menus, isDiff: true, cancellationToken: retiredCancellation.Token);
             // A warm-cache call queues its UI mutation before returning the incomplete task.
             queued.Set();
@@ -195,7 +188,7 @@ public sealed class CustomDiffMergeToolRefreshTests
             await retiredCancellation.CancelAsync();
             await CustomDiffMergeToolCache.DiffToolCache.ClearAsync();
             IGitModule currentModule = CreateModule(NewDefaultTool, NewOtherTool);
-            current = provider.GetTestAccessor().LoadCustomDiffMergeToolsAsync(currentModule, menus, isDiff: true);
+            current = provider.AwaitMenuUpdateAsync(currentModule, menus, isDiff: true);
             try
             {
                 await retired;
@@ -247,7 +240,7 @@ public sealed class CustomDiffMergeToolRefreshTests
         ConfigureTools(module, NewDefaultTool, NewOtherTool);
         MethodInfo settingsChanged = typeof(FormBrowse).GetMethod("HandleSettingsChanged", BindingFlags.Instance | BindingFlags.NonPublic)
             ?? throw new AssertionException("The source-shaped settings handler must exist.");
-        settingsChanged.Invoke(_browse, [AppSettings.Translation, AppSettings.CommitInfoPosition]);
+        settingsChanged.Invoke(_browse, [AppSettings.Translation, AppSettings.CommitInfoPosition.Value]);
         await _browse.JoinLoadOperationsForTestAsync(cancellation.Token);
         cancellation.Token.ThrowIfCancellationRequested();
         ToolsField.GetValue(CustomDiffMergeToolCache.MergeToolCache).Should().BeNull("settings invalidate the independent merge-tool cache too");

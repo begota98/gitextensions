@@ -72,6 +72,9 @@ public sealed class PortalShellTests
     public async Task Linux_open_file_picker_should_materialize_portal_selection()
     {
         IStorageProvider storageProvider = Substitute.For<IStorageProvider>();
+        IStorageFolder directory = Substitute.For<IStorageFolder>();
+        string currentDirectory = Environment.CurrentDirectory;
+        directory.Path.Returns(new Uri(currentDirectory));
         IStorageFile file = Substitute.For<IStorageFile>();
         storageProvider.TryGetFileFromPathAsync("/tmp/selected.txt").Returns(file);
         IXdgDesktopPortal portal = Substitute.For<IXdgDesktopPortal>();
@@ -84,6 +87,7 @@ public sealed class PortalShellTests
             {
                 AllowMultiple = true,
                 FileTypeFilter = [new FilePickerFileType("Text") { Patterns = ["*.txt"] }],
+                SuggestedStartLocation = directory,
                 Title = "Choose a file",
             },
             portal,
@@ -95,6 +99,7 @@ public sealed class PortalShellTests
             && request.Multiple
             && !request.Directory
             && !request.Save
+            && request.CurrentFolder == currentDirectory
             && request.Filters.Single().Patterns.SequenceEqual(new[] { "*.txt" })));
     }
 
@@ -114,6 +119,30 @@ public sealed class PortalShellTests
 
         folders.Should().BeEmpty();
         await storageProvider.DidNotReceiveWithAnyArgs().TryGetFolderFromPathAsync(default!);
+    }
+
+    [Test]
+    public async Task Linux_save_picker_should_forward_the_source_folder_when_the_user_cancels()
+    {
+        IStorageProvider storage = Substitute.For<IStorageProvider>();
+        IStorageFolder folder = Substitute.For<IStorageFolder>();
+        string sourceDirectory = Path.GetFullPath(Path.GetTempPath());
+        folder.Path.Returns(new Uri(sourceDirectory));
+        IXdgDesktopPortal portal = Substitute.For<IXdgDesktopPortal>();
+        portal.ShowFileChooserAsync(Arg.Any<XdgFileChooserRequest>()).Returns(new XdgFileChooserResult(1, []));
+        FilePickerSaveOptions options = new()
+        {
+            SuggestedStartLocation = folder,
+            SuggestedFileName = "recovered.txt",
+        };
+
+        IStorageFile? result = await PortalPickerGuard.SaveFilePickerAsync(storage, options, portal, () => true);
+
+        result.Should().BeNull();
+        await portal.Received(1).ShowFileChooserAsync(Arg.Is<XdgFileChooserRequest>(request => request.Save
+            && request.CurrentFolder == sourceDirectory
+            && request.SuggestedFileName == "recovered.txt"));
+        await storage.DidNotReceiveWithAnyArgs().TryGetFileFromPathAsync(default!);
     }
 
     [Test]
