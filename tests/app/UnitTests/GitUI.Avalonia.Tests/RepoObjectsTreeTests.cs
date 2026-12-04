@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using System.Reflection;
 using Avalonia;
+using Avalonia.Automation.Peers;
 using Avalonia.Controls;
 using Avalonia.Controls.Presenters;
 using Avalonia.Controls.Primitives;
@@ -23,6 +24,7 @@ using GitExtensions.Extensibility.Translations;
 using GitExtensions.ParityCapture;
 using GitUI;
 using GitUI.CommandsDialogs;
+using GitUI.Compat;
 using GitUI.LeftPanel;
 using GitUI.LeftPanel.Interfaces;
 using GitUI.UserControls.RevisionGrid;
@@ -63,6 +65,23 @@ public sealed class RepoObjectsTreeTests
             ThreadHelper.JoinableTaskContext = _previousContext!;
             _context.Dispose();
         }
+    }
+
+    [AvaloniaTest]
+    public void Repository_tree_item_accessible_name_should_follow_header_replacement_and_live_caption_changes()
+    {
+        NativeTreeViewItem item = new() { Header = RepoObjectsTree.CreateHeader("Branches", icon: null) };
+        AutomationPeer peer = ControlAutomationPeer.CreatePeerForElement(item)!;
+
+        peer.GetName().Should().Be("Branches");
+
+        item.SetText("Local branches");
+
+        peer.GetName().Should().Be("Local branches");
+
+        item.Header = RepoObjectsTree.CreateHeader("Tags", icon: null);
+
+        peer.GetName().Should().Be("Tags");
     }
 
     [AvaloniaTest]
@@ -234,7 +253,7 @@ public sealed class RepoObjectsTreeTests
         using TranslationTestScope translation = new("");
         SettingsSnapshot settings = SettingsSnapshot.Capture();
         settings.EnableAllTrees();
-        AppSettings.RepoObjectsTreeShowTags = false;
+        AppSettings.RepoObjectsTreeShowTags.Value = false;
         using RepoObjectsTree control = new();
         Window window = new() { Content = control };
         try
@@ -1157,7 +1176,7 @@ public sealed class RepoObjectsTreeTests
 
             control.tsbShowTags.IsChecked = false;
             Click(control.tsbShowTags);
-            AppSettings.RepoObjectsTreeShowTags.Should().BeFalse();
+            AppSettings.RepoObjectsTreeShowTags.Value.Should().BeFalse();
             accessor.TreeView.Items.Cast<TreeViewItem>().Select(HeaderText).Should().NotContain(text => text.StartsWith("Tags", StringComparison.Ordinal));
 
             control.tsbShowTags.IsChecked = true;
@@ -1171,17 +1190,17 @@ public sealed class RepoObjectsTreeTests
             int previousTagIndex = AppSettings.RepoObjectsTreeTagsIndex;
             int previousWorktreeIndex = AppSettings.RepoObjectsTreeWorktreesIndex;
             Click(moveUp);
-            AppSettings.RepoObjectsTreeTagsIndex.Should().Be(previousWorktreeIndex);
-            AppSettings.RepoObjectsTreeWorktreesIndex.Should().Be(previousTagIndex);
+            AppSettings.RepoObjectsTreeTagsIndex.Value.Should().Be(previousWorktreeIndex);
+            AppSettings.RepoObjectsTreeWorktreesIndex.Value.Should().Be(previousTagIndex);
 
             control.tsbShowSubmodules.IsChecked = false;
             Click(control.tsbShowSubmodules);
-            AppSettings.RepoObjectsTreeShowSubmodules.Should().BeFalse();
+            AppSettings.RepoObjectsTreeShowSubmodules.Value.Should().BeFalse();
             accessor.TreeView.Items.Cast<TreeViewItem>().Select(HeaderText).Should().NotContain(text => text.StartsWith("Submodules", StringComparison.Ordinal));
 
             control.tsbShowWorktrees.IsChecked = false;
             Click(control.tsbShowWorktrees);
-            AppSettings.RepoObjectsTreeShowWorktrees.Should().BeFalse();
+            AppSettings.RepoObjectsTreeShowWorktrees.Value.Should().BeFalse();
             accessor.TreeView.Items.Cast<TreeViewItem>().Select(HeaderText).Should().NotContain(text => text.StartsWith("Worktrees", StringComparison.Ordinal));
         }
         finally
@@ -1354,7 +1373,7 @@ public sealed class RepoObjectsTreeTests
         try
         {
             settings.EnableAllTrees();
-            AppSettings.PrioritizedBranchNames = "main";
+            AppSettings.PrioritizedBranchNames.Value = "main";
             RepoObjectsTree control = new();
             control.SetRefs([CreateRef("refs/heads/main")], [CreateStash()], "main");
             RepoObjectsTree.TestAccessor accessor = control.GetTestAccessor();
@@ -1402,7 +1421,7 @@ public sealed class RepoObjectsTreeTests
         }
         finally
         {
-            AppSettings.PrioritizedBranchNames = prioritizedBranches;
+            AppSettings.PrioritizedBranchNames.Value = prioritizedBranches;
             settings.Restore();
         }
     }
@@ -1535,12 +1554,12 @@ public sealed class RepoObjectsTreeTests
         SettingsSnapshot settings = SettingsSnapshot.Capture();
         try
         {
-            AppSettings.RepoObjectsTreeBranchesIndex = 9;
-            AppSettings.RepoObjectsTreeRemotesIndex = 9;
-            AppSettings.RepoObjectsTreeWorktreesIndex = -1;
-            AppSettings.RepoObjectsTreeTagsIndex = 20;
-            AppSettings.RepoObjectsTreeSubmodulesIndex = 2;
-            AppSettings.RepoObjectsTreeStashesIndex = 2;
+            AppSettings.RepoObjectsTreeBranchesIndex.Value = 9;
+            AppSettings.RepoObjectsTreeRemotesIndex.Value = 9;
+            AppSettings.RepoObjectsTreeWorktreesIndex.Value = -1;
+            AppSettings.RepoObjectsTreeTagsIndex.Value = 20;
+            AppSettings.RepoObjectsTreeSubmodulesIndex.Value = 2;
+            AppSettings.RepoObjectsTreeStashesIndex.Value = 2;
 
             _ = RepoObjectsTreeTestExtensions.Create(Substitute.For<IGitUICommandsSource>());
 
@@ -1629,7 +1648,7 @@ public sealed class RepoObjectsTreeTests
         bool originalShowStashes = AppSettings.RepoObjectsTreeShowStashes;
         try
         {
-            AppSettings.RepoObjectsTreeShowStashes = true;
+            AppSettings.RepoObjectsTreeShowStashes.Value = true;
             RepoObjectsTree control = new();
             GitRevision stash = CreateStash();
 
@@ -1646,13 +1665,13 @@ public sealed class RepoObjectsTreeTests
             control.SelectedRef.Should().BeNull();
             control.SelectedRevisionObjectId.Should().Be(StashId);
 
-            AppSettings.RepoObjectsTreeShowStashes = false;
+            AppSettings.RepoObjectsTreeShowStashes.Value = false;
             control.SetRefs([], [stash]);
             accessor.TreeView.Items.Cast<TreeViewItem>().Should().HaveCount(5);
         }
         finally
         {
-            AppSettings.RepoObjectsTreeShowStashes = originalShowStashes;
+            AppSettings.RepoObjectsTreeShowStashes.Value = originalShowStashes;
         }
     }
 
@@ -1676,7 +1695,7 @@ public sealed class RepoObjectsTreeTests
         bool originalShowStashes = AppSettings.RepoObjectsTreeShowStashes;
         try
         {
-            AppSettings.RepoObjectsTreeShowStashes = true;
+            AppSettings.RepoObjectsTreeShowStashes.Value = true;
             ICheckRefs refsSource = Substitute.For<ICheckRefs>();
             refsSource.Contains(StashId).Returns(false);
             IGitUICommands commands = Substitute.For<IGitUICommands>();
@@ -1702,7 +1721,7 @@ public sealed class RepoObjectsTreeTests
         }
         finally
         {
-            AppSettings.RepoObjectsTreeShowStashes = originalShowStashes;
+            AppSettings.RepoObjectsTreeShowStashes.Value = originalShowStashes;
         }
     }
 
@@ -1843,7 +1862,7 @@ public sealed class RepoObjectsTreeTests
         bool originalDontConfirmDrop = AppSettings.DontConfirmStashDrop.Value;
         try
         {
-            AppSettings.RepoObjectsTreeShowStashes = true;
+            AppSettings.RepoObjectsTreeShowStashes.Value = true;
             AppSettings.DontConfirmStashDrop.Value = true;
             IGitModule module = Substitute.For<IGitModule>();
             module.IsBareRepository().Returns(false);
@@ -1893,7 +1912,7 @@ public sealed class RepoObjectsTreeTests
         }
         finally
         {
-            AppSettings.RepoObjectsTreeShowStashes = originalShowStashes;
+            AppSettings.RepoObjectsTreeShowStashes.Value = originalShowStashes;
             AppSettings.DontConfirmStashDrop.Value = originalDontConfirmDrop;
         }
     }
@@ -1922,6 +1941,125 @@ public sealed class RepoObjectsTreeTests
         translation.Received(1).AddTranslationItem(nameof(RepoObjectsTree), "tsbShowTags", "Text", "&Tags");
         translation.Received(1).AddTranslationItem(nameof(RepoObjectsTree), "tsbShowSubmodules", "Text", "&Submodules");
         translation.Received(1).AddTranslationItem(nameof(RepoObjectsTree), "tsbShowStashes", "Text", "St&ashes");
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Stash_tree_should_keep_each_reload_completion_with_its_own_background_read(bool switchRepository)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.RepoObjectsTreeShowStashes.Value = true;
+        IGitModule module = Substitute.For<IGitModule>();
+        module.IsValidGitWorkingDir().Returns(true);
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(commands);
+        using RepoObjectsTree control = RepoObjectsTreeTestExtensions.Create(source);
+        control.SetRefs([], []);
+        TreeViewItem root = control.GetTestAccessor().TreeView.Items.OfType<TreeViewItem>().Single(item => item.Tag is StashTree);
+        StashTree tree = (StashTree)root.Tag!;
+        FieldInfo completion = typeof(Tree).GetField("LoadingCompleted", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        TimeSpan timeout = TimeSpan.FromSeconds(10);
+        using ManualResetEventSlim releaseFirst = new();
+        using ManualResetEventSlim releaseSecond = new();
+        TaskCompletionSource<bool> firstEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<bool> secondEntered = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        try
+        {
+            tree.Refresh(new Lazy<IReadOnlyCollection<GitRevision>>(() => ReadStashes(firstEntered, releaseFirst, [CreateStash()], timeout)));
+            (await firstEntered.Task.WaitAsync(timeout)).Should().BeTrue("the shared stash read must leave the dispatcher");
+            Task firstCompletion = ((TaskCompletionSource)completion.GetValue(tree)!).Task;
+            firstCompletion.IsCompleted.Should().BeFalse();
+
+            if (switchRepository)
+            {
+                commands.Module.Returns(Substitute.For<IGitModule>());
+                releaseFirst.Set();
+                await firstCompletion.WaitAsync(timeout);
+                root.Items.Should().BeEmpty();
+                return;
+            }
+
+            tree.Refresh(new Lazy<IReadOnlyCollection<GitRevision>>(() => ReadStashes(secondEntered, releaseSecond, [CreateStash()], timeout)));
+            (await secondEntered.Task.WaitAsync(timeout)).Should().BeTrue();
+            Task secondCompletion = ((TaskCompletionSource)completion.GetValue(tree)!).Task;
+            secondCompletion.IsCompleted.Should().BeFalse();
+
+            releaseFirst.Set();
+            Task completed = await Task.WhenAny(firstCompletion, secondCompletion).WaitAsync(timeout);
+            completed.Should().BeSameAs(firstCompletion);
+            secondCompletion.IsCompleted.Should().BeFalse();
+            root.Items.Should().BeEmpty();
+
+            releaseSecond.Set();
+            await secondCompletion.WaitAsync(timeout);
+            root.Items.OfType<TreeViewItem>().Should().ContainSingle().Which.Tag.Should().BeOfType<StashNode>();
+        }
+        finally
+        {
+            releaseFirst.Set();
+            releaseSecond.Set();
+            RepoObjectsTreeTestExtensions.WaitForLoading(control);
+        }
+
+        static IReadOnlyCollection<GitRevision> ReadStashes(
+            TaskCompletionSource<bool> entered,
+            ManualResetEventSlim release,
+            IReadOnlyCollection<GitRevision> result,
+            TimeSpan timeout)
+        {
+            bool background = !Dispatcher.UIThread.CheckAccess();
+            entered.SetResult(background);
+            if (background && !release.Wait(timeout))
+            {
+                throw new TimeoutException("The test did not release the stash read.");
+            }
+
+            return result;
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Tree_stash_drop_should_keep_the_repository_that_offered_the_stash(bool switchRepository)
+    {
+        using AppSettingsTestScope settings = new();
+        using TranslationTestScope translation = new("");
+        AppSettings.RepoObjectsTreeShowStashes.Value = true;
+        AppSettings.DontConfirmStashDrop.Value = false;
+        const string selector = "refs/stash@{0}";
+        IGitModule module = Substitute.For<IGitModule>();
+        module.RevParse(selector).Returns(StashId);
+        IGitModule otherModule = Substitute.For<IGitModule>();
+        otherModule.RevParse(selector).Returns(StashId);
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(commands);
+        using RepoObjectsTree control = RepoObjectsTreeTestExtensions.Create(source);
+        control.SetRefs([], [CreateStash()]);
+        RepoObjectsTree.TestAccessor accessor = control.GetTestAccessor();
+        TreeViewItem root = accessor.TreeView.Items.OfType<TreeViewItem>().Single(item => item.Tag is StashTree);
+        SelectNode<StashNode>(accessor, root.Items.OfType<TreeViewItem>().Single());
+        using UpstreamTaskDialogObserver confirmation = new(window =>
+        {
+            if (switchRepository)
+            {
+                commands.Module.Returns(otherModule);
+            }
+
+            UpstreamTaskDialogObserver.Click(window, "Yes");
+        });
+
+        accessor.OpenContextMenu();
+        Click(control.mnubtnDropStash);
+
+        confirmation.Count.Should().Be(1);
+        confirmation.Failure.Should().BeNull();
+        commands.Received(switchRepository ? 0 : 1).StashDrop(control, selector);
     }
 
     [AvaloniaTest]
@@ -1966,6 +2104,46 @@ public sealed class RepoObjectsTreeTests
             control.SelectedRevisionObjectId.Should().Be(ObjectId.Parse(feature.Sha1!));
             accessor.TreeView.SelectedItem = root.Items.Cast<TreeViewItem>().First();
             selectionChanges.Should().BeGreaterThan(0);
+        }
+        finally
+        {
+            settings.Restore();
+        }
+    }
+
+    [AvaloniaTest]
+    public void Worktrees_should_show_lock_and_prune_state()
+    {
+        SettingsSnapshot settings = SettingsSnapshot.Capture();
+        try
+        {
+            settings.EnableAllTrees();
+            string parentPath = Path.Combine(Path.GetTempPath(), $"GitExtensions-worktree-lock-{Guid.NewGuid():N}");
+            string mainPath = Path.Combine(parentPath, "repo");
+            GitWorktree main = new(mainPath, GitWorktreeHeadType.Branch, "1111111111111111111111111111111111111111", "main", IsDeleted: false);
+            GitWorktree locked = new(Path.Combine(parentPath, "usb"), GitWorktreeHeadType.Branch, "2222222222222222222222222222222222222222", "usb", IsDeleted: true)
+            {
+                IsLocked = true,
+                LockReason = "on USB drive",
+            };
+            GitWorktree prunable = new(Path.Combine(parentPath, "gone"), GitWorktreeHeadType.Branch, "3333333333333333333333333333333333333333", "gone", IsDeleted: false)
+            {
+                IsPrunable = true,
+                PrunableReason = "gitdir file points to non-existent location",
+            };
+            RepoObjectsTree control = new();
+
+            control.GetTestAccessor().SetWorktrees([main, locked, prunable], mainPath);
+
+            TreeViewItem root = control.GetTestAccessor().TreeView.Items.Cast<TreeViewItem>()
+                .Single(item => HeaderText(item).StartsWith("Worktrees", StringComparison.Ordinal));
+            TreeViewItem[] items = root.Items.Cast<TreeViewItem>().ToArray();
+            items[0].Classes.Should().NotContain("worktree-deleted");
+            ToolTip.GetTip(items[0])!.ToString().Should().NotContain("Locked").And.NotContain("Prunable");
+            items[1].Classes.Should().Contain("worktree-deleted");
+            ToolTip.GetTip(items[1])!.ToString().Should().EndWith("\nLocked: on USB drive");
+            items[2].Classes.Should().Contain("worktree-deleted");
+            ToolTip.GetTip(items[2])!.ToString().Should().EndWith("\nPrunable: gitdir file points to non-existent location");
         }
         finally
         {
@@ -2147,15 +2325,16 @@ public sealed class RepoObjectsTreeTests
         {
             settings.EnableAllTrees();
             ISubmoduleStatusProvider provider = Substitute.For<ISubmoduleStatusProvider>();
+            SubmoduleInfoResult result = CreateSubmoduleResult(
+                Path.Combine(Path.GetTempPath(), "repo"),
+                new SubmoduleInfo("child", Path.Combine(Path.GetTempPath(), "repo", "child"), bold: false));
             IGitUICommands commands = Substitute.For<IGitUICommands>();
+            commands.Module.Returns(result.Module!);
             commands.GetService(typeof(ISubmoduleStatusProvider)).Returns(provider);
             IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
             source.UICommands.Returns(commands);
             RepoObjectsTree control = RepoObjectsTreeTestExtensions.Create(source);
             control.SetRefs([], []);
-            SubmoduleInfoResult result = CreateSubmoduleResult(
-                Path.Combine(Path.GetTempPath(), "repo"),
-                new SubmoduleInfo("child", Path.Combine(Path.GetTempPath(), "repo", "child"), bold: false));
 
             provider.StatusUpdated += Raise.Event<EventHandler<SubmoduleStatusEventArgs>>(
                 provider,
@@ -2339,6 +2518,50 @@ public sealed class RepoObjectsTreeTests
     }
 
     [AvaloniaTest]
+    public void Tag_foreground_should_follow_the_native_invisible_style_until_its_revision_is_visible()
+    {
+        SettingsSnapshot settings = SettingsSnapshot.Capture();
+        Window window = new() { Width = 400, Height = 350 };
+        try
+        {
+            settings.EnableAllTrees();
+            IGitRef gitRef = CreateRef("refs/tags/v1");
+            IGitUICommands commands = Substitute.For<IGitUICommands>();
+            commands.GetService(typeof(IHotkeySettingsLoader)).Returns(Substitute.For<IHotkeySettingsLoader>());
+            IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+            source.UICommands.Returns(commands);
+            ICheckRefs refsSource = Substitute.For<ICheckRefs>();
+            refsSource.Contains(gitRef.ObjectId).Returns(false);
+            RepoObjectsTree control = RepoObjectsTreeTestExtensions.Create(source, refsSource: refsSource);
+            SolidColorBrush invisible = new(Colors.Coral);
+            control.Resources["GitExtensionsRepoNodeInvisibleBrush"] = invisible;
+            control.SetRefs([gitRef]);
+
+            TreeViewItem root = control.GetTestAccessor().TreeView.Items.Cast<TreeViewItem>()
+                .Single(item => HeaderText(item).StartsWith("Tags", StringComparison.Ordinal));
+            root.IsExpanded = true;
+            TreeViewItem tag = root.Items.Cast<TreeViewItem>().Single();
+            window.Content = control;
+            window.Show();
+            window.UpdateLayout();
+
+            control.RefreshRevisionsLoaded();
+            WaitForVisibilityUpdate(() => HeaderLabel(tag).Foreground is ISolidColorBrush brush && brush.Color == invisible.Color);
+            HeaderLabel(tag).Foreground.Should().BeAssignableTo<ISolidColorBrush>().Which.Color.Should().Be(invisible.Color);
+
+            refsSource.Contains(gitRef.ObjectId).Returns(true);
+            control.RefreshRevisionsLoaded();
+            WaitForVisibilityUpdate(() => !tag.Classes.Contains("repo-node-invisible"));
+            HeaderLabel(tag).Foreground.Should().BeAssignableTo<ISolidColorBrush>().Which.Color.Should().NotBe(invisible.Color);
+        }
+        finally
+        {
+            window.Close();
+            settings.Restore();
+        }
+    }
+
+    [AvaloniaTest]
     public void Collapse_toolbar_should_copy_the_localized_menu_tooltip()
     {
         using TranslationTestScope translation = new("Dutch");
@@ -2366,8 +2589,8 @@ public sealed class RepoObjectsTreeTests
         try
         {
             settings.EnableAllTrees();
-            AppSettings.PrioritizedBranchNames = "origin/.*";
-            AppSettings.PrioritizedRemoteNames = "upstream;origin";
+            AppSettings.PrioritizedBranchNames.Value = "origin/.*";
+            AppSettings.PrioritizedRemoteNames.Value = "upstream;origin";
             RepoObjectsTree control = new();
             control.SetRefs(
             [
@@ -2381,8 +2604,8 @@ public sealed class RepoObjectsTreeTests
         }
         finally
         {
-            AppSettings.PrioritizedBranchNames = prioritizedBranches;
-            AppSettings.PrioritizedRemoteNames = prioritizedRemotes;
+            AppSettings.PrioritizedBranchNames.Value = prioritizedBranches;
+            AppSettings.PrioritizedRemoteNames.Value = prioritizedRemotes;
             settings.Restore();
         }
     }
@@ -2471,34 +2694,34 @@ public sealed class RepoObjectsTreeTests
 
         public void EnableAllTrees()
         {
-            AppSettings.RepoObjectsTreeShowBranches = true;
-            AppSettings.RepoObjectsTreeShowRemotes = true;
-            AppSettings.RepoObjectsTreeShowWorktrees = true;
-            AppSettings.RepoObjectsTreeShowTags = true;
-            AppSettings.RepoObjectsTreeShowSubmodules = true;
-            AppSettings.RepoObjectsTreeShowStashes = true;
-            AppSettings.RepoObjectsTreeBranchesIndex = 0;
-            AppSettings.RepoObjectsTreeRemotesIndex = 1;
-            AppSettings.RepoObjectsTreeWorktreesIndex = 2;
-            AppSettings.RepoObjectsTreeTagsIndex = 3;
-            AppSettings.RepoObjectsTreeSubmodulesIndex = 4;
-            AppSettings.RepoObjectsTreeStashesIndex = 5;
+            AppSettings.RepoObjectsTreeShowBranches.Value = true;
+            AppSettings.RepoObjectsTreeShowRemotes.Value = true;
+            AppSettings.RepoObjectsTreeShowWorktrees.Value = true;
+            AppSettings.RepoObjectsTreeShowTags.Value = true;
+            AppSettings.RepoObjectsTreeShowSubmodules.Value = true;
+            AppSettings.RepoObjectsTreeShowStashes.Value = true;
+            AppSettings.RepoObjectsTreeBranchesIndex.Value = 0;
+            AppSettings.RepoObjectsTreeRemotesIndex.Value = 1;
+            AppSettings.RepoObjectsTreeWorktreesIndex.Value = 2;
+            AppSettings.RepoObjectsTreeTagsIndex.Value = 3;
+            AppSettings.RepoObjectsTreeSubmodulesIndex.Value = 4;
+            AppSettings.RepoObjectsTreeStashesIndex.Value = 5;
         }
 
         public void Restore()
         {
-            AppSettings.RepoObjectsTreeShowBranches = ShowBranches;
-            AppSettings.RepoObjectsTreeShowRemotes = ShowRemotes;
-            AppSettings.RepoObjectsTreeShowWorktrees = ShowWorktrees;
-            AppSettings.RepoObjectsTreeShowTags = ShowTags;
-            AppSettings.RepoObjectsTreeShowSubmodules = ShowSubmodules;
-            AppSettings.RepoObjectsTreeShowStashes = ShowStashes;
-            AppSettings.RepoObjectsTreeBranchesIndex = BranchesIndex;
-            AppSettings.RepoObjectsTreeRemotesIndex = RemotesIndex;
-            AppSettings.RepoObjectsTreeWorktreesIndex = WorktreesIndex;
-            AppSettings.RepoObjectsTreeTagsIndex = TagsIndex;
-            AppSettings.RepoObjectsTreeSubmodulesIndex = SubmodulesIndex;
-            AppSettings.RepoObjectsTreeStashesIndex = StashesIndex;
+            AppSettings.RepoObjectsTreeShowBranches.Value = ShowBranches;
+            AppSettings.RepoObjectsTreeShowRemotes.Value = ShowRemotes;
+            AppSettings.RepoObjectsTreeShowWorktrees.Value = ShowWorktrees;
+            AppSettings.RepoObjectsTreeShowTags.Value = ShowTags;
+            AppSettings.RepoObjectsTreeShowSubmodules.Value = ShowSubmodules;
+            AppSettings.RepoObjectsTreeShowStashes.Value = ShowStashes;
+            AppSettings.RepoObjectsTreeBranchesIndex.Value = BranchesIndex;
+            AppSettings.RepoObjectsTreeRemotesIndex.Value = RemotesIndex;
+            AppSettings.RepoObjectsTreeWorktreesIndex.Value = WorktreesIndex;
+            AppSettings.RepoObjectsTreeTagsIndex.Value = TagsIndex;
+            AppSettings.RepoObjectsTreeSubmodulesIndex.Value = SubmodulesIndex;
+            AppSettings.RepoObjectsTreeStashesIndex.Value = StashesIndex;
         }
     }
 }

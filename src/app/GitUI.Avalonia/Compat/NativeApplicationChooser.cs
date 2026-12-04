@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Runtime.InteropServices;
 using Avalonia.Controls;
 
@@ -28,6 +28,7 @@ internal static partial class NativeApplicationChooser
         try
         {
             string fileName = Path.GetFullPath(target);
+            using ModalDialog? modal = ModalDialog.ForPicker(owner);
             int result = _showWindowsDialog(owner.TryGetPlatformHandle()?.Handle ?? 0, fileName, Execute);
             return result >= 0 || result is Cancelled or Aborted;
         }
@@ -42,7 +43,7 @@ internal static partial class NativeApplicationChooser
         try
         {
             string fileName = Path.GetFullPath(target);
-            string? application = await PortalPickerGuard.OpenApplicationPickerAsync(owner);
+            string? application = await NativePicker.OpenApplicationPickerAsync(owner);
             if (application is null)
             {
                 return true;

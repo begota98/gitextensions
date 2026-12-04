@@ -410,6 +410,55 @@ public sealed class NavigationDialogTests
     }
 
     [AvaloniaTest]
+    public async Task SearchWindow_should_discard_an_in_flight_search_when_closed()
+    {
+        using JoinableTaskContextTestScope context = new();
+        using ManualResetEventSlim releaseSearch = new();
+        using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(8));
+        TaskCompletionSource searchStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        Task? pendingSearch = null;
+        SearchWindow<string> window = new(query =>
+        {
+            searchStarted.TrySetResult();
+            releaseSearch.Wait(timeout.Token);
+            return [$"{query}/App.cs"];
+        });
+        try
+        {
+            window.Show();
+            SearchControl<string> search = window.GetLogicalDescendants().OfType<SearchControl<string>>().Single();
+            ListBox results = search.FindControl<ListBox>("listBoxSearchResult")!;
+            search.Text = "source";
+            Dispatcher.UIThread.RunJobs();
+            pendingSearch = search.PendingSearch;
+            await searchStarted.Task.WaitAsync(timeout.Token);
+
+            window.Close();
+            releaseSearch.Set();
+            await pendingSearch.WaitAsync(timeout.Token);
+            results.ItemCount.Should().Be(0);
+            results.IsVisible.Should().BeFalse();
+
+            search.Text = "after close";
+            Dispatcher.UIThread.RunJobs();
+            search.PendingSearch.Should().BeSameAs(pendingSearch);
+        }
+        finally
+        {
+            releaseSearch.Set();
+            if (pendingSearch is not null)
+            {
+                await pendingSearch.WaitAsync(timeout.Token);
+            }
+
+            if (window.IsVisible)
+            {
+                window.Close();
+            }
+        }
+    }
+
+    [AvaloniaTest]
     public void SearchControl_should_convert_the_reference_popup_width_from_physical_pixels()
     {
         Avalonia.Size reportedSize = default;
@@ -611,7 +660,7 @@ public sealed class NavigationDialogTests
     public void FormCheckoutRevision_should_keep_the_dialog_open_and_retry_a_rejected_checkout()
     {
         using AppSettingsTestScope settings = new();
-        AppSettings.CloseProcessDialog = true;
+        AppSettings.CloseProcessDialog.Value = true;
         using GitModuleTestHelper repository = new("checkout-revision-locked-index");
         GitModule module = repository.Module;
         string trackedFile = Path.Combine(module.WorkingDir, "tracked.txt");
@@ -696,6 +745,82 @@ public sealed class NavigationDialogTests
         {
             File.Delete(indexLock);
             process?.Close();
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase("force-change")]
+    [TestCase("replace-repository")]
+    [TestCase("repeat")]
+    public void FormCheckoutRevision_should_keep_one_request_with_the_original_revision_and_force_choice(string change)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.CloseProcessDialog.Value = true;
+        using GitModuleTestHelper repository = new("checkout-revision-modal");
+        GitModule module = repository.Module;
+        module.GitExecutable.RunCommand("commit --allow-empty -m first").Should().BeTrue();
+        ObjectId selected = module.GetCurrentCheckout();
+        module.GitExecutable.RunCommand("commit --allow-empty -m current").Should().BeTrue();
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        IConsoleCommandRunner runner = Substitute.For<IConsoleCommandRunner>();
+        runner.Control.Returns(new Border());
+        runner.WhenForAnyArgs(value => value.StartCommand(default!, default!, default!, default!))
+            .Do(_ => Dispatcher.UIThread.Post(() => runner.CommandProcessExited += Raise.EventWith(runner, new ConsoleProcessExitEventArgs(0))));
+        IConsoleEmulatorsRegistry registry = Substitute.For<IConsoleEmulatorsRegistry>();
+        registry.CreateCommandController().Returns(runner);
+        commands.GetService(typeof(IConsoleEmulatorsRegistry)).Returns(registry);
+        IScriptsRunner scripts = Substitute.For<IScriptsRunner>();
+        commands.GetService(typeof(IScriptsRunner)).Returns(scripts);
+
+        using FormCheckoutRevision form = new(commands);
+        Button checkout = form.FindControl<Button>("OkCheckout")!;
+        CheckBox force = form.FindControl<CheckBox>("Force")!;
+        int starts = 0;
+        scripts.RunEventScripts(ScriptEvent.BeforeCheckout, form).Returns(_ =>
+        {
+            starts++;
+            if (change == "replace-repository")
+            {
+                IGitModule replacement = Substitute.For<IGitModule>();
+                replacement.WorkingDir.Returns(module.WorkingDir);
+                commands.Module.Returns(replacement);
+            }
+
+            return true;
+        });
+        bool inputAttempted = false;
+        using IDisposable processOpened = Window.WindowOpenedEvent.AddClassHandler<FormProcess>((_, _) =>
+        {
+            inputAttempted = true;
+            form.ClickControl(change == "force-change" ? force : checkout);
+        });
+        try
+        {
+            form.Show();
+            form.SetRevision(selected.ToString());
+            Dispatcher.UIThread.RunJobs();
+
+            form.ClickControl(checkout);
+
+            starts.Should().Be(1);
+            bool dispatch = change != "replace-repository";
+            inputAttempted.Should().Be(dispatch);
+            force.IsChecked.Should().BeFalse();
+            runner.ReceivedCalls().Count(call => call.GetMethodInfo().Name == nameof(IConsoleCommandRunner.StartCommand))
+                .Should().Be(dispatch ? 1 : 0);
+            if (dispatch)
+            {
+                runner.Received(1).StartCommand(Arg.Any<string>(), Commands.Checkout(selected.ToString(), LocalChangesAction.DontChange),
+                    module.WorkingDir, Arg.Any<Dictionary<string, string>>());
+            }
+
+            scripts.Received(dispatch ? 1 : 0).RunEventScripts(ScriptEvent.AfterCheckout, form);
+        }
+        finally
+        {
             form.Close();
         }
     }

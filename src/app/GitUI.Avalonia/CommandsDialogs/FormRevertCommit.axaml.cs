@@ -20,6 +20,7 @@ public partial class FormRevertCommit : GitExtensionsDialog
     private readonly TranslationString _noneParentSelectedText = new("None parent is selected!");
 
     private bool _isMerge;
+
     private int _parentsLabelControlHeight = 15;
     private int _lvParentsListControlHeight = 54;
 
@@ -168,21 +169,24 @@ public partial class FormRevertCommit : GitExtensionsDialog
             return;
         }
 
+        IGitUICommands commands = UICommands;
+        IGitModule module = commands.Module;
+        bool autoCommit = AutoCommit.IsChecked == true;
+        const string operationHead = "REVERT_HEAD";
         using WinFormsShims.Control commitMessageManagerOwner = new();
         CommitMessageManager commitMessageManager = new(
             commitMessageManagerOwner,
-            Module.WorkingDirGitDir,
-            Module.CommitEncoding);
+            module.WorkingDirGitDir,
+            module.CommitEncoding);
         string existingCommitMessage = ThreadHelper.JoinableTaskFactory.Run(
             () => commitMessageManager.GetMergeOrCommitMessageAsync());
 
-        const string operationHead = "REVERT_HEAD";
-        bool wasPending = IsOperationPending();
+        bool wasPending = MergeConflictHandler.HasPendingOperation(module, operationHead);
 
         // Don't require the command to succeed.
         // If it fails, likely there is a conflict that needs to be resolved.
-        bool succeeded = FormProcess.ShowDialog(this, UICommands, arguments: command.Value, Module.WorkingDir, input: null, useDialogSettings: true);
-        if (!succeeded && (wasPending || !IsOperationPending()))
+        bool succeeded = FormProcess.ShowDialog(this, commands, arguments: command.Value, module.WorkingDir, input: null, useDialogSettings: true);
+        if (!succeeded && (wasPending || !MergeConflictHandler.HasPendingOperation(module, operationHead)))
         {
             return;
         }
@@ -209,15 +213,9 @@ public partial class FormRevertCommit : GitExtensionsDialog
             });
         }
 
-        MergeConflictHandler.HandleMergeConflicts(UICommands, this, AutoCommit.IsChecked == true);
+        MergeConflictHandler.HandleMergeConflicts(commands, this, autoCommit);
         DialogResult = WinFormsShims.DialogResult.OK;
         Close();
-
-        bool IsOperationPending()
-            => Module.InTheMiddleOfConflictedMerge(throwOnErrorExit: false)
-                || Module.GitExecutable.Execute(
-                    $"-c core.warnAmbiguousRefs=false rev-parse --symbolic-full-name --verify {operationHead}",
-                    throwOnErrorExit: false).StandardOutput.Trim() == operationHead;
     }
 
     private ArgumentString? BuildRevertCommand()

@@ -7,6 +7,7 @@ using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
 using Avalonia.Styling;
 using Avalonia.Threading;
+using AvaloniaEdit.Rendering;
 using GitCommands;
 using GitCommands.Settings;
 using GitExtensions.Extensibility;
@@ -23,6 +24,7 @@ using GitUIPluginInterfaces;
 using GitUIPluginInterfaces.RepositoryHosts;
 using Microsoft.VisualStudio.Threading;
 using NSubstitute;
+using Media = Avalonia.Media;
 using WinFormsShims = GitExtensions.Shims.WinForms;
 
 namespace GitExtensionsTests;
@@ -62,6 +64,8 @@ public sealed class BlameControlTests
 
         control.BlameFile.Should().NotBeNull();
         control.BlameAuthor.Should().NotBeNull();
+        control.BlameFile.IsReadOnly.Should().BeTrue();
+        control.BlameAuthor.IsReadOnly.Should().BeTrue();
         control.BlameAuthor.Should().NotBeSameAs(control.BlameFile,
             "the source has separate scroll-synchronised author and file viewers");
         control.blameRevisionToolStripMenuItem.Should().NotBeNull("the context menu items keep their WinForms names");
@@ -73,7 +77,7 @@ public sealed class BlameControlTests
     public async Task BlameControl_should_ignore_a_superseded_repository_result_that_finishes_last()
     {
         using AppSettingsTestScope settings = new();
-        AppSettings.BlameShowAuthorAvatar = false;
+        AppSettings.BlameShowAuthorAvatar.Value = false;
         using ManualResetEventSlim releaseOld = new();
         TaskCompletionSource oldStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
         bool oldWaitExpired = false;
@@ -116,13 +120,65 @@ public sealed class BlameControlTests
     }
 
     [AvaloniaTest]
+    public async Task BlameControl_should_reload_a_previous_revision_when_the_selection_returns_during_a_load()
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.BlameShowAuthorAvatar.Value = false;
+        using ManualResetEventSlim release = new();
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        TaskCompletionSource<CancellationToken> started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        GitRevision previous = new(ObjectId.Random());
+        GitRevision next = new(ObjectId.Random());
+        GitBlame previousBlame = new([new GitBlameLine(_gitBlameLine.Commit, 1, 1, "previous line")]);
+        GitBlame nextBlame = new([new GitBlameLine(_gitBlameLine.Commit, 1, 1, "next line")]);
+        IGitModule module = Substitute.For<IGitModule>();
+        module.Blame("file.txt", previous.Guid, Encoding.UTF8, null, Arg.Any<CancellationToken>()).Returns(previousBlame);
+        module.Blame("file.txt", next.Guid, Encoding.UTF8, null, Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                started.TrySetResult(call.Arg<CancellationToken>());
+                release.Wait(deadline.Token);
+                return nextBlame;
+            });
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(commands);
+        using BlameControl control = new() { UICommandsSource = source };
+        await Load(previous).WaitAsync(deadline.Token);
+        control.BlameFile.GetText().Should().Contain("previous line");
+
+        Task pending = Load(next);
+        try
+        {
+            CancellationToken pendingToken = await started.Task.WaitAsync(deadline.Token);
+            await Load(next).WaitAsync(deadline.Token);
+            module.Received(1).Blame("file.txt", next.Guid, Encoding.UTF8, null, Arg.Any<CancellationToken>());
+            await Load(previous).WaitAsync(deadline.Token);
+            pendingToken.IsCancellationRequested.Should().BeTrue();
+            module.Received(2).Blame("file.txt", previous.Guid, Encoding.UTF8, null, Arg.Any<CancellationToken>());
+        }
+        finally
+        {
+            release.Set();
+            await pending.WaitAsync(deadline.Token);
+        }
+
+        control.GetBlameTestAccessor().Blame.Should().BeSameAs(previousBlame);
+        control.BlameFile.GetText().Should().Contain("previous line");
+
+        Task Load(GitRevision revision) => control.LoadBlameAsync(revision, null, "file.txt", null, null, null, Encoding.UTF8,
+            joinableTaskFactory: ThreadHelper.JoinableTaskFactory);
+    }
+
+    [AvaloniaTest]
     [TestCase("Git error")]
     [TestCase("control cancellation")]
     [TestCase("owner cancellation")]
     public async Task BlameControl_should_release_only_the_current_viewers_mask(string completion)
     {
         using AppSettingsTestScope settings = new();
-        AppSettings.BlameShowAuthorAvatar = false;
+        AppSettings.BlameShowAuthorAvatar.Value = false;
         using ManualResetEventSlim releaseOld = new();
         using ManualResetEventSlim releaseCurrent = new();
         TaskCompletionSource oldStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -344,7 +400,7 @@ public sealed class BlameControlTests
         BlameControl? control = null;
         try
         {
-            AppSettings.BlameShowAuthorAvatar = true;
+            AppSettings.BlameShowAuthorAvatar.Value = true;
             InitialsAvatarProvider imageProvider = new();
             IAvatarProvider provider = Substitute.For<IAvatarProvider>();
             provider.GetAvatarAsync(Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<int>())
@@ -376,7 +432,7 @@ public sealed class BlameControlTests
         finally
         {
             control?.CancelBackgroundTasks();
-            AppSettings.BlameShowAuthorAvatar = originalShowAvatar;
+            AppSettings.BlameShowAuthorAvatar.Value = originalShowAvatar;
         }
     }
 
@@ -406,7 +462,7 @@ public sealed class BlameControlTests
         bool originalShowAvatar = AppSettings.BlameShowAuthorAvatar;
         try
         {
-            AppSettings.BlameShowAuthorAvatar = false;
+            AppSettings.BlameShowAuthorAvatar.Value = false;
             BlameControl control = new();
             BlameControlTestSupport.Accessor accessor = control.GetBlameTestAccessor();
             accessor.SetBlame(new GitBlame([_gitBlameLine]));
@@ -419,7 +475,7 @@ public sealed class BlameControlTests
         }
         finally
         {
-            AppSettings.BlameShowAuthorAvatar = originalShowAvatar;
+            AppSettings.BlameShowAuthorAvatar.Value = originalShowAvatar;
         }
     }
 
@@ -437,6 +493,85 @@ public sealed class BlameControlTests
         dark.Ages[6].Should().Be(Color.FromArgb(120, 227, 145));
         light.Highlight.Should().Be(Color.FromArgb(227, 227, 227));
         dark.Highlight.Should().Be(Color.FromArgb(65, 65, 65));
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task BlameControl_should_render_the_active_palette_in_both_editors_and_the_age_gutter(bool dark)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.BlameShowAuthorAvatar.Value = true;
+        GitRevision revision = new(ObjectId.Random());
+        GitBlame blame = new(
+        [
+            _gitBlameLine,
+            new GitBlameLine(CreateCommitWithAuthorTime(DateTime.Now), 2, 2, "other commit"),
+            new GitBlameLine(_gitBlameLine.Commit, 3, 3, "same commit again"),
+        ]);
+        IGitModule module = Substitute.For<IGitModule>();
+        module.Blame("file.txt", revision.Guid, Encoding.UTF8, null, Arg.Any<CancellationToken>()).Returns(blame);
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(commands);
+        IAvatarProvider provider = Substitute.For<IAvatarProvider>();
+        provider.GetAvatarAsync(Arg.Any<string>(), Arg.Any<string?>(), Arg.Any<int>()).Returns(Task.FromResult<byte[]?>(null));
+        using BlameControl control = new(provider) { UICommandsSource = source };
+        control.HideCommitInfo();
+        Window window = new()
+        {
+            Width = 700,
+            Height = 360,
+            Content = control,
+            RequestedThemeVariant = dark ? ThemeVariant.Dark : ThemeVariant.Light,
+        };
+        try
+        {
+            window.Show();
+            await control.LoadBlameAsync(revision, null, "file.txt", null, null, null, Encoding.UTF8,
+                joinableTaskFactory: ThreadHelper.JoinableTaskFactory);
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+
+            TextView authorView = control.BlameAuthor.TextEditor.TextArea.TextView;
+            TextView fileView = control.BlameFile.TextEditor.TextArea.TextView;
+            Media.Color oldest = Media.Color.Parse(dark ? "#263A2C" : "#F7FCF5");
+            Media.Color newest = Media.Color.Parse(dark ? "#78E391" : "#00441B");
+            Media.Color highlight = Media.Color.Parse(dark ? "#414141" : "#E3E3E3");
+            BlameAuthorMargin margin = control.BlameAuthor.TextEditor.TextArea.LeftMargins.OfType<BlameAuthorMargin>().Single();
+            ReadDrawings(margin.Render).Where(item => item.Geometry!.Bounds.Width == 4)
+                .Select(item => ((Media.ISolidColorBrush)item.Brush!).Color)
+                .Should().Equal(oldest, newest, oldest);
+
+            Avalonia.Point firstLine = fileView.TranslatePoint(new Avalonia.Point(20, 5), window)!.Value;
+            window.MouseMove(firstLine);
+            Dispatcher.UIThread.RunJobs();
+            foreach (TextView view in new[] { authorView, fileView })
+            {
+                GitUI.Compat.HighlightBackgroundRenderer renderer = view.BackgroundRenderers.OfType<GitUI.Compat.HighlightBackgroundRenderer>().Single();
+                Media.GeometryDrawing[] highlights = ReadDrawings(context => renderer.Draw(view, context));
+                highlights.Select(item => ((Media.ISolidColorBrush)item.Brush!).Color).Should().Equal(highlight, highlight);
+                highlights.Select(item => item.Geometry!.Bounds.Y).Should().Equal(
+                    view.GetVisualTopByDocumentLine(1) - view.ScrollOffset.Y,
+                    view.GetVisualTopByDocumentLine(3) - view.ScrollOffset.Y);
+            }
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        static Media.GeometryDrawing[] ReadDrawings(Action<Media.DrawingContext> draw)
+        {
+            Media.DrawingGroup group = new();
+            using (Media.DrawingContext context = group.Open())
+            {
+                draw(context);
+            }
+
+            return [.. group.Children.OfType<Media.GeometryDrawing>()];
+        }
     }
 
     [AvaloniaTest]

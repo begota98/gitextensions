@@ -896,6 +896,12 @@ public sealed class CommitInfoTests
             linkActivations.Should().Be(0);
             block.SelectionStart.Should().Be(2);
             block.SelectionEnd.Should().Be(5);
+
+            ((IDisposable)header).Dispose();
+            window.MouseDown(point, button);
+            window.MouseUp(point, button);
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            commands.Should().Equal(expected);
         }
         finally
         {
@@ -920,6 +926,47 @@ public sealed class CommitInfoTests
         block.Width.Should().Be(Math.Ceiling(96 + longestValueWidth + 2));
         block.MinWidth.Should().Be(block.Width);
         block.GetPlainText().Should().Contain($"Commit hash:\t{hash}");
+    }
+
+    [AvaloniaTest]
+    public void CommitInfoHeader_should_realign_translated_labels_when_the_portable_font_changes()
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Ignore("Windows uses the native RichEdit tab interval.");
+        }
+
+        CommitInfoHeader header = new();
+        XhtmlTextBlock block = header.GetRevisionHeader();
+        Window window = new() { Width = 1100, Height = 200, Content = header };
+        window.Show();
+        try
+        {
+            block.SetXHTMLText(
+                "Author:\t<a href='gitext://author'>Ada Example</a>\n"
+                + "Parents:\t<a href='gitext://parent'>first parent</a>\n"
+                + "Révisions parentes et références liées &amp; importées:\t<a href='gitext://other'>second parent</a>",
+                alignLabelColumn: true);
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            double firstOrigin = AssertAlignedValueColumn();
+
+            block.FontSize *= 1.5;
+            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            AssertAlignedValueColumn().Should().BeGreaterThan(firstOrigin);
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        double AssertAlignedValueColumn()
+        {
+            Rect[] values = GetTextLinks(block).Select(link => GetTextLinkBounds(block, link)).ToArray();
+            values.Should().HaveCount(3);
+            values[1].X.Should().BeApproximately(values[0].X, 1);
+            values[2].X.Should().BeApproximately(values[0].X, 1);
+            return values[0].X;
+        }
     }
 
     [AvaloniaTest]
@@ -1138,7 +1185,7 @@ public sealed class CommitInfoTests
     public void CommitInfoHeader_should_auto_size_all_source_rows_and_the_visible_avatar(bool artificial, bool showAvatar, int rowCount)
     {
         bool originalShowAvatar = AppSettings.ShowAuthorAvatarInCommitInfo;
-        AppSettings.ShowAuthorAvatarInCommitInfo = showAvatar;
+        AppSettings.ShowAuthorAvatarInCommitInfo.Value = showAvatar;
         CommitInfoHeader header = new() { VerticalAlignment = Avalonia.Layout.VerticalAlignment.Top };
         header.CommandClicked += (_, _) => { };
         XhtmlTextBlock block = header.GetRevisionHeader();
@@ -1197,7 +1244,7 @@ public sealed class CommitInfoTests
         finally
         {
             window.Close();
-            AppSettings.ShowAuthorAvatarInCommitInfo = originalShowAvatar;
+            AppSettings.ShowAuthorAvatarInCommitInfo.Value = originalShowAvatar;
         }
     }
 
@@ -1207,7 +1254,7 @@ public sealed class CommitInfoTests
     public void CommitInfoHeader_should_remeasure_contents_height_on_font_changes_and_shrink_to_the_final_paragraph()
     {
         bool originalShowAvatar = AppSettings.ShowAuthorAvatarInCommitInfo;
-        AppSettings.ShowAuthorAvatarInCommitInfo = false;
+        AppSettings.ShowAuthorAvatarInCommitInfo.Value = false;
         CommitInfoHeader header = new() { VerticalAlignment = Avalonia.Layout.VerticalAlignment.Top };
         header.CommandClicked += (_, _) => { };
         XhtmlTextBlock block = header.GetRevisionHeader();
@@ -1254,7 +1301,7 @@ public sealed class CommitInfoTests
         finally
         {
             window.Close();
-            AppSettings.ShowAuthorAvatarInCommitInfo = originalShowAvatar;
+            AppSettings.ShowAuthorAvatarInCommitInfo.Value = originalShowAvatar;
         }
     }
 
@@ -1371,21 +1418,21 @@ public sealed class CommitInfoTests
             accessor.ShowAnnotatedTagMessagesMenuItem.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
             accessor.ShowDerivedTagMenuItem.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
 
-            AppSettings.CommitInfoShowContainedInBranchesLocal.Should().Be(!originalLocal);
-            AppSettings.CommitInfoShowContainedInBranchesRemote.Should().Be(!originalRemote);
-            AppSettings.CommitInfoShowContainedInBranchesRemoteIfNoLocal.Should().Be(!originalRemoteIfNoLocal);
-            AppSettings.CommitInfoShowContainedInTags.Should().Be(!originalTags);
-            AppSettings.ShowAnnotatedTagsMessages.Should().Be(!originalAnnotated);
-            AppSettings.CommitInfoShowTagThisCommitDerivesFrom.Should().Be(!originalDerived);
+            AppSettings.CommitInfoShowContainedInBranchesLocal.Value.Should().Be(!originalLocal);
+            AppSettings.CommitInfoShowContainedInBranchesRemote.Value.Should().Be(!originalRemote);
+            AppSettings.CommitInfoShowContainedInBranchesRemoteIfNoLocal.Value.Should().Be(!originalRemoteIfNoLocal);
+            AppSettings.CommitInfoShowContainedInTags.Value.Should().Be(!originalTags);
+            AppSettings.ShowAnnotatedTagsMessages.Value.Should().Be(!originalAnnotated);
+            AppSettings.CommitInfoShowTagThisCommitDerivesFrom.Value.Should().Be(!originalDerived);
         }
         finally
         {
-            AppSettings.CommitInfoShowContainedInBranchesLocal = originalLocal;
-            AppSettings.CommitInfoShowContainedInBranchesRemote = originalRemote;
-            AppSettings.CommitInfoShowContainedInBranchesRemoteIfNoLocal = originalRemoteIfNoLocal;
-            AppSettings.CommitInfoShowContainedInTags = originalTags;
-            AppSettings.ShowAnnotatedTagsMessages = originalAnnotated;
-            AppSettings.CommitInfoShowTagThisCommitDerivesFrom = originalDerived;
+            AppSettings.CommitInfoShowContainedInBranchesLocal.Value = originalLocal;
+            AppSettings.CommitInfoShowContainedInBranchesRemote.Value = originalRemote;
+            AppSettings.CommitInfoShowContainedInBranchesRemoteIfNoLocal.Value = originalRemoteIfNoLocal;
+            AppSettings.CommitInfoShowContainedInTags.Value = originalTags;
+            AppSettings.ShowAnnotatedTagsMessages.Value = originalAnnotated;
+            AppSettings.CommitInfoShowTagThisCommitDerivesFrom.Value = originalDerived;
         }
     }
 

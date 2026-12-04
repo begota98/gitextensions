@@ -393,7 +393,7 @@ public sealed class StashTests
     public async Task FormStash_should_stash_only_the_selected_literal_path()
     {
         using AppSettingsTestScope settings = new();
-        AppSettings.CloseProcessDialog = true;
+        AppSettings.CloseProcessDialog.Value = true;
         using GitModuleTestHelper repository = new("stash-literal-path");
         GitModule module = repository.Module;
         const string selected = "file[1].txt";
@@ -461,6 +461,7 @@ public sealed class StashTests
     [TestCase("apply after another stash is added")]
     [TestCase("drop after another stash is added")]
     [TestCase("drop while the selected stash is still current")]
+    [TestCase("drop after the manager is hidden")]
     [TestCase("open after another stash is added")]
     [TestCase("open after the selected stash is removed")]
     [TestCase("open through the current ordinal")]
@@ -468,7 +469,7 @@ public sealed class StashTests
     {
         using AppSettingsTestScope settings = new();
         using TranslationTestScope translation = new("");
-        AppSettings.CloseProcessDialog = true;
+        AppSettings.CloseProcessDialog.Value = true;
         AppSettings.DontConfirmStashDrop.Value = false;
         GitModule module = new(_serviceContainer.GetRequiredService<IGitExecutorProvider>(), _workingDirectory);
         module.GitExecutable.RunCommand("init --quiet -b main").Should().BeTrue();
@@ -492,11 +493,17 @@ public sealed class StashTests
             }
         }
 
+        FormStash? openManager = null;
         using UpstreamTaskDialogObserver confirmation = new(window =>
         {
             if (action == "drop after another stash is added")
             {
                 newest = Push("newer change");
+            }
+
+            if (action == "drop after the manager is hidden")
+            {
+                openManager!.Hide();
             }
 
             UpstreamTaskDialogObserver.Click(window, "Yes");
@@ -511,6 +518,7 @@ public sealed class StashTests
         {
             ManageStashes = true,
         };
+        openManager = form;
         try
         {
             form.Show();
@@ -554,6 +562,11 @@ public sealed class StashTests
             {
                 module.GetStashes().Should().BeEmpty();
             }
+            else if (action == "drop after the manager is hidden")
+            {
+                module.GetStashes().Should().ContainSingle();
+                module.RevParse("refs/stash@{0}").Should().Be(selected);
+            }
             else
             {
                 module.GetStashes().Should().HaveCount(2);
@@ -573,6 +586,33 @@ public sealed class StashTests
             File.WriteAllText(fileName, text + "\n");
             module.GitExecutable.RunCommand($"stash push -m \"{text}\"").Should().BeTrue();
             return module.RevParse("refs/stash");
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase("stash@{0}", 1)]
+    [TestCase("stash@{42}", 0)]
+    [TestCase("stash@{2147483647}", 0)]
+    public async Task FormStash_should_resolve_an_initial_reflog_selector_against_the_displayed_entries(string initialStash, int expectedIndex)
+    {
+        (IGitUICommands commands, IGitModule module) = CreateCommands();
+        module.GitExecutable.Returns(_ => CreateStashExecutable($"stash@{{0}}\0{StashId}\0On main: saved work\n"));
+        module.RevParse("HEAD").Returns(HeadId);
+        module.RevParse($"{StashId}^").Returns(StashParentId);
+        module.GetAllChangedFiles().Returns(Array.Empty<GitItemStatus>());
+        module.GetStashDiffFiles(StashId.ToString()).Returns(Array.Empty<GitItemStatus>());
+        using FormStash form = new(commands, initialStash) { ManageStashes = true };
+        try
+        {
+            form.Show();
+            await WaitUntilAsync(() => form.Stashes.IsEnabled && !form.Loading.IsVisible);
+            form.Stashes.SelectedIndex.Should().Be(expectedIndex);
+            form.GetTestAccessor().Drop.IsEnabled.Should().Be(expectedIndex > 0);
+            form.GetTestAccessor().ApplySelected.IsEnabled.Should().Be(expectedIndex > 0);
+        }
+        finally
+        {
+            form.Close();
         }
     }
 

@@ -1,4 +1,5 @@
-﻿using System.Text.RegularExpressions;
+﻿using System.Text;
+using System.Text.RegularExpressions;
 using Avalonia.Controls;
 using Avalonia.Controls.Presenters;
 using Avalonia.Controls.Templates;
@@ -64,8 +65,11 @@ public partial class ViewPullRequestsForm : GitModuleForm
     [GeneratedRegex(@"(?:\n|^)diff --git ", RegexOptions.ExplicitCapture)]
     private static partial Regex DiffCommandRegex { get; }
 
-    [GeneratedRegex(@"^a/([^\n]+) b/(?<name>[^\n]+)\s*(?<value>.*)$", RegexOptions.Singleline | RegexOptions.ExplicitCapture)]
+    [GeneratedRegex("""^(?:a/(?<same>[^\r\n]+) (?<name>b/\k<same>)|(?:"a/(?:\\.|[^"\\\r\n])*"|a/[^\r\n]+?) (?<name>"b/(?:\\.|[^"\\\r\n])*"|b/[^\r\n]+))\r?(?:\n(?<value>.*))?$""", RegexOptions.Singleline | RegexOptions.ExplicitCapture)]
     private static partial Regex FilePartRegex { get; }
+
+    [GeneratedRegex("""(?:\\(?<octal>[0-3][0-7]{2}))+|\\(?<character>["\\abfnrtv])""", RegexOptions.ExplicitCapture)]
+    private static partial Regex QuotedPathEscapeRegex { get; }
 
     public ViewPullRequestsForm()
     {
@@ -85,6 +89,8 @@ public partial class ViewPullRequestsForm : GitModuleForm
 
     private void WireControls()
     {
+        _postCommentText.TextBoxFont = new WinFormsShims.Font("Segoe UI", 9F);
+
         if (TryGetUICommands(out _))
         {
             // Framework constraint: WinForms GitModuleControls discover their containing form;
@@ -96,6 +102,13 @@ public partial class ViewPullRequestsForm : GitModuleForm
         _pullRequestsList.ItemTemplate = new FuncDataTemplate<PullRequestRow>(
             CreatePullRequestRow,
             supportsRecycling: false);
+
+        // The native discussion uses the system message-box font specified by the source stylesheet.
+        WinFormsShims.Font messageBoxFont = WinFormsShims.SystemFonts.MessageBoxFont!;
+        _discussionWB.FontFamily = new FontFamily(messageBoxFont.Name);
+        _discussionWB.FontSize = AvaloniaFontSettings.ToDeviceIndependentPixels(messageBoxFont.Size);
+        _discussionWB.FontStyle = FontStyle.Normal;
+        _discussionWB.FontWeight = FontWeight.Normal;
         _discussionWB.ItemTemplate = new FuncDataTemplate<DiscussionRow>(
             CreateDiscussionRow,
             supportsRecycling: false);
@@ -611,9 +624,13 @@ public partial class ViewPullRequestsForm : GitModuleForm
 
         List<GitItemStatus> items = [];
         Dictionary<string, string> patches = [];
-        IEnumerable<string> fileParts = DiffCommandRegex.Split(diffData)
-            .Where(part => part.Trim().Length > 10);
-        foreach (string part in fileParts)
+        string[] fileParts = DiffCommandRegex.Split(diffData);
+        if (fileParts.Length == 1 && !string.IsNullOrWhiteSpace(diffData))
+        {
+            throw new InvalidDataException("The pull request patch could not be parsed.");
+        }
+
+        foreach (string part in fileParts.Skip(1))
         {
             Match match = FilePartRegex.Match(part);
             if (!match.Success)
@@ -621,19 +638,87 @@ public partial class ViewPullRequestsForm : GitModuleForm
                 throw new InvalidDataException("The pull request patch could not be parsed.");
             }
 
-            GitItemStatus item = new(name: match.Groups["name"].Value.Trim())
+            // Hosted diffs carry Git's quoted paths and change metadata in the header itself.
+            GitItemStatus item = new(name: DecodePatchPath(match.Groups["name"].Value, hasPrefix: true))
             {
-                IsChanged = true,
-                IsNew = false,
-                IsDeleted = false,
                 IsTracked = true,
                 Staged = StagedStatus.None,
             };
+
+            string patch = match.Groups["value"].Value;
+            foreach (ReadOnlySpan<char> line in patch.AsSpan().EnumerateLines())
+            {
+                if (line.StartsWith("@@", StringComparison.Ordinal) || line is "GIT binary patch")
+                {
+                    break;
+                }
+
+                if (line.StartsWith("+++ b/", StringComparison.Ordinal) || line.StartsWith("+++ \"b/", StringComparison.Ordinal))
+                {
+                    item.Name = DecodePatchPath(line[4..].ToString(), hasPrefix: true);
+                }
+                else if (line.StartsWith("rename from ", StringComparison.Ordinal) || line.StartsWith("copy from ", StringComparison.Ordinal))
+                {
+                    bool isRename = line.StartsWith("rename", StringComparison.Ordinal);
+                    item.IsRenamed = isRename;
+                    item.IsCopied = !isRename;
+                    item.OldName = DecodePatchPath(line[(isRename ? "rename from ".Length : "copy from ".Length)..].ToString(), hasPrefix: false);
+                }
+                else if (line.StartsWith("rename to ", StringComparison.Ordinal) || line.StartsWith("copy to ", StringComparison.Ordinal))
+                {
+                    int prefixLength = line.StartsWith("rename", StringComparison.Ordinal) ? "rename to ".Length : "copy to ".Length;
+                    item.Name = DecodePatchPath(line[prefixLength..].ToString(), hasPrefix: false);
+                }
+                else if (line.StartsWith("new file mode ", StringComparison.Ordinal))
+                {
+                    item.IsNew = true;
+                }
+                else if (line.StartsWith("deleted file mode ", StringComparison.Ordinal))
+                {
+                    item.IsDeleted = true;
+                }
+            }
+
+            item.IsChanged = !item.IsNew && !item.IsDeleted && !item.IsRenamed && !item.IsCopied;
             items.Add(item);
-            patches.Add(item.Name, match.Groups["value"].Value);
+            patches.Add(item.Name, patch);
         }
 
         return new DiffSnapshot(baseRevision, new GitRevision(headId), items, patches);
+    }
+
+    // The host already decoded the patch as Unicode. Only octal bytes in quoted names need UTF-8 decoding.
+    private static string DecodePatchPath(string path, bool hasPrefix)
+    {
+        path = path.TrimEnd('\t');
+        bool quoted = path.StartsWith('"') && path.EndsWith('"');
+        if (quoted)
+        {
+            path = path[1..^1];
+        }
+
+        if (hasPrefix)
+        {
+            path = path[2..];
+        }
+
+        return quoted ? QuotedPathEscapeRegex.Replace(path, match =>
+        {
+            CaptureCollection octals = match.Groups["octal"].Captures;
+            return octals.Count > 0
+                ? Encoding.UTF8.GetString([.. octals.Cast<Capture>().Select(octal => Convert.ToByte(octal.Value, 8))])
+                : match.Groups["character"].Value[0] switch
+                {
+                    'a' => "\a",
+                    'b' => "\b",
+                    'f' => "\f",
+                    'n' => "\n",
+                    'r' => "\r",
+                    't' => "\t",
+                    'v' => "\v",
+                    _ => match.Groups["character"].Value,
+                };
+        }) : path;
     }
 
     private void _fetchBtn_Click(object sender, EventArgs e)
@@ -892,12 +977,13 @@ public partial class ViewPullRequestsForm : GitModuleForm
         {
             TextBlock author = new()
             {
-                FontWeight = FontWeight.SemiBold,
+                FontWeight = FontWeight.Bold,
                 Text = item.Author,
             };
             if (item.Commit is null)
             {
-                author[!TextBlock.ForegroundProperty] = new DynamicResourceExtension("GitExtensionsHighlightBackgroundBrush");
+                // The native discussion keeps the raw SystemColors used by the source HTML.
+                author[!TextBlock.ForegroundProperty] = new DynamicResourceExtension("GitExtensionsNativeDiscussionAuthorBrush");
             }
             else
             {
@@ -919,7 +1005,7 @@ public partial class ViewPullRequestsForm : GitModuleForm
             {
                 TextBlock commit = new()
                 {
-                    FontSize = 7d * 96 / 72,
+                    FontSize = AvaloniaFontSettings.ToDeviceIndependentPixels(7F),
                     Text = $"Commit:  {item.Commit}",
                 };
                 Grid.SetColumnSpan(commit, 2);
@@ -933,8 +1019,8 @@ public partial class ViewPullRequestsForm : GitModuleForm
                 BorderThickness = new Avalonia.Thickness(0, 0, 0, 1),
                 Child = headingContent,
             };
-            heading[!Border.BackgroundProperty] = new DynamicResourceExtension("GitExtensionsKnownColorControlLightBrush");
-            heading[!Border.BorderBrushProperty] = new DynamicResourceExtension("GitExtensionsControlForegroundBrush");
+            heading[!Border.BackgroundProperty] = new DynamicResourceExtension("GitExtensionsNativeDiscussionHeadingBrush");
+            heading[!Border.BorderBrushProperty] = new DynamicResourceExtension("GitExtensionsNativeDiscussionTextBrush");
             content.Children.Add(heading);
         }
 

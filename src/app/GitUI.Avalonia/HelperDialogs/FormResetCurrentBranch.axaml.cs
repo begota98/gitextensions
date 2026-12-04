@@ -79,25 +79,32 @@ public partial class FormResetCurrentBranch : GitModuleForm
 
     private void Ok_Click(object? sender, EventArgs e)
     {
+        if (!IsVisible)
+        {
+            return;
+        }
+
         // Reconfirm if the checkout changed after the dialog displayed its branch.
         if (UpdateDisplayedBranchIfChanged())
         {
             return;
         }
 
-        bool updateSubmodules = AppSettings.UpdateSubmodulesOnCheckout is true
-            && Module.HasSubmodules()
-            && Revision.ObjectId != Module.GetCurrentCheckout();
+        IGitUICommands commands = UICommands;
+        IGitModule module = commands.Module;
+        bool updateSubmodules = AppSettings.UpdateSubmodulesOnCheckout.Value is true
+            && module.HasSubmodules()
+            && Revision.ObjectId != module.GetCurrentCheckout();
 
         bool success = false;
 
         if (Soft.IsChecked == true)
         {
-            success = FormProcess.ShowDialog(this, UICommands, arguments: Commands.Reset(ResetMode.Soft, Revision.Guid, quiet: false), Module.WorkingDir, input: null, useDialogSettings: true);
+            success = RunReset(ResetMode.Soft);
         }
         else if (Mixed.IsChecked == true)
         {
-            success = FormProcess.ShowDialog(this, UICommands, arguments: Commands.Reset(ResetMode.Mixed, Revision.Guid, quiet: false), Module.WorkingDir, input: null, useDialogSettings: true);
+            success = RunReset(ResetMode.Mixed);
         }
         else if (Hard.IsChecked == true)
         {
@@ -113,11 +120,13 @@ public partial class FormResetCurrentBranch : GitModuleForm
                     return;
                 }
 
-                ObjectId currentCheckout = Module.GetCurrentCheckout();
-                success = FormProcess.ShowDialog(this, UICommands, arguments: Commands.Reset(ResetMode.Hard, Revision.Guid, quiet: false), Module.WorkingDir, input: null, useDialogSettings: true);
-                if (success && currentCheckout != Revision.ObjectId)
+                ObjectId currentCheckout = module.GetCurrentCheckout();
+                success = RunReset(ResetMode.Hard);
+
+                // Close all can arrive while Git performs the reset.
+                if (success && !HasClosed && currentCheckout != Revision.ObjectId)
                 {
-                    UICommands.UpdateSubmodules(this);
+                    commands.UpdateSubmodules(this);
                 }
             }
             else
@@ -127,22 +136,27 @@ public partial class FormResetCurrentBranch : GitModuleForm
         }
         else if (Merge.IsChecked == true)
         {
-            success = FormProcess.ShowDialog(this, UICommands, arguments: Commands.Reset(ResetMode.Merge, Revision.Guid, quiet: false), Module.WorkingDir, input: null, useDialogSettings: true);
+            success = RunReset(ResetMode.Merge);
         }
         else if (Keep.IsChecked == true)
         {
-            success = FormProcess.ShowDialog(this, UICommands, arguments: Commands.Reset(ResetMode.Keep, Revision.Guid, quiet: false), Module.WorkingDir, input: null, useDialogSettings: true);
+            success = RunReset(ResetMode.Keep);
         }
 
         // Only a completed reset makes it safe to update submodules to the target checkout.
-        if (success && updateSubmodules)
+        // Close all can also arrive during the first submodule update.
+        if (success && updateSubmodules && !HasClosed)
         {
-            UICommands.StartUpdateSubmodulesDialog(this);
+            commands.StartUpdateSubmodulesDialog(this);
         }
 
-        UICommands.RepoChangedNotifier.Notify();
+        commands.RepoChangedNotifier.Notify();
         DialogResult = success ? WinFormsShims.DialogResult.OK : WinFormsShims.DialogResult.Cancel;
         Close();
+
+        bool RunReset(ResetMode mode)
+            => FormProcess.ShowDialog(this, commands, arguments: Commands.Reset(mode, Revision.Guid, quiet: false),
+                module.WorkingDir, input: null, useDialogSettings: true);
     }
 
     private void Cancel_Click(object? sender, EventArgs e)

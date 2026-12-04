@@ -5,7 +5,11 @@ param(
 
     [switch]$OpenViewMenu,
 
-    [switch]$CheckPlugins
+    [switch]$CheckPlugins,
+
+    [switch]$PrivateDesktop,
+
+    [string]$ApplicationOutput
 )
 
 $ErrorActionPreference = "Stop"
@@ -30,7 +34,11 @@ if ([string]::IsNullOrWhiteSpace($EvidenceDirectory))
     $EvidenceDirectory = Join-Path $repositoryRoot "eng/avalonia/parity-evidence/P0.6/windows"
 }
 
-$applicationOutput = Join-Path $repositoryRoot "artifacts/Debug/bin/GitExtensions.Avalonia/net10.0"
+if (-not $ApplicationOutput)
+{
+    $ApplicationOutput = Join-Path $repositoryRoot "artifacts/Debug/bin/GitExtensions.Avalonia/net10.0"
+}
+$applicationOutput = (Resolve-Path -LiteralPath $ApplicationOutput).ProviderPath
 $sourceApplication = Join-Path $applicationOutput "GitExtensions.Avalonia.exe"
 if (-not [IO.File]::Exists($sourceApplication))
 {
@@ -40,7 +48,8 @@ if (-not [IO.File]::Exists($sourceApplication))
 $captureScript = Join-Path $repositoryRoot "eng/avalonia/Capture-SmokeWindow.ps1"
 $temporaryParent = [IO.Path]::GetTempPath().TrimEnd([IO.Path]::DirectorySeparatorChar)
 $smokeRoot = Join-Path $temporaryParent "gitextensions-p06-runtime-$([Guid]::NewGuid().ToString('N'))"
-$fixtureRepository = Join-Path $smokeRoot "repository-$([Guid]::NewGuid().ToString('N'))"
+$fixtureRoot = Join-Path $smokeRoot "fixture"
+$fixtureRepository = Join-Path $fixtureRoot "repository"
 $settingsRoot = Join-Path $smokeRoot "settings"
 $runtimeRoot = Join-Path $smokeRoot "runtime"
 $application = Join-Path $runtimeRoot "GitExtensions.Avalonia.exe"
@@ -50,15 +59,6 @@ $stderrTask = $null
 $outputCaptured = $false
 $registryScope = $null
 $smokeManifest = $null
-
-function Invoke-Git
-{
-    & git @args
-    if ($LASTEXITCODE -ne 0)
-    {
-        throw "Git failed with exit code $LASTEXITCODE."
-    }
-}
 
 function New-HardLinkedRuntime
 {
@@ -97,7 +97,6 @@ function New-HardLinkedRuntime
 
 try
 {
-    [IO.Directory]::CreateDirectory($fixtureRepository) | Out-Null
     [IO.Directory]::CreateDirectory($settingsRoot) | Out-Null
     [IO.Directory]::CreateDirectory($runtimeRoot) | Out-Null
     [IO.Directory]::CreateDirectory($EvidenceDirectory) | Out-Null
@@ -127,6 +126,26 @@ try
 
     $registryScope.ProveAsync((Join-Path $applicationOutput "GitExtensions.Avalonia.runtimeconfig.json")).GetAwaiter().GetResult()
 
+    if ($PrivateDesktop -and $BrowseWindow)
+    {
+        $startupPreferences = [Microsoft.Win32.Registry]::CurrentUser.CreateSubKey($registryScope.RegistryPath + '\Software\GitExtensions')
+        try
+        {
+            $startupPreferences.SetValue('CheckSettings', 'false')
+        }
+        finally
+        {
+            $startupPreferences.Dispose()
+        }
+    }
+
+    $fixtureBuilder = Join-Path $repositoryRoot "eng/avalonia/build-representative-repository.py"
+    & python $fixtureBuilder $fixtureRoot > (Join-Path $EvidenceDirectory "repository.json")
+    if ($LASTEXITCODE -ne 0)
+    {
+        throw "The representative smoke repository could not be created."
+    }
+
     New-HardLinkedRuntime -Source $applicationOutput -Destination $runtimeRoot
     if (-not [IO.Directory]::Exists($fixtureRepository))
     {
@@ -139,13 +158,6 @@ try
     [IO.File]::WriteAllText(
         (Join-Path $runtimeRoot "GitExtensions.settings"),
         "<?xml version=`"1.0`" encoding=`"utf-8`"?>`r`n<dictionary>`r`n  <item>`r`n    <key><string>CheckSettings</string></key>`r`n    <value><string>false</string></value>`r`n  </item>`r`n  <item>`r`n    <key><string>translation</string></key>`r`n    <value><string>English</string></value>`r`n  </item>`r`n</dictionary>`r`n")
-
-    Invoke-Git -C $fixtureRepository init --quiet --initial-branch=main
-    Invoke-Git -C $fixtureRepository config user.name "P0.6 Runtime Smoke"
-    Invoke-Git -C $fixtureRepository config user.email "p06-smoke@example.invalid"
-    [IO.File]::WriteAllText((Join-Path $fixtureRepository "smoke.txt"), "runtime smoke`r`n")
-    Invoke-Git -C $fixtureRepository add smoke.txt
-    Invoke-Git -C $fixtureRepository -c commit.gpgSign=false commit --quiet -m initial
 
     $stdoutLog = Join-Path $EvidenceDirectory "stdout.log"
     $stderrLog = Join-Path $EvidenceDirectory "stderr.log"
@@ -166,6 +178,9 @@ try
     $startInfo.CreateNoWindow = $true
     $startInfo.RedirectStandardOutput = $true
     $startInfo.RedirectStandardError = $true
+    $profilePath = Join-Path $settingsRoot "home"
+    [IO.Directory]::CreateDirectory($profilePath) | Out-Null
+    $startInfo.EnvironmentVariables["USERPROFILE"] = $profilePath
     $startInfo.EnvironmentVariables["APPDATA"] = Join-Path $settingsRoot "roaming"
     $startInfo.EnvironmentVariables["LOCALAPPDATA"] = Join-Path $settingsRoot "local"
     $startInfo.EnvironmentVariables["GIT_CONFIG_GLOBAL"] = "NUL"
@@ -202,7 +217,7 @@ try
 
         if ($firstTitle -like '*Settings - Checklist*')
         {
-            & $captureScript -TitlePattern 'Settings - Checklist' -ProcessId $process.Id -OutputPath $prerequisiteScreenshot -TimeoutSeconds 15 | Out-Null
+            & $captureScript -TitlePattern 'Settings - Checklist' -ProcessId $process.Id -OutputPath $prerequisiteScreenshot -TimeoutSeconds 15 -PrivateDesktop:$PrivateDesktop | Out-Null
             if (-not $process.CloseMainWindow())
             {
                 throw 'The startup checklist could not be closed to inspect the browse window.'
@@ -216,6 +231,7 @@ try
         ProcessId = $process.Id
         OutputPath = $screenshot
         TimeoutSeconds = 45
+        PrivateDesktop = $PrivateDesktop
     }
     if ($OpenViewMenu)
     {
@@ -347,7 +363,7 @@ finally
             {
                 # Git creates hidden/read-only metadata in the disposable repository. Clear only
                 # that repository's attributes; the runtime uses hard links to build output.
-                Get-ChildItem -LiteralPath $fixtureRepository -Recurse -Force -ErrorAction SilentlyContinue |
+                Get-ChildItem -LiteralPath $fixtureRoot -Recurse -Force -ErrorAction SilentlyContinue |
                     Where-Object {
                         $_.Attributes -band ([IO.FileAttributes]::Hidden -bor [IO.FileAttributes]::ReadOnly)
                     } |

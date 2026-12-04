@@ -68,8 +68,8 @@ public partial class FormCleanupRepository : GitModuleForm
         string? includePathArgument = GetInclusivePathArgumentFromGui();
         string? excludePathArguments = GetExclusivePathArgumentFromGui();
         CleanMode mode = GetCleanMode();
-        ArgumentString cleanUpCmd = Commands.Clean(mode, dryRun, directories: RemoveDirectories.IsChecked == true,
-            paths: includePathArgument, excludes: excludePathArguments);
+        bool directories = RemoveDirectories.IsChecked == true;
+        ArgumentString cleanUpCmd = Commands.Clean(mode, dryRun, directories, paths: includePathArgument, excludes: excludePathArguments);
 
         bool cleanSucceeded = FormProcess.ShowDialog(this, UICommands, arguments: cleanUpCmd, Module.WorkingDir, input: null, useDialogSettings: true, out string cmdOutput);
         PreviewOutput.Text = EnvUtils.ReplaceLinuxNewLinesDependingOnPlatform(cmdOutput);
@@ -77,7 +77,7 @@ public partial class FormCleanupRepository : GitModuleForm
         // Continue into submodules only after the repository command reports success.
         if (cleanSucceeded && CleanSubmodules.IsChecked == true)
         {
-            ArgumentString cleanSubmodulesCmd = Commands.CleanSubmodules(mode, dryRun, directories: RemoveDirectories.IsChecked == true, paths: includePathArgument);
+            ArgumentString cleanSubmodulesCmd = Commands.CleanSubmodules(mode, dryRun, directories, paths: includePathArgument);
             cmdOutput = FormProcess.ReadDialog(this, UICommands, arguments: cleanSubmodulesCmd, Module.WorkingDir, input: null, useDialogSettings: true);
             PreviewOutput.Text += EnvUtils.ReplaceLinuxNewLinesDependingOnPlatform(cmdOutput);
         }
@@ -185,26 +185,9 @@ public partial class FormCleanupRepository : GitModuleForm
 
     private string? RequestUserFolderPath()
     {
-        if (!PortalPickerGuard.IsAvailable())
-        {
-            return null;
-        }
-
-        FolderPickerOpenOptions options = new()
-        {
-            AllowMultiple = false,
-        };
-        if (Directory.Exists(Module.WorkingDir))
-        {
-            options.SuggestedStartLocation = DispatcherPump.Wait(() => StorageProvider.TryGetFolderFromPathAsync(Module.WorkingDir));
-        }
-
-        IReadOnlyList<IStorageFolder> folders = DispatcherPump.Wait(() => PortalPickerGuard.OpenFolderPickerAsync(StorageProvider, options));
-        string? selectedPath = folders.FirstOrDefault()?.TryGetLocalPath();
-
-        string? subFoldersToClean;
-        if (string.IsNullOrEmpty(selectedPath)
-            || !(subFoldersToClean = selectedPath).StartsWith(Module.WorkingDir)
+        string? subFoldersToClean = NativePicker.PickPath(this, new FolderPickerOpenOptions(), Module.WorkingDir);
+        if (string.IsNullOrEmpty(subFoldersToClean)
+            || !subFoldersToClean.StartsWith(Module.WorkingDir)
             || !Directory.Exists(subFoldersToClean)
             || subFoldersToClean.Equals(PathUtil.RemoveTrailingPathSeparator(Module.WorkingDirGitDir)))
         {
@@ -224,26 +207,8 @@ public partial class FormCleanupRepository : GitModuleForm
 
     private string? RequestUserFilePath()
     {
-        if (!PortalPickerGuard.IsAvailable())
-        {
-            return null;
-        }
-
-        FilePickerOpenOptions options = new()
-        {
-            AllowMultiple = false,
-        };
-        if (Directory.Exists(Module.WorkingDir))
-        {
-            options.SuggestedStartLocation = DispatcherPump.Wait(() => StorageProvider.TryGetFolderFromPathAsync(Module.WorkingDir));
-        }
-
-        IReadOnlyList<IStorageFile> files = DispatcherPump.Wait(() => PortalPickerGuard.OpenFilePickerAsync(StorageProvider, options));
-        string? selectedPath = files.FirstOrDefault()?.TryGetLocalPath();
-
-        string? fileToExclude;
-        if (string.IsNullOrEmpty(selectedPath)
-            || !(fileToExclude = selectedPath).StartsWith(Module.WorkingDir))
+        string? fileToExclude = NativePicker.PickPath(this, new FilePickerOpenOptions(), Module.WorkingDir);
+        if (string.IsNullOrEmpty(fileToExclude) || !fileToExclude.StartsWith(Module.WorkingDir))
         {
             return null;
         }

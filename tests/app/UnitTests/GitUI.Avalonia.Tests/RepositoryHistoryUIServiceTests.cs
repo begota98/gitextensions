@@ -1,7 +1,10 @@
 using Avalonia.Controls;
+using Avalonia.Controls.Primitives;
 using Avalonia.Headless.NUnit;
 using Avalonia.Input;
 using Avalonia.Interactivity;
+using Avalonia.VisualTree;
+using CommonTestUtils;
 using GitCommands;
 using GitCommands.UserRepositoryHistory;
 using GitExtensions.Extensibility;
@@ -158,6 +161,50 @@ public sealed class RepositoryHistoryUIServiceTests
         {
             Directory.Delete(path, recursive: true);
         }
+    }
+
+    [AvaloniaTest]
+    [TestCase("cancel", false)]
+    [TestCase("cancel", true)]
+    [TestCase("selected", true)]
+    [TestCase("all", true)]
+    public async Task Invalid_repository_removal_should_follow_the_selected_command(string choice, bool hasAnotherInvalidRepository)
+    {
+        using AppSettingsTestScope settings = new();
+        using GitModuleTestHelper repository = new(nameof(RepositoryHistoryUIServiceTests));
+        string validPath = repository.Module.WorkingDir;
+        string missingPath = Path.Join(validPath, "missing-repository");
+        string otherMissingPath = Path.Join(validPath, "other-missing-repository");
+        Repository[] history = hasAnotherInvalidRepository
+            ? [new Repository(missingPath), new Repository(validPath), new Repository(otherMissingPath)]
+            : [new Repository(missingPath), new Repository(validPath)];
+        await LocalRepositoryHistory.Manager.SaveRecentHistoryAsync(history);
+        string removeSelected = TranslatedStrings.RemoveSelectedInvalidRepository;
+        string removeAll = string.Format(TranslatedStrings.RemoveAllInvalidRepositories, 2);
+        using UpstreamTaskDialogObserver observer = new(window =>
+        {
+            window.GetVisualDescendants().OfType<Button>()
+                .Any(button => button.Content is AccessText text && text.Text == removeAll)
+                .Should().Be(hasAnotherInvalidRepository);
+            UpstreamTaskDialogObserver.Click(window, choice switch
+            {
+                "selected" => removeSelected,
+                "all" => removeAll,
+                _ => "Cancel",
+            });
+        });
+
+        new InvalidRepositoryRemover().ShowDeleteInvalidRepositoryDialog(missingPath).Should().Be(choice != "cancel");
+
+        observer.Count.Should().Be(1);
+        observer.Failure.Should().BeNull();
+        IEnumerable<string> expected = history.Select(item => item.Path).Where(path => choice switch
+        {
+            "selected" => path != missingPath,
+            "all" => path == validPath,
+            _ => true,
+        });
+        (await LocalRepositoryHistory.Manager.LoadRecentHistoryAsync()).Select(item => item.Path).Should().Equal(expected);
     }
 
     [AvaloniaTest]
@@ -334,7 +381,7 @@ public sealed class RepositoryHistoryUIServiceTests
         using AppSettingsTestScope settings = new();
         using SplitSettingsScope splitSettings = new();
         using WorkingDirectoryTestSupport.HistoryStorageScope storage = new();
-        AppSettings.MaxTopRepositories = topCount;
+        AppSettings.MaxTopRepositories.Value = topCount;
         Repository[] repositories = [.. Enumerable.Range(0, count).Select(index => new Repository($"Group {index}"))];
         storage.Storage.Load(Arg.Any<string>()).Returns(repositories);
         ToolStripDropDownItem container = new();
@@ -442,20 +489,20 @@ public sealed class RepositoryHistoryUIServiceTests
 
         public SplitSettingsScope()
         {
-            AppSettings.MaxTopRepositories = 1;
+            AppSettings.MaxTopRepositories.Value = 1;
             AppSettings.HideTopRepositoriesFromRecentList.Value = true;
-            AppSettings.SortTopRepos = false;
-            AppSettings.SortRecentRepos = false;
-            AppSettings.ShorteningRecentRepoPathStrategy = ShorteningRecentRepoPathStrategy.None;
+            AppSettings.SortTopRepos.Value = false;
+            AppSettings.SortRecentRepos.Value = false;
+            AppSettings.ShorteningRecentRepoPathStrategy.Value = ShorteningRecentRepoPathStrategy.None;
         }
 
         public void Dispose()
         {
-            AppSettings.MaxTopRepositories = _maximum;
+            AppSettings.MaxTopRepositories.Value = _maximum;
             AppSettings.HideTopRepositoriesFromRecentList.Value = _hideTop;
-            AppSettings.SortTopRepos = _sortTop;
-            AppSettings.SortRecentRepos = _sortRecent;
-            AppSettings.ShorteningRecentRepoPathStrategy = _shortening;
+            AppSettings.SortTopRepos.Value = _sortTop;
+            AppSettings.SortRecentRepos.Value = _sortRecent;
+            AppSettings.ShorteningRecentRepoPathStrategy.Value = _shortening;
         }
     }
 }

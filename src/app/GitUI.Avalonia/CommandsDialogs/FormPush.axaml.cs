@@ -49,6 +49,14 @@ public sealed partial class FormPush : GitModuleForm
     private string? _selectedBranch;
     private ConfigFileRemote? _selectedRemote;
     private string? _selectedRemoteBranchName;
+
+    // The native process window and confirmations pump the dispatcher while a push is active.
+    private sealed record PushRequest(IGitUICommands Commands, IGitModule Module)
+    {
+        public ConfigFileRemote? Remote { get; set; }
+        public string? PullRequestUrl { get; set; }
+    }
+
     private IReadOnlyList<IGitRef> _gitRefs = [];
 
     private readonly IConfigFileRemoteSettingsManager _remotesManager = null!;
@@ -242,7 +250,9 @@ public sealed partial class FormPush : GitModuleForm
 
     private void PushClick(object? sender, EventArgs e)
     {
-        DialogResult = PushChanges(this)
+        bool success = PushChanges(this);
+
+        DialogResult = success
             ? WinFormsShims.DialogResult.OK
             : WinFormsShims.DialogResult.None;
     }
@@ -281,6 +291,7 @@ public sealed partial class FormPush : GitModuleForm
 
     private bool PushChanges(WinFormsShims.IWin32Window? owner)
     {
+        PushRequest request = new(UICommands, Module);
         ErrorOccurred = false;
         bool pushToUrl = PushToUrl.IsChecked == true;
         string destination;
@@ -303,7 +314,8 @@ public sealed partial class FormPush : GitModuleForm
         else
         {
             /* PushToRemote.IsChecked */
-            if (!CheckIfRemoteExist() || _NO_TRANSLATE_Remotes.SelectedItem is not string selectedRemoteName)
+            // Closing the Remotes manager can dispatch a repository notification.
+            if (!CheckIfRemoteExist() || !OwnsPush(request) || _NO_TRANSLATE_Remotes.SelectedItem is not string selectedRemoteName)
             {
                 ErrorOccurred = true;
                 return false;
@@ -316,12 +328,22 @@ public sealed partial class FormPush : GitModuleForm
                 return false;
             }
 
-            destination = _selectedRemote.Name;
+            request.Remote = _selectedRemote;
+            destination = request.Remote.Name;
             remote = destination.Trim();
-            StartPageant(_selectedRemote.Name);
+            StartPageant(destination);
+
+            // The Windows agent can wait for authentication while Close all is pending.
+            if (!OwnsPush(request))
+            {
+                return false;
+            }
         }
 
-        if (TabControlTagBranch.SelectedItem == TagTab && string.IsNullOrWhiteSpace(TagComboBox.Text))
+        request.PullRequestUrl = request.Remote?.Url ?? _selectedRemote?.Url;
+        object? pushTab = TabControlTagBranch.SelectedItem;
+        string tag = TagComboBox.Text?.Trim() ?? string.Empty;
+        if (pushTab == TagTab && tag.Length == 0)
         {
             MessageBoxes.Show(owner, _selectTag.Text, TranslatedStrings.Error, WinFormsShims.MessageBoxButtons.OK, WinFormsShims.MessageBoxIcon.Error);
             return false;
@@ -330,7 +352,13 @@ public sealed partial class FormPush : GitModuleForm
         // controls can be accessed only from UI thread
         string localBranch = _NO_TRANSLATE_Branch.Text?.Trim() ?? string.Empty;
         string remoteBranch = RemoteBranch.Text?.Trim() ?? string.Empty;
-        if (TabControlTagBranch.SelectedItem == BranchTab
+        int recursiveSubmodules = RecursiveSubmodules.SelectedIndex;
+        bool replaceTrackingReference = ReplaceTrackingReference.IsChecked == true;
+        bool createPullRequest = _createPullRequestCB.IsChecked == true;
+        bool forcePushBranches = ForcePushBranches.IsChecked == true;
+        ForcePushOptions forceOption = GetForcePushOption();
+        GitPushAction[] multipleBranchActions = pushTab == BranchTab || pushTab == TagTab ? [] : GetMultipleBranchActions();
+        if (pushTab == BranchTab
             && localBranch != AllRefs
             && (string.IsNullOrWhiteSpace(localBranch)
                 || localBranch == DetachedHeadParser.DetachedBranch
@@ -348,12 +376,12 @@ public sealed partial class FormPush : GitModuleForm
         // (as far as we know since we are disconnected....)
         // Ask if this is really what the user wants
         if (!pushToUrl
-            && TabControlTagBranch.SelectedItem == BranchTab
+            && pushTab == BranchTab
             && localBranch != AllRefs
             && !Module.IsBareRepository()
-            && _selectedRemote is not null
-            && remoteBranch != _remotesManager.GetDefaultPushRemote(_selectedRemote, localBranch)
-            && !IsBranchKnownToRemote(_selectedRemote.Name, remoteBranch)
+            && request.Remote is not null
+            && remoteBranch != _remotesManager.GetDefaultPushRemote(request.Remote, localBranch)
+            && !IsBranchKnownToRemote(request.Remote.Name, remoteBranch)
             && !MessageBoxes.ConfirmSuppressible(owner ?? this, _branchNewForRemote.Text, _pushCaption.Text, AppSettings.DontConfirmPushNewBranch))
         {
             return false;
@@ -374,25 +402,91 @@ public sealed partial class FormPush : GitModuleForm
         if (pushToUrl)
         {
             ThreadHelper.JoinableTaskFactory.Run(() => RepositoryHistoryManager.Remotes.AddAsMostRecentAsync(destination));
+
+            // Saving recent remotes can yield to a close.
+            if (!OwnsPush(request))
+            {
+                return false;
+            }
         }
 
-        AppSettings.RecursiveSubmodules = Math.Max(RecursiveSubmodules.SelectedIndex, 0);
+        AppSettings.RecursiveSubmodules.Value = Math.Max(recursiveSubmodules, 0);
         ArgumentString pushArguments;
-        if (TabControlTagBranch.SelectedItem == BranchTab)
+        if (pushTab == BranchTab)
         {
             pushArguments = localBranch == AllRefs
-                ? Commands.PushAll(destination, GetForcePushOption(), track, RecursiveSubmodules.SelectedIndex)
-                : Commands.Push(destination, Module.FormatBranchName(localBranch), remoteBranch, GetForcePushOption(), track, RecursiveSubmodules.SelectedIndex);
+                ? Commands.PushAll(destination, forceOption, track, recursiveSubmodules)
+                : Commands.Push(destination, Module.FormatBranchName(localBranch), remoteBranch, forceOption, track, recursiveSubmodules);
         }
-        else if (TabControlTagBranch.SelectedItem == TagTab)
+        else if (pushTab == TagTab)
         {
-            string tag = TagComboBox.Text?.Trim() ?? string.Empty;
             bool pushAllTags = tag == AllRefs;
-            pushArguments = Commands.PushTag(destination, pushAllTags ? string.Empty : tag, pushAllTags, GetForcePushOption());
+            pushArguments = Commands.PushTag(destination, pushAllTags ? string.Empty : tag, pushAllTags, forceOption);
         }
         else
         {
             // Push Multiple Branches Tab selected
+            if (multipleBranchActions.Length == 0)
+            {
+                return false;
+            }
+
+            pushArguments = Commands.PushMultiple(destination, multipleBranchActions);
+        }
+
+        // A before-push script can close the dialog or change its repository.
+        bool success = ScriptsRunner.RunEventScripts(ScriptEvent.BeforePush, this);
+        if (!success || !OwnsPush(request))
+        {
+            return false;
+        }
+
+        _selectedBranch = localBranch;
+        _selectedRemoteBranchName = remoteBranch;
+        _candidateForRebasingMergeCommit = !pushToUrl && localBranch != AllRefs && pushTab == BranchTab;
+
+        using FormRemoteProcess form = new(request.Commands, pushArguments)
+        {
+            Remote = remote,
+            Text = string.Format(_pushToCaption.Text, destination),
+            HandleOnExitCallback = (ref bool isError, FormProcess process) => HandlePushOnExit(ref isError, process, request),
+        };
+        form.ShowDialog(owner);
+        ErrorOccurred = form.ErrorOccurred();
+
+        // Invalidate the cached git config so that tracking info written by git (e.g. via --set-upstream) is picked up on the next refresh.
+        request.Commands.Module.InvalidateGitSettings();
+
+        // Close all can arrive while the remote process runs.
+        if (!OwnsPush(request))
+        {
+            return !ErrorOccurred;
+        }
+
+        if (!Module.InTheMiddleOfAction() && !ErrorOccurred)
+        {
+            ScriptsRunner.RunEventScripts(ScriptEvent.AfterPush, this);
+
+            // An after-push script can close the dialog or change its repository.
+            if (createPullRequest && OwnsPush(request))
+            {
+                if (PluginRegistry.TryGetGitHosterForModule(Module) is not null)
+                {
+                    UICommands.StartCreatePullRequest(owner);
+                }
+                else
+                {
+                    TryOpenAzureDevOpsPullRequestInBrowser(request.PullRequestUrl);
+                }
+            }
+
+            return true;
+        }
+
+        return false;
+
+        GitPushAction[] GetMultipleBranchActions()
+        {
             List<GitPushAction> pushActions = [];
             foreach (DataRow row in _branchTable?.Rows.Cast<DataRow>() ?? [])
             {
@@ -421,58 +515,12 @@ public sealed partial class FormPush : GitModuleForm
                 }
             }
 
-            if (pushActions.Count == 0)
-            {
-                return false;
-            }
-
-            pushArguments = Commands.PushMultiple(destination, pushActions);
+            return [.. pushActions];
         }
-
-        bool success = ScriptsRunner.RunEventScripts(ScriptEvent.BeforePush, this);
-        if (!success)
-        {
-            return false;
-        }
-
-        _selectedBranch = localBranch;
-        _selectedRemoteBranchName = remoteBranch;
-        _candidateForRebasingMergeCommit = !pushToUrl && localBranch != AllRefs && TabControlTagBranch.SelectedItem == BranchTab;
-
-        using FormRemoteProcess form = new(UICommands, pushArguments)
-        {
-            Remote = remote,
-            Text = string.Format(_pushToCaption.Text, destination),
-            HandleOnExitCallback = HandlePushOnExit,
-        };
-        form.ShowDialog(owner);
-        ErrorOccurred = form.ErrorOccurred();
-
-        // Invalidate the cached git config so that tracking info written by git (e.g. via --set-upstream) is picked up on the next refresh.
-        Module.InvalidateGitSettings();
-        if (!Module.InTheMiddleOfAction() && !ErrorOccurred)
-        {
-            ScriptsRunner.RunEventScripts(ScriptEvent.AfterPush, this);
-            if (_createPullRequestCB.IsChecked == true)
-            {
-                if (PluginRegistry.TryGetGitHosterForModule(Module) is not null)
-                {
-                    UICommands.StartCreatePullRequest(owner);
-                }
-                else
-                {
-                    TryOpenAzureDevOpsPullRequestInBrowser();
-                }
-            }
-
-            return true;
-        }
-
-        return false;
 
         bool ConfirmForcePush()
         {
-            if (ForcePushBranches.IsChecked != true)
+            if (!forcePushBranches)
             {
                 return true;
             }
@@ -488,6 +536,7 @@ public sealed partial class FormPush : GitModuleForm
             {
                 ForcePushBranches.IsChecked = false;
                 ckForceWithLease.IsChecked = true;
+                forceOption = pushTab == TagTab ? ForcePushOptions.Force : ForcePushOptions.ForceWithLease;
             }
 
             return choice != WinFormsShims.DialogResult.Cancel;
@@ -495,8 +544,8 @@ public sealed partial class FormPush : GitModuleForm
 
         bool? ShouldUpdateTrackingReference()
         {
-            bool track = ReplaceTrackingReference.IsChecked == true;
-            if (track || localBranch == AllRefs || string.IsNullOrWhiteSpace(remoteBranch) || _selectedRemote is null)
+            bool track = replaceTrackingReference;
+            if (track || localBranch == AllRefs || string.IsNullOrWhiteSpace(remoteBranch) || request.Remote is null)
             {
                 return track;
             }
@@ -531,6 +580,9 @@ public sealed partial class FormPush : GitModuleForm
         }
     }
 
+    private bool OwnsPush(PushRequest request)
+        => HasRepositoryContext(request.Commands, request.Module);
+
     private ForcePushOptions GetForcePushOption()
     {
         /* tags cannot be pushed using --force-with-lease */
@@ -545,27 +597,28 @@ public sealed partial class FormPush : GitModuleForm
             : ForcePushOptions.DoNotForce;
     }
 
-    private bool IsRebasingMergeCommit()
+    private bool IsRebasingMergeCommit(ConfigFileRemote? remote)
     {
         if (AppSettings.DefaultPullAction != GitPullAction.Rebase
             || !_candidateForRebasingMergeCommit
             || _selectedBranch != _currentBranchName
-            || _selectedRemote != _currentBranchRemote
-            || string.IsNullOrWhiteSpace(_selectedRemote?.Name))
+            || remote != _currentBranchRemote
+            || string.IsNullOrWhiteSpace(remote?.Name))
         {
             return false;
         }
 
-        return Module.ExistsMergeCommit($"{_selectedRemote.Name}/{_selectedRemoteBranchName}", _selectedBranch);
+        return Module.ExistsMergeCommit($"{remote.Name}/{_selectedRemoteBranchName}", _selectedBranch);
     }
 
-    private bool HandlePushOnExit(ref bool isError, FormProcess form)
+    private bool HandlePushOnExit(ref bool isError, FormProcess form, PushRequest request)
     {
         // there is no way to pull to not current branch
         // auto pull from URL not supported. See https://github.com/gitextensions/gitextensions/issues/1887
         if (!isError
             || _selectedBranch != _currentBranchName
-            || PushToRemote.IsChecked != true
+            || request.Remote?.Name is null
+            || !OwnsPush(request)
             || string.IsNullOrWhiteSpace(_currentBranchName))
         {
             return false;
@@ -584,6 +637,7 @@ public sealed partial class FormPush : GitModuleForm
         }
 
         (GitPullAction pullAction, bool forcePush) = AskForAutoPullOnPushRejectedAction(form, match.Groups["currBranch"].Success);
+
         if (forcePush)
         {
             // Note that WSL may add other arguments prior to the actual command so "push" may not be first.
@@ -619,7 +673,7 @@ public sealed partial class FormPush : GitModuleForm
             return false;
         }
 
-        if (IsRebasingMergeCommit())
+        if (IsRebasingMergeCommit(request.Remote))
         {
             MessageBoxes.ShowError(
                 form,
@@ -628,18 +682,15 @@ public sealed partial class FormPush : GitModuleForm
             return false;
         }
 
-        if (_selectedRemote?.Name is null)
-        {
-            return false;
-        }
-
-        UICommands.StartPullDialogAndPullImmediately(
+        request.Commands.StartPullDialogAndPullImmediately(
             out bool pullCompleted,
             form,
             _selectedRemoteBranchName,
-            _selectedRemote.Name,
+            request.Remote.Name,
             pullAction);
-        if (!pullCompleted)
+
+        // The automatic pull runs scripts that can close the originating push.
+        if (!pullCompleted || !OwnsPush(request))
         {
             return false;
         }
@@ -658,7 +709,7 @@ public sealed partial class FormPush : GitModuleForm
             return (pullAction.Value, false);
         }
 
-        string defaultAction = AppSettings.DefaultPullAction switch
+        string defaultAction = AppSettings.DefaultPullAction.Value switch
         {
             GitPullAction.Fetch or GitPullAction.FetchAll or GitPullAction.FetchPruneAll => _pullActionFetch.Text,
             GitPullAction.Merge => _pullActionMerge.Text,
@@ -699,7 +750,7 @@ public sealed partial class FormPush : GitModuleForm
                     : GitPullAction.None;
         if (page.Verification.Checked && !forcePush)
         {
-            AppSettings.AutoPullOnPushRejectedAction = pullAction;
+            AppSettings.AutoPullOnPushRejectedAction.Value = pullAction;
         }
 
         return (pullAction.Value, forcePush);
@@ -1448,9 +1499,8 @@ public sealed partial class FormPush : GitModuleForm
     ///  Opens the Azure DevOps "create pull request" page in the default browser
     ///  for the currently selected remote and branch.
     /// </summary>
-    private void TryOpenAzureDevOpsPullRequestInBrowser()
+    private void TryOpenAzureDevOpsPullRequestInBrowser(string? remoteUrl)
     {
-        string? remoteUrl = _selectedRemote?.Url;
         if (string.IsNullOrWhiteSpace(remoteUrl))
         {
             return;

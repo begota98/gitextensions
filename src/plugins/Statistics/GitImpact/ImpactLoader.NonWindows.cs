@@ -4,6 +4,7 @@ using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
 using GitExtUtils;
 using GitUI;
+using Microsoft.VisualStudio.Threading;
 
 namespace GitExtensions.Plugins.GitImpact;
 
@@ -121,9 +122,11 @@ public sealed class ImpactLoader : IDisposable
 
     private async Task ExecuteAsync(CancellationToken token)
     {
-        IReadOnlyList<Task> tasks = GetTasks(token);
         try
         {
+            await TaskScheduler.Default.SwitchTo(alwaysYield: true);
+            token.ThrowIfCancellationRequested();
+            IReadOnlyList<Task> tasks = GetTasks(token);
             await Task.WhenAll(tasks);
         }
         finally
@@ -136,12 +139,23 @@ public sealed class ImpactLoader : IDisposable
         }
     }
 
-    // The portable Git API loads asynchronously; start tasks after enumerating valid repositories.
+    // The portable Git API starts the main request independently of submodule discovery.
     private IReadOnlyList<Task> GetTasks(CancellationToken token)
     {
-        List<IGitModule> modules = [_module];
-        if (ShowSubmodules)
+        Task mainModule = LoadAndPublishAsync(_module);
+        return ShowSubmodules ? [mainModule, LoadSubmodulesAsync()] : [mainModule];
+
+        async Task LoadAndPublishAsync(IGitModule module)
         {
+            List<Commit> commitsBatch = await LoadModuleInfo(module, token);
+            await _operations.JoinableTaskFactory.SwitchToMainThreadAsync(token);
+            token.ThrowIfCancellationRequested();
+            CommitLoaded?.Invoke(commitsBatch);
+        }
+
+        async Task LoadSubmodulesAsync()
+        {
+            List<IGitModule> modules = [];
             foreach (string submoduleName in _module.GetSubmodulesLocalPaths())
             {
                 token.ThrowIfCancellationRequested();
@@ -151,16 +165,8 @@ public sealed class ImpactLoader : IDisposable
                     modules.Add(submodule);
                 }
             }
-        }
 
-        return modules.Select(LoadAndPublishAsync).ToArray();
-
-        async Task LoadAndPublishAsync(IGitModule module)
-        {
-            List<Commit> commitsBatch = await LoadModuleInfo(module, token);
-            await _operations.JoinableTaskFactory.SwitchToMainThreadAsync(token);
-            token.ThrowIfCancellationRequested();
-            CommitLoaded?.Invoke(commitsBatch);
+            await Task.WhenAll(modules.Select(LoadAndPublishAsync));
         }
     }
 

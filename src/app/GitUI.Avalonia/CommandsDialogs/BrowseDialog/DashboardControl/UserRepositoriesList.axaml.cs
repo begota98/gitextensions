@@ -83,18 +83,24 @@ public partial class UserRepositoriesList : GitExtensionsControl
     private ListBoxItem? _hoveredItem;
     private readonly RepositoryGroupItem _lvgRecentRepositories;
     private bool _hasInvalidRepos;
-    private ListBoxItem? _rightClickedItem;
+
+    // Avalonia recycles the native container before a retained popup may open.
+    private RepositoryListItem? _rightClickedItem;
 
     // Avalonia ListBox has no Groups collection; retain the source group identities beside its flattened rows.
     private RepositoryGroupItem[] _groups = [];
     private bool _isSubscribed;
     private IRepositoryHistoryUIService? _repositoryHistoryUIService;
+    private long _metadataRequestVersion;
+    private bool _refreshRepositoriesOnAttach;
+    private long _categoryActionOwnerVersion;
 
     public event EventHandler<GitModuleEventArgs>? GitModuleChanged;
 
+    // Use the host path comparison when the Dashboard writes a category.
     private IUserRepositoriesListController Controller
         => field ??= new UserRepositoriesListController(
-            RepositoryHistoryManager.Locals,
+            LocalRepositoryHistory.Manager,
             new InvalidRepositoryRemover(),
             ServiceProvider.GetRequiredService<IRepositoryCurrentBranchNameCache>());
 
@@ -336,6 +342,7 @@ public partial class UserRepositoriesList : GitExtensionsControl
         if (_repositoryHistoryUIService is not null && _isSubscribed)
         {
             _repositoryHistoryUIService.HistoryChanged -= RepositoryHistoryUIService_HistoryChanged;
+            _isSubscribed = false;
         }
 
         _repositoryHistoryUIService = repositoryHistoryUIService;
@@ -349,6 +356,7 @@ public partial class UserRepositoriesList : GitExtensionsControl
 
     public void ShowRecentRepositories(bool reloadData = true)
     {
+        long request = Interlocked.Increment(ref _metadataRequestVersion);
         if (reloadData)
         {
             Controller.ClearCache();
@@ -357,6 +365,12 @@ public partial class UserRepositoriesList : GitExtensionsControl
         IReadOnlyList<RecentRepoInfo> recentRepositories;
         IReadOnlyList<RecentRepoInfo> favouriteRepositories;
         (recentRepositories, favouriteRepositories) = Controller.PreRenderRepositories(textBoxSearch.Text ?? string.Empty);
+
+        // The native retained list can detach or start a later refresh while history is being read.
+        if (request != Volatile.Read(ref _metadataRequestVersion))
+        {
+            return;
+        }
 
         Size tileSize = recentRepositories.Count > 0 || favouriteRepositories.Count > 0
             ? GetTileSize(recentRepositories, favouriteRepositories)
@@ -405,10 +419,20 @@ public partial class UserRepositoriesList : GitExtensionsControl
         {
             ThreadHelper.FileAndForget(async () =>
             {
+                if (request != Volatile.Read(ref _metadataRequestVersion))
+                {
+                    return;
+                }
+
                 bool isValidGitDir = controller.IsValidGitWorkingDir(item.Repository.Repo.Path);
+                if (request != Volatile.Read(ref _metadataRequestVersion))
+                {
+                    return;
+                }
+
                 string branchName = isValidGitDir ? controller.GetCurrentBranchName(item.Repository.Repo.Path) : string.Empty;
                 await this.SwitchToMainThreadAsync();
-                if (ReferenceEquals(listView1.ItemsSource, rows))
+                if (request == Volatile.Read(ref _metadataRequestVersion) && ReferenceEquals(listView1.ItemsSource, rows))
                 {
                     _hasInvalidRepos |= !isValidGitDir;
                     item.SetMetadata(branchName, isValidGitDir);
@@ -439,6 +463,9 @@ public partial class UserRepositoriesList : GitExtensionsControl
 
     protected override void OnDetachedFromLogicalTree(Avalonia.LogicalTree.LogicalTreeAttachmentEventArgs e)
     {
+        Interlocked.Increment(ref _metadataRequestVersion);
+        _categoryActionOwnerVersion++;
+        _refreshRepositoriesOnAttach = listView1.ItemsSource is not null;
         if (_repositoryHistoryUIService is not null && _isSubscribed)
         {
             _repositoryHistoryUIService.HistoryChanged -= RepositoryHistoryUIService_HistoryChanged;
@@ -451,15 +478,16 @@ public partial class UserRepositoriesList : GitExtensionsControl
     protected override void OnAttachedToLogicalTree(Avalonia.LogicalTree.LogicalTreeAttachmentEventArgs e)
     {
         base.OnAttachedToLogicalTree(e);
+        bool refresh = _refreshRepositoriesOnAttach;
+        _refreshRepositoriesOnAttach = false;
         ResourceManager.GitExtensionsFormBase? owner = this.GetLogicalAncestors()
             .OfType<ResourceManager.GitExtensionsFormBase>().FirstOrDefault();
         if (owner is not null && owner.TryGetUICommands(out IGitUICommands? commands)
             && commands.GetService(typeof(IRepositoryHistoryUIService)) is IRepositoryHistoryUIService history)
         {
-            bool refresh = false;
             if (!ReferenceEquals(_repositoryHistoryUIService, history))
             {
-                refresh = _repositoryHistoryUIService is not null;
+                refresh |= _repositoryHistoryUIService is not null;
                 Initialize(history);
             }
             else if (_repositoryHistoryUIService is not null && !_isSubscribed)
@@ -468,20 +496,17 @@ public partial class UserRepositoriesList : GitExtensionsControl
                 _isSubscribed = true;
                 refresh = true;
             }
-
-            if (refresh)
-            {
-                Controller.ClearCache();
-                ShowRecentRepositories(reloadData: false);
-            }
-
-            return;
         }
-
-        if (_repositoryHistoryUIService is not null && !_isSubscribed)
+        else if (_repositoryHistoryUIService is not null && !_isSubscribed)
         {
             _repositoryHistoryUIService.HistoryChanged += RepositoryHistoryUIService_HistoryChanged;
             _isSubscribed = true;
+        }
+
+        if (refresh)
+        {
+            Controller.ClearCache();
+            ShowRecentRepositories(reloadData: false);
         }
     }
 
@@ -878,9 +903,10 @@ public partial class UserRepositoriesList : GitExtensionsControl
         return dialogResult == WinFormsShims.DialogResult.Yes;
     }
 
-    private void UpdateCategoryName(string? originalName, string? newName)
+    private void UpdateCategoryName(string? originalName, string? newName, IReadOnlyList<Repository> repositories)
     {
-        foreach (Repository repository in GetRepositories().Where(r => r.Category == originalName))
+        // Native dialogs can dispatch a Dashboard refresh. Apply the change to the offered rows.
+        foreach (Repository repository in repositories.Where(r => r.Category == originalName))
         {
             ThreadHelper.JoinableTaskFactory.Run(() => Controller.AssignCategoryAsync(repository, newName));
         }
@@ -904,7 +930,12 @@ public partial class UserRepositoriesList : GitExtensionsControl
 
     private void contextMenuStrip_Opening(object? sender, CancelEventArgs e)
     {
-        RepositoryListItem? selected = listView1.SelectedItem as RepositoryListItem;
+        RepositoryListItem? selected = _rightClickedItem;
+        if (selected is not null && !listView1.Items.Contains(selected))
+        {
+            selected = null;
+        }
+
         tsmiOpenFolder.IsVisible = selected is not null;
         toolStripMenuItem1.IsVisible = selected is not null;
         tsmiCategories.IsVisible = selected is not null;
@@ -912,8 +943,9 @@ public partial class UserRepositoriesList : GitExtensionsControl
         tsmiRemoveFromList.IsVisible = selected is not null;
         tsmiRemoveMissingReposFromList.IsVisible = _hasInvalidRepos;
 
-        if (selected is null || _rightClickedItem is null)
+        if (selected is null)
         {
+            contextMenuStripRepository.Tag = null;
             e.Cancel = true;
             return;
         }
@@ -922,7 +954,7 @@ public partial class UserRepositoriesList : GitExtensionsControl
         // nested toolstrip items can't get source control
         // http://stackoverflow.com/questions/30534417/
         contextMenuStripRepository.Tag = new SelectedRepositoryItem(
-            isFavourite: (_rightClickedItem.DataContext as RepositoryListItem)?.Group != _lvgRecentRepositories,
+            isFavourite: selected.Group != _lvgRecentRepositories,
             repository: selected.Repository.Repo);
     }
 
@@ -966,8 +998,8 @@ public partial class UserRepositoriesList : GitExtensionsControl
         if (e.GetCurrentPoint(container).Properties.PointerUpdateKind == PointerUpdateKind.RightButtonPressed)
         {
             // Avalonia menu items share their owning context menu instead of WinForms SourceControl.
-            // Keep the clicked container so nested category actions resolve the same repository.
-            _rightClickedItem = container;
+            // Keep the clicked row so nested category actions resolve the same repository after recycling.
+            _rightClickedItem = item;
         }
     }
 
@@ -1128,7 +1160,8 @@ public partial class UserRepositoriesList : GitExtensionsControl
     {
         RepositoryContextAction(sender as MenuItem, selectedRepositoryItem =>
         {
-            if (PromptCategoryName(GetCategories(), originalName: null, out string? categoryName))
+            Func<bool> isCurrentOwner = CaptureCategoryActionOwner();
+            if (PromptCategoryName(GetCategories(), originalName: null, out string? categoryName) && isCurrentOwner())
             {
                 ThreadHelper.JoinableTaskFactory.Run(() => Controller.AssignCategoryAsync(selectedRepositoryItem.Repository, categoryName));
                 ShowRecentRepositories();
@@ -1145,8 +1178,8 @@ public partial class UserRepositoriesList : GitExtensionsControl
         {
             ThreadHelper.JoinableTaskFactory.Run(() =>
                 selectedRepositoryItem.IsFavourite
-                    ? RepositoryHistoryManager.Locals.RemoveFavouriteAsync(selectedRepositoryItem.Repository.Path)
-                    : RepositoryHistoryManager.Locals.RemoveRecentAsync(selectedRepositoryItem.Repository.Path));
+                    ? LocalRepositoryHistory.Manager.RemoveFavouriteAsync(selectedRepositoryItem.Repository.Path)
+                    : LocalRepositoryHistory.Manager.RemoveRecentAsync(selectedRepositoryItem.Repository.Path));
             ShowRecentRepositories();
         });
     }
@@ -1155,42 +1188,55 @@ public partial class UserRepositoriesList : GitExtensionsControl
     {
         RepositoryContextAction(sender as MenuItem, _ =>
         {
-            ThreadHelper.JoinableTaskFactory.Run(() => RepositoryHistoryManager.Locals.RemoveInvalidRepositoriesAsync(Controller.IsValidGitWorkingDir));
+            ThreadHelper.JoinableTaskFactory.Run(() => LocalRepositoryHistory.Manager.RemoveInvalidRepositoriesAsync(Controller.IsValidGitWorkingDir));
             ShowRecentRepositories();
         });
     }
 
     private void tsmiCategoryRename_Click(object? sender, RoutedEventArgs e)
     {
-        RepositoryGroupItem categoryGroup = (RepositoryGroupItem)contextMenuStripCategory.Tag!;
+        if (contextMenuStripCategory.Tag is not RepositoryGroupItem categoryGroup || !_groups.Contains(categoryGroup))
+        {
+            return;
+        }
+
         string? originalName = categoryGroup.Name;
         List<string> categories = GetCategories();
         categories.Remove(originalName!);
 
-        if (PromptCategoryName(categories, originalName, out string? newName))
+        Repository[] repositories = [.. GetRepositories()];
+        Func<bool> isCurrentOwner = CaptureCategoryActionOwner();
+        if (PromptCategoryName(categories, originalName, out string? newName) && isCurrentOwner())
         {
-            UpdateCategoryName(originalName, newName);
+            UpdateCategoryName(originalName, newName, repositories);
         }
     }
 
     private void tsmiCategoryDelete_Click(object? sender, RoutedEventArgs e)
     {
-        RepositoryGroupItem categoryGroup = (RepositoryGroupItem)contextMenuStripCategory.Tag!;
-        string? name = categoryGroup.Name;
-        string question = string.Format(_deleteCategoryQuestion.Text, name, categoryGroup.RepositoryCount);
-        if (!PromptUserConfirm(question, _deleteCategoryCaption.Text))
+        if (contextMenuStripCategory.Tag is not RepositoryGroupItem categoryGroup || !_groups.Contains(categoryGroup))
         {
             return;
         }
 
-        UpdateCategoryName(name, null);
+        string? name = categoryGroup.Name;
+        string question = string.Format(_deleteCategoryQuestion.Text, name, categoryGroup.RepositoryCount);
+        Repository[] repositories = [.. GetRepositories()];
+        Func<bool> isCurrentOwner = CaptureCategoryActionOwner();
+        if (!PromptUserConfirm(question, _deleteCategoryCaption.Text) || !isCurrentOwner())
+        {
+            return;
+        }
+
+        UpdateCategoryName(name, null, repositories);
     }
 
     private void tsmiCategoryClear_Click(object? sender, RoutedEventArgs e)
     {
         List<Repository> repositories = [.. GetRepositories()];
         string question = string.Format(_clearRecentCategoryQuestion.Text, repositories.Count);
-        if (!PromptUserConfirm(question, _clearRecentCategoryCaption.Text))
+        Func<bool> isCurrentOwner = CaptureCategoryActionOwner();
+        if (!PromptUserConfirm(question, _clearRecentCategoryCaption.Text) || !isCurrentOwner())
         {
             return;
         }
@@ -1198,10 +1244,19 @@ public partial class UserRepositoriesList : GitExtensionsControl
         foreach (Repository repository in repositories)
         {
             ThreadHelper.JoinableTaskFactory.Run(
-                () => RepositoryHistoryManager.Locals.RemoveRecentAsync(repository.Path));
+                () => LocalRepositoryHistory.Manager.RemoveRecentAsync(repository.Path));
         }
 
         ShowRecentRepositories();
+    }
+
+    // The native modal loop can detach and reattach the Dashboard before a confirmation returns.
+    private Func<bool> CaptureCategoryActionOwner()
+    {
+        TopLevel? owner = TopLevel.GetTopLevel(this);
+        long version = _categoryActionOwnerVersion;
+        return () => owner is not null && _categoryActionOwnerVersion == version && IsEffectivelyVisible
+            && ReferenceEquals(TopLevel.GetTopLevel(this), owner);
     }
 
     private void OnDragDrop(object? sender, DragEventArgs e)
@@ -1304,7 +1359,7 @@ public partial class UserRepositoriesList : GitExtensionsControl
     private void RepositoryHistoryUIService_HistoryChanged(object? sender, EventArgs e)
         => this.InvokeAndForget(() =>
         {
-            if (!_isSubscribed)
+            if (!_isSubscribed || (sender is not null && !ReferenceEquals(sender, _repositoryHistoryUIService)))
             {
                 return Task.CompletedTask;
             }

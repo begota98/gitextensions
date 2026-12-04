@@ -6,6 +6,7 @@ using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
 using Avalonia.Input;
+using Avalonia.Input.Raw;
 using Avalonia.Interactivity;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
@@ -77,6 +78,53 @@ public sealed class ProcessDialogTests
     {
         PasswordInput control = new();
         control.Password.Should().NotBeNull();
+    }
+
+    [AvaloniaTest]
+    public void PasswordInput_should_send_on_enter_while_focused_and_restore_the_owner_default_button()
+    {
+        PasswordInput input = new();
+        Button originalAccept = new() { Content = "Owner action" };
+        int originalAcceptClicks = 0;
+        originalAccept.Click += (_, _) => originalAcceptClicks++;
+        List<string> submitted = [];
+        input.PasswordEntered += (_, e) => submitted.Add(e.Text);
+        using InitializedTestForm owner = new()
+        {
+            Content = new StackPanel { Children = { input, originalAccept } },
+            AcceptButton = originalAccept,
+            Width = 380,
+            Height = 150,
+        };
+        owner.Show();
+        Dispatcher.UIThread.RunJobs();
+
+        TextBox password = input.Password;
+        Button reveal = input.FindControl<Button>("ShowPassword")!;
+        password.Text = "example";
+        char passwordMask = password.PasswordChar;
+        passwordMask.Should().NotBe(default);
+
+        owner.ClickControl(reveal);
+        password.PasswordChar.Should().Be(default);
+        password.IsFocused.Should().BeTrue();
+        reveal.Focus().Should().BeTrue();
+        password.PasswordChar.Should().Be(default);
+        owner.KeyPress(Key.Space, RawInputModifiers.None, PhysicalKey.Space, keySymbol: " ");
+        owner.KeyRelease(Key.Space, RawInputModifiers.None, PhysicalKey.Space, keySymbol: " ");
+        password.PasswordChar.Should().Be(passwordMask);
+        password.IsFocused.Should().BeTrue();
+
+        owner.KeyPress(Key.Enter, RawInputModifiers.None, PhysicalKey.None, keySymbol: null);
+        submitted.Should().Equal("example");
+        password.Text.Should().BeEmpty();
+        originalAcceptClicks.Should().Be(0);
+
+        originalAccept.Focus().Should().BeTrue();
+        owner.AcceptButton.Should().BeSameAs(originalAccept);
+        owner.KeyPress(Key.Enter, RawInputModifiers.None, PhysicalKey.None, keySymbol: null);
+        originalAcceptClicks.Should().Be(1);
+        submitted.Should().ContainSingle();
     }
 
     [AvaloniaTest]
@@ -407,6 +455,8 @@ public sealed class ProcessDialogTests
         using InitializedTestForm owner = new();
         FormProcess? openedProcess = null;
         int? commandPid = null;
+        bool terminalFocused = false;
+        bool timedOut = false;
         try
         {
             string executable;
@@ -414,9 +464,9 @@ public sealed class ProcessDialogTests
             if (remote)
             {
                 executable = AppSettings.GitCommand;
-                const string script = "printf 'modal-close-ready\\n'\nread -r pending\n";
-                File.WriteAllText(Path.Join(directory.FullName, "wait-for-input.sh"), script);
-                arguments = $"-c {"alias.ge-modal-wait=!sh wait-for-input.sh".Quote()} ge-modal-wait";
+                const string script = "printf 'modal-close-ready\\n'\nexec sleep 90\n";
+                File.WriteAllText(Path.Join(directory.FullName, "keep-running.sh"), script);
+                arguments = $"-c {"alias.ge-modal-wait=!sh keep-running.sh".Quote()} ge-modal-wait";
             }
             else if (OperatingSystem.IsWindows())
             {
@@ -438,19 +488,24 @@ public sealed class ProcessDialogTests
                     openedProcess = process;
                 }
             });
-            DateTime timeout = DateTime.UtcNow.AddSeconds(15);
+            Stopwatch elapsed = Stopwatch.StartNew();
             using IDisposable closeProcess = DispatcherTimer.Run(() =>
             {
                 if (openedProcess is { IsVisible: true } process)
                 {
-                    if (process.GetOutputString().Contains("modal-close-ready", StringComparison.Ordinal))
+                    if (elapsed.Elapsed >= TimeSpan.FromSeconds(15))
                     {
-                        commandPid = process.GetOutputPanel().GetVisualDescendants().OfType<TerminalControl>().SingleOrDefault()?.Pid;
-                        process.KeyPress(Key.Escape, RawInputModifiers.None, PhysicalKey.Escape, keySymbol: null);
-                    }
-                    else if (DateTime.UtcNow >= timeout)
-                    {
+                        timedOut = true;
                         process.Close();
+                        return false;
+                    }
+
+                    if (commandPid is null && process.GetOutputString().Contains("modal-close-ready", StringComparison.Ordinal)
+                        && process.GetOutputPanel().GetVisualDescendants().OfType<TerminalControl>().SingleOrDefault() is { IsLive: true } terminal)
+                    {
+                        commandPid = terminal.Pid;
+                        terminalFocused = terminal.Focus();
+                        process.KeyPress(Key.Escape, RawInputModifiers.None, PhysicalKey.Escape, keySymbol: null);
                     }
                 }
 
@@ -472,7 +527,9 @@ public sealed class ProcessDialogTests
                     input: null, useDialogSettings: false, out output, process: executable);
             }
 
-            commandPid.Should().BeGreaterThan(0);
+            commandPid.Should().BeGreaterThan(0, "a live terminal must publish its readiness marker. Output: {0}", output);
+            terminalFocused.Should().BeTrue("Escape must start in the terminal's input route");
+            timedOut.Should().BeFalse("Escape must close the live terminal dialog");
             await WaitForCommandDialogAsync(() => ProcessTestHelper.HasExited(commandPid!.Value));
             output.Should().Contain("modal-close-ready");
             success.Should().BeFalse();
@@ -492,7 +549,7 @@ public sealed class ProcessDialogTests
     {
         using AppSettingsTestScope settings = new();
         AppSettings.UseConsoleEmulatorForCommands.Value = false;
-        AppSettings.CloseProcessDialog = false;
+        AppSettings.CloseProcessDialog.Value = false;
         DirectoryInfo directory = Directory.CreateTempSubdirectory("gitextensions-cleanup-preview-");
         try
         {
@@ -592,7 +649,7 @@ public sealed class ProcessDialogTests
         bool originalCloseProcessDialog = AppSettings.CloseProcessDialog;
         try
         {
-            AppSettings.CloseProcessDialog = false;
+            AppSettings.CloseProcessDialog.Value = false;
             form.Show();
             Stopwatch stopwatch = Stopwatch.StartNew();
             while (!form.GetOkButton().IsEnabled && stopwatch.ElapsedMilliseconds < 30_000)
@@ -609,7 +666,7 @@ public sealed class ProcessDialogTests
         finally
         {
             form.Close();
-            AppSettings.CloseProcessDialog = originalCloseProcessDialog;
+            AppSettings.CloseProcessDialog.Value = originalCloseProcessDialog;
         }
     }
 
@@ -651,7 +708,7 @@ public sealed class ProcessDialogTests
         bool originalCloseProcessDialog = AppSettings.CloseProcessDialog;
         try
         {
-            AppSettings.CloseProcessDialog = false;
+            AppSettings.CloseProcessDialog.Value = false;
             form.Show();
             runner.CommandOutputReceived += Raise.EventWith(runner, new ConsoleOutputEventArgs("FATAL ERROR: authentication failed\n"));
             runner.CommandProcessExited += Raise.EventWith(runner, new ConsoleProcessExitEventArgs(1));
@@ -670,7 +727,7 @@ public sealed class ProcessDialogTests
         finally
         {
             form.Close();
-            AppSettings.CloseProcessDialog = originalCloseProcessDialog;
+            AppSettings.CloseProcessDialog.Value = originalCloseProcessDialog;
             AppSettings.SshPath = originalSshPath;
         }
     }
@@ -734,13 +791,9 @@ public sealed class ProcessDialogTests
     }
 
     [AvaloniaTest]
+    [Platform("Linux")]
     public void FormProcess_Escape_should_terminate_a_running_linux_command()
     {
-        if (!OperatingSystem.IsLinux())
-        {
-            Assert.Ignore("Linux process groups are required for this test.");
-        }
-
         using FormProcess form = new(
             CreateCommands(Path.GetTempPath()),
             arguments: "-c \"sleep 100 & echo $!; wait\"",
@@ -850,6 +903,33 @@ public sealed class ProcessDialogTests
             TaskbarProgress.Clear();
 
             shell.Calls.Should().BeEmpty("the shell reports no main window");
+        }
+        finally
+        {
+            GitUI.Compat.TaskbarManager.TestAccessor.Shell = previousShell;
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    public void TaskbarProgress_should_tolerate_a_Windows_desktop_without_a_taskbar()
+    {
+        GitUI.Compat.ITaskbarShell previousShell = GitUI.Compat.TaskbarManager.TestAccessor.Shell;
+        WindowsJumpListManagerTests.RecordingTaskbarShell shell = new()
+        {
+            HasMainWindow = true,
+            ProgressStateFailure = new ShellException("GetTaskbarList", unchecked((int)0x80004001)),
+        };
+        try
+        {
+            GitUI.Compat.TaskbarManager.TestAccessor.Shell = shell;
+
+            Action clear = TaskbarProgress.Clear;
+            clear.Should().NotThrow();
+            shell.Calls.Should().ContainSingle().Which.Should().Be(nameof(shell.SetProgressState));
+
+            shell.ProgressStateFailure = new ShellException("GetTaskbarList", unchecked((int)0x80004005));
+            clear.Should().Throw<ShellException>();
         }
         finally
         {
@@ -1087,10 +1167,42 @@ public sealed class ProcessDialogTests
     }
 
     [AvaloniaTest]
+    public void Redirected_runner_should_reject_a_restart_from_its_disposal_exit_event()
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.ShowGitCommandLine.Value = false;
+        using PlainTextConsoleCommandRunner runner = new();
+        DirectoryInfo directory = Directory.CreateTempSubdirectory("gitextensions-redirected-dispose-");
+        const string arguments = "hash-object --stdin";
+        try
+        {
+            int exitCount = 0;
+            runner.CommandProcessExited += (_, args) =>
+            {
+                args.ExitCode.Should().Be(-1);
+                Action restart = () => runner.StartCommand(AppSettings.GitCommand, arguments, directory.FullName, []);
+                restart.Should().Throw<ObjectDisposedException>();
+                exitCount++;
+            };
+
+            runner.StartCommand(AppSettings.GitCommand, arguments, directory.FullName, []);
+            runner.Dispose();
+            runner.Dispose();
+
+            exitCount.Should().Be(1);
+        }
+        finally
+        {
+            runner.Dispose();
+            TestDirectory.Delete(directory.FullName);
+        }
+    }
+
+    [AvaloniaTest]
     public async Task Redirected_runner_should_keep_a_replacement_command_after_an_earlier_process_exits()
     {
         using AppSettingsTestScope settings = new();
-        AppSettings.ShowGitCommandLine = false;
+        AppSettings.ShowGitCommandLine.Value = false;
         DirectoryInfo directory = Directory.CreateTempSubdirectory("gitextensions-redirected-replace-");
         using PlainTextConsoleCommandRunner runner = new();
         ConcurrentQueue<int> exits = new();

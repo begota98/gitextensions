@@ -1,3 +1,4 @@
+using System.Reflection;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
@@ -5,10 +6,13 @@ using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
 using Avalonia.Input;
 using Avalonia.Input.Raw;
+using Avalonia.Interactivity;
 using Avalonia.LogicalTree;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using CommonTestUtils;
 using GitCommands;
+using GitCommands.Git;
 using GitCommands.UserRepositoryHistory;
 using GitExtensions.Extensibility.Git;
 using GitExtensions.Extensibility.Translations;
@@ -18,6 +22,7 @@ using GitUI.CommandsDialogs.BrowseDialog;
 using GitUIPluginInterfaces;
 using Microsoft.VisualStudio.Threading;
 using NSubstitute;
+using WinFormsShims = GitExtensions.Shims.WinForms;
 
 namespace GitExtensionsTests;
 
@@ -279,9 +284,104 @@ public sealed class HelpInfoDialogsTests
     }
 
     [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase("accepted")]
+    [TestCase("edited")]
+    [TestCase("closed")]
+    [TestCase("repeated")]
+    [TestCase("canceled")]
+    public void FormOpenDirectory_folder_picker_should_block_browse_input(string change)
+    {
+        using AppSettingsTestScope settings = new();
+        using GitModuleTestHelper chosen = new("picked-directory");
+        IGitExecutorProvider executors = new GitExecutorProvider(new GitDirectoryResolver());
+        using FormOpenDirectory form = new(executors, currentModule: null);
+        ComboBox path = form.FindControl<ComboBox>("_NO_TRANSLATE_Directory")!;
+        Button browse = form.FindControl<Button>("folderBrowserButton")!;
+        string previousPath = Path.Combine(chosen.TemporaryPath, "start");
+        Directory.CreateDirectory(previousPath);
+        string? startingFolder = null;
+        string? draftDuringPicker = null;
+        int launches = 0;
+        using IDisposable picker = DialogTestSupport.UseNativeFolderPicker(form, initialDirectory =>
+        {
+            startingFolder = initialDirectory;
+            if (++launches != 1)
+            {
+                return null;
+            }
+
+            switch (change)
+            {
+                case "edited":
+                    form.TypeText(path, "newly typed path");
+                    break;
+                case "closed":
+                    form.Close();
+                    break;
+                case "repeated":
+                    form.ClickControl(browse);
+                    break;
+            }
+
+            draftDuringPicker = path.Text;
+            return change == "canceled" ? null : chosen.Module.WorkingDir;
+        });
+
+        form.Show();
+        path.Text = previousPath;
+        Dispatcher.UIThread.RunJobs();
+        form.ClickControl(browse);
+
+        launches.Should().Be(1);
+        startingFolder.Should().Be(previousPath);
+        draftDuringPicker.Should().Be(previousPath);
+        string expected = change is "closed" or "canceled" ? previousPath : chosen.Module.WorkingDir;
+        Path.TrimEndingDirectorySeparator(path.Text!).Should().Be(Path.TrimEndingDirectorySeparator(expected));
+        form.IsVisible.Should().Be(change == "canceled");
+    }
+
+    [AvaloniaTest]
+    public void FormOpenDirectory_should_report_only_one_invalid_path_per_enter_press()
+    {
+        using AppSettingsTestScope settings = new();
+        using FormOpenDirectory form = new(Substitute.For<IGitExecutorProvider>(), currentModule: null);
+        WinFormsShims.IMessageBoxHost messages = Substitute.For<WinFormsShims.IMessageBoxHost>();
+        FieldInfo hostField = typeof(WinFormsShims.ShimHost).GetField("_messageBoxHost", BindingFlags.Static | BindingFlags.NonPublic)!;
+        object? previousHost = hostField.GetValue(null);
+        WinFormsShims.ShimHost.MessageBoxHost = messages;
+        try
+        {
+            form.Show();
+            Dispatcher.UIThread.RunJobs();
+            ComboBox directory = form.FindControl<ComboBox>("_NO_TRANSLATE_Directory")!;
+            TextBox editor = directory.GetVisualDescendants().OfType<TextBox>()
+                .Single(candidate => candidate.Name == "PART_EditableTextBox");
+            editor.Focus();
+            directory.Text = Path.Combine(Path.GetTempPath(), $"unavailable-repository-{Guid.NewGuid():N}");
+            Dispatcher.UIThread.RunJobs();
+
+            form.KeyPress(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, keySymbol: null);
+            form.KeyRelease(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, keySymbol: null);
+            Dispatcher.UIThread.RunJobs();
+            messages.Received(1).Show(form, "The selected directory is not a valid git repository.",
+                TranslatedStrings.Error, WinFormsShims.MessageBoxButtons.OK, WinFormsShims.MessageBoxIcon.Error,
+                WinFormsShims.MessageBoxDefaultButton.Button1);
+            form.IsVisible.Should().BeTrue();
+            directory.IsKeyboardFocusWithin.Should().BeTrue();
+        }
+        finally
+        {
+            form.Close();
+            hostField.SetValue(null, previousHost);
+        }
+    }
+
+    [AvaloniaTest]
     public async Task FormOpenDirectory_should_preserve_directory_order_and_remove_duplicates()
     {
         using AppSettingsTestScope settings = new();
+        AppSettings.DefaultCloneDestinationPath.Value = string.Empty;
         string first = Path.Combine(Path.GetTempPath(), "ge-first");
         string second = Path.Combine(Path.GetTempPath(), "ge-second");
         await RepositoryHistoryManager.Locals.SaveRecentHistoryAsync([new(first), new(first), new(second)]);
@@ -289,9 +389,22 @@ public sealed class HelpInfoDialogsTests
             .Should().Equal(first, first, second);
 
         using FormOpenDirectory form = new(Substitute.For<IGitExecutorProvider>(), currentModule: null);
-        IEnumerable<string> directories = form.FindControl<ComboBox>("_NO_TRANSLATE_Directory")!.Items.Cast<string>();
-        directories.Should().ContainInOrder(first, second);
-        directories.Count(path => path == first).Should().Be(1);
+        try
+        {
+            form.Show();
+            Dispatcher.UIThread.RunJobs();
+            ComboBox directory = form.FindControl<ComboBox>("_NO_TRANSLATE_Directory")!;
+            IEnumerable<string> directories = directory.Items.Cast<string>();
+            directories.Should().ContainInOrder(first, second);
+            directories.Count(path => path == first).Should().Be(1);
+            directory.SelectedItem.Should().Be(first);
+            directory.Text.Should().Be(first);
+            directory.IsKeyboardFocusWithin.Should().BeTrue();
+        }
+        finally
+        {
+            form.Close();
+        }
     }
 
     [AvaloniaTest]

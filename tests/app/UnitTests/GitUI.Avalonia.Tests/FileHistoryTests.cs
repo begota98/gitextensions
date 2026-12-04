@@ -1,6 +1,8 @@
 using System.ComponentModel.Design;
 using System.Diagnostics;
 using System.Reflection;
+using System.Text;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Platform;
 using Avalonia.Headless;
@@ -12,17 +14,21 @@ using Avalonia.Threading;
 using CommonTestUtils;
 using GitCommands;
 using GitCommands.Git;
+using GitCommands.Settings;
 using GitCommands.UserRepositoryHistory;
 using GitExtensions.Extensibility;
+using GitExtensions.Extensibility.BuildServerIntegration;
 using GitExtensions.Extensibility.Git;
 using GitExtensions.Extensibility.Translations;
 using GitExtUtils;
 using GitUI;
+using GitUI.Blame;
 using GitUI.CommandsDialogs;
 using GitUI.CommandsDialogs.BrowseDialog;
 using GitUI.Compat;
 using GitUI.Editor;
 using GitUI.HelperDialogs;
+using GitUI.UserControls.RevisionGrid;
 using GitUIPluginInterfaces;
 using Microsoft.VisualStudio.Threading;
 using NSubstitute;
@@ -95,32 +101,32 @@ public sealed class FileHistoryTests
         _showOriginalFilePath = AppSettings.BlameShowOriginalFilePath;
         _simplifyMerges = AppSettings.SimplifyMergesInFileHistory;
 
-        AppSettings.FollowRenamesInFileHistory = true;
-        AppSettings.LoadBlameOnShow = true;
-        AppSettings.LoadFileHistoryOnShow = true;
-        AppSettings.RevisionGraphShowArtificialCommits = false;
+        AppSettings.FollowRenamesInFileHistory.Value = true;
+        AppSettings.LoadBlameOnShow.Value = true;
+        AppSettings.LoadFileHistoryOnShow.Value = true;
+        AppSettings.RevisionGraphShowArtificialCommits.Value = false;
     }
 
     [TearDown]
     public void TearDown()
     {
-        AppSettings.DetectCopyInAllOnBlame = _detectCopyInAllOnBlame;
-        AppSettings.DetectCopyInFileOnBlame = _detectCopyInFileOnBlame;
-        AppSettings.BlameDisplayAuthorFirst = _displayAuthorFirst;
-        AppSettings.FollowRenamesInFileHistory = _followRenames;
-        AppSettings.FollowRenamesInFileHistoryExactOnly = _followRenamesExactOnly;
-        AppSettings.FullHistoryInFileHistory = _fullHistory;
-        AppSettings.IgnoreWhitespaceOnBlame = _ignoreWhitespaceOnBlame;
-        AppSettings.LoadBlameOnShow = _loadBlameOnShow;
-        AppSettings.LoadFileHistoryOnShow = _loadHistoryOnShow;
-        AppSettings.RevisionGraphShowArtificialCommits = _revisionGraphShowArtificialCommits;
-        AppSettings.BlameShowAuthor = _showAuthor;
-        AppSettings.BlameShowAuthorAvatar = _showAuthorAvatar;
-        AppSettings.BlameShowAuthorDate = _showAuthorDate;
-        AppSettings.BlameShowAuthorTime = _showAuthorTime;
-        AppSettings.BlameShowLineNumbers = _showLineNumbers;
-        AppSettings.BlameShowOriginalFilePath = _showOriginalFilePath;
-        AppSettings.SimplifyMergesInFileHistory = _simplifyMerges;
+        AppSettings.DetectCopyInAllOnBlame.Value = _detectCopyInAllOnBlame;
+        AppSettings.DetectCopyInFileOnBlame.Value = _detectCopyInFileOnBlame;
+        AppSettings.BlameDisplayAuthorFirst.Value = _displayAuthorFirst;
+        AppSettings.FollowRenamesInFileHistory.Value = _followRenames;
+        AppSettings.FollowRenamesInFileHistoryExactOnly.Value = _followRenamesExactOnly;
+        AppSettings.FullHistoryInFileHistory.Value = _fullHistory;
+        AppSettings.IgnoreWhitespaceOnBlame.Value = _ignoreWhitespaceOnBlame;
+        AppSettings.LoadBlameOnShow.Value = _loadBlameOnShow;
+        AppSettings.LoadFileHistoryOnShow.Value = _loadHistoryOnShow;
+        AppSettings.RevisionGraphShowArtificialCommits.Value = _revisionGraphShowArtificialCommits;
+        AppSettings.BlameShowAuthor.Value = _showAuthor;
+        AppSettings.BlameShowAuthorAvatar.Value = _showAuthorAvatar;
+        AppSettings.BlameShowAuthorDate.Value = _showAuthorDate;
+        AppSettings.BlameShowAuthorTime.Value = _showAuthorTime;
+        AppSettings.BlameShowLineNumbers.Value = _showLineNumbers;
+        AppSettings.BlameShowOriginalFilePath.Value = _showOriginalFilePath;
+        AppSettings.SimplifyMergesInFileHistory.Value = _simplifyMerges;
         _serviceContainer.Dispose();
         TestDirectory.Delete(_workingDirectory);
     }
@@ -186,8 +192,8 @@ public sealed class FileHistoryTests
     {
         using AppSettingsTestScope settings = new();
         AppSettings.UseBrowseForFileHistory.Value = useBrowse;
-        AppSettings.LoadFileHistoryOnShow = false;
-        AppSettings.LoadBlameOnShow = false;
+        AppSettings.LoadFileHistoryOnShow.Value = false;
+        AppSettings.LoadBlameOnShow.Value = false;
         using GitModuleTestHelper sourceRepository = new("history-source");
         using GitModuleTestHelper superproject = new("history-superproject");
         sourceRepository.Module.GitExecutable.RunCommand("commit --allow-empty -m submodule").Should().BeTrue();
@@ -214,6 +220,59 @@ public sealed class FileHistoryTests
         finally
         {
             foreach (Window window in openedWindows)
+            {
+                window.Close();
+            }
+
+            Dispatcher.UIThread.RunJobs();
+            using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+            await ThreadHelper.JoinPendingOperationsAsync(deadline.Token);
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task File_history_command_should_preserve_the_Git_name_for_a_deleted_file(bool useBrowse)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.UseBrowseForFileHistory.Value = useBrowse;
+        AppSettings.LoadFileHistoryOnShow.Value = true;
+        AppSettings.LoadBlameOnShow.Value = false;
+        using GitModuleTestHelper repository = new("HistoryWorkbench");
+        GitModule module = repository.Module;
+        const string relativePath = "Sources/Old Name.txt";
+        string nativePath = relativePath.ToNativePath();
+        string fullPath = Path.Combine(module.WorkingDir, nativePath);
+        Directory.CreateDirectory(Path.GetDirectoryName(fullPath)!);
+        File.WriteAllText(fullPath, "Original contents");
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("add") { "--", relativePath.Quote() }).Should().BeTrue();
+        module.GitExecutable.RunCommand("commit --quiet -m original").Should().BeTrue();
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("rm") { "--", relativePath.Quote() }).Should().BeTrue();
+        module.GitExecutable.RunCommand("commit --quiet -m deleted").Should().BeTrue();
+
+        FormFileHistoryController pathController = new();
+        pathController.TryGetExactPath(module.WorkingDir, out string? exactWorktree).Should().BeTrue();
+        Directory.Exists(exactWorktree).Should().BeTrue();
+        pathController.TryGetExactPath(fullPath, out _).Should().BeFalse();
+
+        string requestedRoot = OperatingSystem.IsWindows() ? module.WorkingDir.ToUpperInvariant() : module.WorkingDir;
+        GitUICommands commands = new(_serviceContainer, module);
+        List<Window> windows = [];
+        using IDisposable opened = Window.WindowOpenedEvent.AddClassHandler<Window>((window, _) => windows.Add(window));
+        try
+        {
+            commands.RunCommand(["GitExtensions.Avalonia", "filehistory", Path.Combine(requestedRoot, nativePath)]).Should().BeTrue();
+
+            Window window = windows.Should().ContainSingle().Which;
+            window.Should().BeOfType(useBrowse ? typeof(FormBrowse) : typeof(FormFileHistory));
+            RevisionGridControl grid = window.FindControl<RevisionGridControl>("RevisionGrid")!;
+            grid.CurrentFilter.PathFilter.Should().Be(relativePath.Quote());
+        }
+        finally
+        {
+            foreach (Window window in windows)
             {
                 window.Close();
             }
@@ -349,6 +408,78 @@ public sealed class FileHistoryTests
         int index = toolbar.Children.IndexOf(separator);
         toolbar.Children[index - 1].Name.Should().Be("ToolStripFilters");
         toolbar.Children[index + 1].Name.Should().Be("toolStripSplitLoad");
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Blame_splitters_should_save_under_the_original_form_keys_and_restore_on_reopen(bool fileHistory)
+    {
+        using AppSettingsTestScope settingsScope = new();
+        AppSettings.LoadFileHistoryOnShow.Value = false;
+        AppSettings.LoadBlameOnShow.Value = false;
+        IGitUICommands commands = CreateCommands(CreateRepositoryWithFileHistory());
+        string formName = fileHistory ? nameof(FormFileHistory) : nameof(FormBlame);
+        string blameName = fileHistory ? "Blame" : "blameControl1";
+        AppSettingsPath settings = new(formName);
+        const int commitHeight = 112;
+        const int authorWidth = 144;
+
+        using (GitModuleForm form = CreateForm())
+        {
+            try
+            {
+                form.Show();
+                Dispatcher.UIThread.RunJobs();
+                form.UpdateLayout();
+                BlameControl blame = form.FindControl<BlameControl>(blameName)!;
+                DragSplitter(form, blame.FindControl<Grid>("splitContainer1")!, columns: false, commitHeight);
+                DragSplitter(form, blame.FindControl<Grid>("splitContainer2")!, columns: true, authorWidth);
+            }
+            finally
+            {
+                form.Close();
+            }
+        }
+
+        settings.GetInt($"{formName}.{blameName}.splitContainer1_Distance").Should().Be(commitHeight);
+        settings.GetInt($"{formName}.{blameName}.splitContainer2_Distance").Should().Be(authorWidth);
+
+        using GitModuleForm restored = CreateForm();
+        try
+        {
+            restored.Show();
+            Dispatcher.UIThread.RunJobs();
+            restored.UpdateLayout();
+            BlameControl blame = restored.FindControl<BlameControl>(blameName)!;
+            blame.FindControl<Grid>("splitContainer1")!.RowDefinitions[0].Height.Should().Be(new GridLength(commitHeight));
+            blame.FindControl<Grid>("splitContainer2")!.ColumnDefinitions[0].Width.Should().Be(new GridLength(authorWidth));
+        }
+        finally
+        {
+            restored.Close();
+        }
+
+        return;
+
+        GitModuleForm CreateForm() => fileHistory
+            ? new FormFileHistory(commands, "tracked.txt", showBlame: true)
+            : new FormBlame(commands, "tracked.txt", revision: null);
+
+        static void DragSplitter(Window form, Grid grid, bool columns, double distance)
+        {
+            GridSplitter handle = grid.Children.OfType<GridSplitter>().Single();
+            Avalonia.Point start = handle.TranslatePoint(new Avalonia.Point(handle.Bounds.Width / 2, handle.Bounds.Height / 2), form)!.Value;
+            double current = columns ? grid.ColumnDefinitions[0].ActualWidth : grid.RowDefinitions[0].ActualHeight;
+            Avalonia.Vector delta = columns ? new Avalonia.Vector(distance - current, 0) : new Avalonia.Vector(0, distance - current);
+            form.MouseMove(start);
+            form.MouseDown(start, MouseButton.Left);
+            form.MouseMove(start + delta, RawInputModifiers.LeftMouseButton);
+            form.UpdateLayout();
+            form.MouseUp(start + delta, MouseButton.Left);
+            Dispatcher.UIThread.RunJobs();
+            form.UpdateLayout();
+        }
     }
 
     [AvaloniaTest]
@@ -512,7 +643,7 @@ public sealed class FileHistoryTests
         showAvatars.IsChecked.Should().Be(original);
         showAvatars.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
 
-        AppSettings.BlameShowAuthorAvatar.Should().Be(!original);
+        AppSettings.BlameShowAuthorAvatar.Value.Should().Be(!original);
         showAvatars.IsChecked.Should().Be(!original);
     }
 
@@ -571,7 +702,7 @@ public sealed class FileHistoryTests
         ObjectId revision;
         if (isArtificial)
         {
-            AppSettings.RevisionGraphShowArtificialCommits = true;
+            AppSettings.RevisionGraphShowArtificialCommits.Value = true;
             File.WriteAllText(original, artificialRow == "Index" ? content! : "the stage");
             module.GitExecutable.RunCommand("add -- tracked.txt").Should().BeTrue();
             File.WriteAllText(original, artificialRow == "Index" ? "the working tree" : content!);
@@ -609,19 +740,10 @@ public sealed class FileHistoryTests
             OnPickerAccepted();
             return result;
         });
-        IXdgDesktopPortal portal = Substitute.For<IXdgDesktopPortal>();
-        portal.IsInterfaceAvailableAsync(XdgDesktopPortal.FileChooserInterface).Returns(true);
-        portal.ShowFileChooserAsync(Arg.Any<XdgFileChooserRequest>()).Returns(call =>
-        {
-            call.Arg<XdgFileChooserRequest>().SuggestedFileName.Should().Be("tracked.txt");
-            OnPickerAccepted();
-            return new XdgFileChooserResult(0, [destinationUri]);
-        });
         IStorageProviderFactory factory = Substitute.For<IStorageProviderFactory>();
         factory.CreateProvider(Arg.Any<TopLevel>()).Returns(provider);
         using IDisposable locator = FileRevealTests.InstallStorageFactory(factory);
         IGitUICommands commands = CreateCommands(module);
-        commands.GetService(typeof(IXdgDesktopPortal)).Returns(portal);
 
         WinFormsShims.IMessageBoxHost messages = Substitute.For<WinFormsShims.IMessageBoxHost>();
         FieldInfo host = typeof(WinFormsShims.ShimHost).GetField("_messageBoxHost", BindingFlags.Static | BindingFlags.NonPublic)!;
@@ -689,6 +811,7 @@ public sealed class FileHistoryTests
     [AvaloniaTest]
     public async Task FormFileHistory_should_show_the_selected_blob_and_commit_tabs()
     {
+        using AppSettingsTestScope settings = new();
         GitModule module = CreateRepositoryWithFileHistory();
         FormFileHistory form = new(CreateCommands(module), "tracked.txt");
         form.Show();
@@ -702,6 +825,21 @@ public sealed class FileHistoryTests
             GitUI.UserControls.CommitDiff commitDiff = form.FindControl<GitUI.UserControls.CommitDiff>("CommitDiff")!;
 
             await WaitUntilAsync(() => revisionGrid.SelectedRevision is not null);
+
+            ContextMenu menu = form.FindControl<ContextMenu>("FileHistoryContextMenu")!;
+            revisionGrid.FindControl<ListBox>("_gridView")!.RaiseEvent(new ContextRequestedEventArgs());
+            menu.IsOpen.Should().BeTrue();
+            menu.Items.Cast<Control>().TakeLast(3).Select(item => item.Name)
+                .Should().Equal("toolStripSeparator4", "navigateToolStripMenuItem", "viewToolStripMenuItem");
+            MenuItem navigate = revisionGrid.NavigateMenuItem;
+            MenuItem viewMenu = revisionGrid.ViewMenuItem;
+            navigate.Items.OfType<MenuItem>().Should().Contain(item => item.Name == "GotoCommit");
+            MenuItem showAuthorDate = viewMenu.Items.OfType<MenuItem>()
+                .Single(item => item.Name == "showAuthorDateToolStripMenuItem");
+            bool showAuthorDateBefore = AppSettings.ShowAuthorDate;
+            showAuthorDate.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            AppSettings.ShowAuthorDate.Value.Should().Be(!showAuthorDateBefore);
+            menu.Close();
 
             tabs.SelectedItem = viewTab;
             await WaitUntilAsync(() => view.TextEditor.Text.Contains("second line", StringComparison.Ordinal));
@@ -717,12 +855,120 @@ public sealed class FileHistoryTests
     }
 
     [AvaloniaTest]
+    public async Task FormFileHistory_should_remove_the_build_report_when_selection_is_cleared_or_closed()
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.LoadFileHistoryOnShow.Value = false;
+        BuildServerSettings.ShowBuildResultPage[AppSettings.SettingsContainer] = true;
+        IGitModule module = Substitute.For<IGitModule>();
+        module.WorkingDir.Returns(_workingDirectory);
+        module.FilesEncoding.Returns(Encoding.UTF8);
+        module.GetEffectiveSettings().Returns(AppSettings.SettingsContainer);
+        using FormFileHistory form = new(CreateCommands(module), "tracked.txt");
+        form.Show();
+
+        RevisionGridControl grid = form.FindControl<RevisionGridControl>("RevisionGrid")!;
+        ListBox rows = grid.FindControl<ListBox>("_gridView")!;
+        TabControl tabs = form.FindControl<TabControl>("tabControl1")!;
+        GitRevision revision = new(ObjectId.Random());
+        grid.FilePathByObjectId![revision.ObjectId] = "tracked.txt";
+        grid.GetNativeTestAccessor().SetRevisions([revision]);
+        grid.IsVisible = true;
+        rows.SelectedItem = revision;
+        revision.BuildStatus = new BuildInfo { Url = "https://example.test/build/1" };
+        await WaitUntilAsync(() => tabs.Items.OfType<TabItem>().Any(item => item.Content is HyperlinkButton));
+        TabItem report = tabs.Items.OfType<TabItem>().Single(item => item.Content is HyperlinkButton);
+        tabs.SelectedItem = report;
+        Dispatcher.UIThread.RunJobs();
+
+        rows.Selection.Clear();
+        await WaitUntilAsync(() => !tabs.Items.Contains(report));
+        revision.BuildStatus = new BuildInfo { Url = "https://example.test/build/2" };
+        tabs.Items.Should().NotContain(report);
+
+        rows.SelectedItem = revision;
+        await WaitUntilAsync(() => tabs.Items.Contains(report));
+        form.Close();
+        revision.BuildStatus = new BuildInfo { Url = "https://example.test/build/3" };
+        tabs.Items.Should().NotContain(report);
+    }
+
+    [AvaloniaTest]
+    [TestCase("commit tab")]
+    [TestCase("selection cleared")]
+    [TestCase("window closed")]
+    public async Task FormFileHistory_should_cancel_the_pending_blame_when_its_view_loses_ownership(string change)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.LoadFileHistoryOnShow.Value = false;
+        AppSettings.LoadBlameOnShow.Value = true;
+        AppSettings.BlameShowAuthorAvatar.Value = false;
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        using ManualResetEventSlim release = new();
+        TaskCompletionSource<CancellationToken> started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        GitRevision revision = new(ObjectId.Random());
+        IGitModule module = Substitute.For<IGitModule>();
+        module.WorkingDir.Returns(_workingDirectory);
+        module.FilesEncoding.Returns(Encoding.UTF8);
+        module.GetEffectiveSettings().Returns(AppSettings.SettingsContainer);
+        module.GetFileBlobHash("tracked.txt", revision.ObjectId).Returns(ObjectId.Random());
+        module.Blame("tracked.txt", revision.Guid, Encoding.UTF8, null, Arg.Any<CancellationToken>())
+            .Returns(call =>
+            {
+                CancellationToken token = call.Arg<CancellationToken>();
+                using CancellationTokenRegistration registration = token.Register(release.Set);
+                started.TrySetResult(token);
+                release.Wait(deadline.Token);
+                token.ThrowIfCancellationRequested();
+                return new GitBlame([]);
+            });
+
+        using FormFileHistory form = new(CreateCommands(module), "tracked.txt");
+        form.Show();
+        try
+        {
+            RevisionGridControl grid = form.FindControl<RevisionGridControl>("RevisionGrid")!;
+            ListBox rows = grid.FindControl<ListBox>("_gridView")!;
+            TabControl tabs = form.FindControl<TabControl>("tabControl1")!;
+            TabItem blameTab = form.FindControl<TabItem>("BlameTab")!;
+            grid.FilePathByObjectId![revision.ObjectId] = "tracked.txt";
+            grid.GetNativeTestAccessor().SetRevisions([revision]);
+            grid.IsVisible = true;
+            rows.SelectedItem = revision;
+            await WaitUntilAsync(() => tabs.Items.Contains(blameTab));
+            tabs.SelectedItem = blameTab;
+            CancellationToken request = await started.Task.WaitAsync(deadline.Token);
+
+            if (change == "commit tab")
+            {
+                tabs.SelectedItem = form.FindControl<TabItem>("CommitInfoTabPage")!;
+            }
+            else if (change == "selection cleared")
+            {
+                rows.Selection.Clear();
+            }
+            else
+            {
+                form.Close();
+            }
+
+            await WaitUntilAsync(() => request.IsCancellationRequested);
+            request.IsCancellationRequested.Should().BeTrue();
+        }
+        finally
+        {
+            release.Set();
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
     [TestCase(false, false)]
     [TestCase(true, false)]
     [TestCase(true, true)]
     public async Task FormFileHistory_should_replace_file_tabs_for_artificial_revisions_and_restore_their_order(bool index, bool missingFromWorkTree)
     {
-        AppSettings.RevisionGraphShowArtificialCommits = true;
+        AppSettings.RevisionGraphShowArtificialCommits.Value = true;
         GitModule module = CreateRepositoryWithFileHistory();
         ObjectId head = module.GetCurrentCheckout();
         string path = Path.Combine(_workingDirectory, "tracked.txt");
@@ -815,7 +1061,7 @@ public sealed class FileHistoryTests
     [AvaloniaTest]
     public async Task FormFileHistory_should_remove_unavailable_tabs_at_an_artificial_folder()
     {
-        AppSettings.RevisionGraphShowArtificialCommits = true;
+        AppSettings.RevisionGraphShowArtificialCommits.Value = true;
         GitModule module = CreateRepositoryWithFileHistory();
         string folder = Path.Combine(_workingDirectory, "folder");
         Directory.CreateDirectory(folder);
@@ -946,7 +1192,7 @@ public sealed class FileHistoryTests
     [AvaloniaTest]
     public async Task FormFileHistory_should_wait_for_explicit_load_when_auto_load_is_disabled()
     {
-        AppSettings.LoadFileHistoryOnShow = false;
+        AppSettings.LoadFileHistoryOnShow.Value = false;
         GitModule module = CreateRepositoryWithFileHistory();
         FormFileHistory form = new(CreateCommands(module), "tracked.txt");
         form.Show();
@@ -975,8 +1221,8 @@ public sealed class FileHistoryTests
     [AvaloniaTest]
     public void FormFileHistory_history_and_blame_options_should_update_shared_settings()
     {
-        AppSettings.FullHistoryInFileHistory = false;
-        AppSettings.SimplifyMergesInFileHistory = true;
+        AppSettings.FullHistoryInFileHistory.Value = false;
+        AppSettings.SimplifyMergesInFileHistory.Value = true;
         bool previousIgnoreWhitespace = AppSettings.IgnoreWhitespaceOnBlame;
         FormFileHistory form = new();
 
@@ -988,14 +1234,14 @@ public sealed class FileHistoryTests
         simplifyMerges.IsEnabled.Should().BeFalse();
 
         fullHistory.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
-        AppSettings.FullHistoryInFileHistory.Should().BeTrue();
+        AppSettings.FullHistoryInFileHistory.Value.Should().BeTrue();
         simplifyMerges.IsEnabled.Should().BeTrue();
 
         simplifyMerges.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
-        AppSettings.SimplifyMergesInFileHistory.Should().BeFalse();
+        AppSettings.SimplifyMergesInFileHistory.Value.Should().BeFalse();
 
         ignoreWhitespace.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
-        AppSettings.IgnoreWhitespaceOnBlame.Should().Be(!previousIgnoreWhitespace);
+        AppSettings.IgnoreWhitespaceOnBlame.Value.Should().Be(!previousIgnoreWhitespace);
     }
 
     [AvaloniaTest]
@@ -1043,8 +1289,8 @@ public sealed class FileHistoryTests
     [AvaloniaTest]
     public async Task FormFileHistory_blame_tab_should_mask_loading_and_publish_revision_children()
     {
-        AppSettings.FullHistoryInFileHistory = false;
-        AppSettings.BlameShowAuthorAvatar = false;
+        AppSettings.FullHistoryInFileHistory.Value = false;
+        AppSettings.BlameShowAuthorAvatar.Value = false;
         GitModule module = CreateRepositoryWithFileHistory();
         ObjectId firstRevision = module.RevParse("HEAD~2");
         IGitUICommands commands = Substitute.For<IGitUICommands>();
@@ -1130,7 +1376,7 @@ public sealed class FileHistoryTests
         }
     }
 
-    private IGitUICommands CreateCommands(GitModule module)
+    private IGitUICommands CreateCommands(IGitModule module)
     {
         IGitUICommands commands = Substitute.For<IGitUICommands>();
         commands.Module.Returns(module);

@@ -1,7 +1,6 @@
-﻿using Avalonia.Controls;
+using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Media;
-using Avalonia.Platform.Storage;
 using Avalonia.VisualTree;
 using GitCommands;
 using GitCommands.Config;
@@ -252,7 +251,8 @@ public sealed partial class FormClone : GitExtensionsDialog
                 return;
             }
 
-            if (!Path.IsPathRooted(destination))
+            // Windows can report a drive- or root-relative path as rooted.
+            if (!Path.IsPathFullyQualified(destination))
             {
                 MessageBoxes.Show(this, _errorDestinationNotRooted.Text, _errorCloneFailed.Text, WinFormsShims.MessageBoxButtons.OK, WinFormsShims.MessageBoxIcon.Error);
                 _NO_TRANSLATE_To.Focus();
@@ -261,8 +261,14 @@ public sealed partial class FormClone : GitExtensionsDialog
 
             string dirTo = Path.Combine(destination, _NO_TRANSLATE_NewDirectory.Text ?? string.Empty);
 
+            // A trailing separator protects literal spaces from the shared URI and clone argument normalization.
+            bool needsTrailingSeparator = !OperatingSystem.IsWindows() && char.IsWhiteSpace(dirTo[^1]);
+
             // this will fail if the path is anyhow invalid
-            dirTo = PathUtil.Resolve(dirTo);
+            string repositoryPath = needsTrailingSeparator
+                ? PathUtil.Resolve(dirTo.EnsureTrailingPathSeparator()).EnsureTrailingPathSeparator()
+                : PathUtil.Resolve(dirTo);
+            dirTo = needsTrailingSeparator ? Path.TrimEndingDirectorySeparator(repositoryPath) : repositoryPath;
 
             if (!Directory.Exists(dirTo))
             {
@@ -297,16 +303,32 @@ public sealed partial class FormClone : GitExtensionsDialog
 
             string from = GetFromText();
 
+            // A separator preserves literal Unix source whitespace through the shared clone argument trim.
+            bool preserveSourceWhitespace = !OperatingSystem.IsWindows() && Path.IsPathFullyQualified(from)
+                && char.IsWhiteSpace(from[^1]);
+            bool literalSourceFile = preserveSourceWhitespace && File.Exists(from);
+            string sourcePath = preserveSourceWhitespace && (literalSourceFile || Directory.Exists(from))
+                ? from.EnsureTrailingPathSeparator()
+                : from;
+
             // Use a commands instance rooted at the destination so that path conversion and
             // git-executable selection (Windows vs WSL) match the destination directory, not the
             // currently open module which may live on a different subsystem.
-            IGitUICommands destUICommands = UICommands.WithWorkingDirectory(dirTo);
+            IGitUICommands destUICommands = UICommands.WithWorkingDirectory(repositoryPath);
 
-            AppSettings.CloneInitializeAllSubmodules = cbIntializeAllSubmodules.IsChecked == true;
+            Func<string?, string?> getPathForGitExecution = destUICommands.Module.GetPathForGitExecution;
+            if (literalSourceFile)
+            {
+                // Git needs the exact file path after the builder trims the operands.
+                getPathForGitExecution = path => destUICommands.Module.GetPathForGitExecution(
+                    string.Equals(path, sourcePath, StringComparison.Ordinal) ? from : path);
+            }
 
-            ArgumentString cloneCmd = Commands.Clone(from,
-                dirTo,
-                destUICommands.Module.GetPathForGitExecution,
+            AppSettings.CloneInitializeAllSubmodules.Value = cbIntializeAllSubmodules.IsChecked == true;
+
+            ArgumentString cloneCmd = Commands.Clone(sourcePath,
+                repositoryPath,
+                getPathForGitExecution,
                 CentralRepository.IsChecked == true,
                 cbIntializeAllSubmodules.IsChecked == true,
                 branch, depth, isSingleBranch);
@@ -318,7 +340,9 @@ public sealed partial class FormClone : GitExtensionsDialog
             fromProcess.SetUrlTryingToConnect(sourceRepo);
             fromProcess.ShowDialog(this);
             bool success = !fromProcess.ErrorOccurred();
-            if (!success || Module.InTheMiddleOfPatch())
+
+            // The destination clone completes independently of mail patches in the original repository.
+            if (!success)
             {
                 return;
             }
@@ -326,25 +350,25 @@ public sealed partial class FormClone : GitExtensionsDialog
             ThreadHelper.JoinableTaskFactory.Run(async () =>
             {
                 await RepositoryHistoryManager.Remotes.AddAsMostRecentAsync(from);
-                await RepositoryHistoryManager.Locals.AddAsMostRecentAsync(dirTo);
+                await LocalRepositoryHistory.Manager.AddAsMostRecentAsync(dirTo);
             });
 
             if (!string.IsNullOrEmpty(_puttySshKey))
             {
-                GitModule clonedGitModule = new(UICommands.GetRequiredService<IGitExecutorProvider>(), dirTo);
+                GitModule clonedGitModule = new(UICommands.GetRequiredService<IGitExecutorProvider>(), repositoryPath);
                 clonedGitModule.SetSetting(string.Format(SettingKeyString.RemotePuttySshKey, "origin"), _puttySshKey);
             }
 
             if (_openedFromProtocolHandler && AskIfNewRepositoryShouldBeOpened(dirTo))
             {
                 Hide();
-                IGitUICommands uiCommands = UICommands.WithWorkingDirectory(dirTo);
+                IGitUICommands uiCommands = UICommands.WithWorkingDirectory(repositoryPath);
                 uiCommands.StartBrowseDialog(owner: null);
             }
             else if (!ShowInTaskbar && _gitModuleChanged is not null &&
                 AskIfNewRepositoryShouldBeOpened(dirTo))
             {
-                _gitModuleChanged(this, new GitModuleEventArgs(new GitModule(UICommands.GetRequiredService<IGitExecutorProvider>(), dirTo)));
+                _gitModuleChanged(this, new GitModuleEventArgs(new GitModule(UICommands.GetRequiredService<IGitExecutorProvider>(), repositoryPath)));
             }
 
             Close();
@@ -387,36 +411,23 @@ public sealed partial class FormClone : GitExtensionsDialog
 
     private void LoadSshKeyClick(object sender, EventArgs e)
     {
-        this.InvokeAndForget(LoadSshKeyAsync);
-
-        return;
-
-        async Task LoadSshKeyAsync()
+        this.InvokeAndForget(() =>
         {
-            if (!await PortalPickerGuard.IsAvailableAsync())
+            if (!IsVisible || !LoadSSHKey.IsVisible || !GitSshHelpers.IsPlink)
             {
                 return;
             }
 
-            FilePickerOpenOptions options = new()
+            string? sshKeyFile = BrowseForPrivateKey.Browse(this);
+            if (!GitSshHelpers.IsPlink)
             {
-                AllowMultiple = false,
-                Title = "Browse for key",
-                FileTypeFilter =
-                [
-                    new FilePickerFileType("PuTTY private key") { Patterns = ["*.ppk"] },
-                    FilePickerFileTypes.All,
-                ],
-            };
-            options.SuggestedStartLocation = await StorageProvider.TryGetFolderFromPathAsync(".");
-            IReadOnlyList<IStorageFile> files = await PortalPickerGuard.OpenFilePickerAsync(StorageProvider, options);
-            string? sshKeyFile = files.FirstOrDefault()?.TryGetLocalPath();
-            if (!string.IsNullOrEmpty(sshKeyFile)
-                && PuttyHelpers.StartPageantIfConfigured(() => sshKeyFile))
-            {
-                _puttySshKey = sshKeyFile;
+                return;
             }
-        }
+
+            _puttySshKey = !string.IsNullOrEmpty(sshKeyFile) && PuttyHelpers.StartPageantIfConfigured(() => sshKeyFile)
+                ? sshKeyFile
+                : null;
+        });
     }
 
     private void FormCloneLoad(object sender, EventArgs e)

@@ -52,8 +52,8 @@ public sealed class CherryPickTests
     [TearDown]
     public void TearDown()
     {
-        AppSettings.CommitAutomaticallyAfterCherryPick = _originalAutoCommit;
-        AppSettings.AddCommitReferenceToCherryPick = _originalAddReference;
+        AppSettings.CommitAutomaticallyAfterCherryPick.Value = _originalAutoCommit;
+        AppSettings.AddCommitReferenceToCherryPick.Value = _originalAddReference;
         _serviceContainer.Dispose();
         TestDirectory.Delete(_workingDirectory);
     }
@@ -73,8 +73,8 @@ public sealed class CherryPickTests
     [AvaloniaTest]
     public void FormCherryPick_should_load_and_save_options_only_after_success()
     {
-        AppSettings.CommitAutomaticallyAfterCherryPick = false;
-        AppSettings.AddCommitReferenceToCherryPick = false;
+        AppSettings.CommitAutomaticallyAfterCherryPick.Value = false;
+        AppSettings.AddCommitReferenceToCherryPick.Value = false;
         FormCherryPick form = CreateForm(new GitRevision(ObjectId.Random()), isMerge: false);
         BranchWorkflowTestSupport.CherryPickAccessor accessor = form.GetTestAccessor();
 
@@ -85,13 +85,13 @@ public sealed class CherryPickTests
         accessor.AddReference.IsChecked = true;
         form.DialogResult = WinFormsShims.DialogResult.Cancel;
         accessor.Save();
-        AppSettings.CommitAutomaticallyAfterCherryPick.Should().BeFalse();
-        AppSettings.AddCommitReferenceToCherryPick.Should().BeFalse();
+        AppSettings.CommitAutomaticallyAfterCherryPick.Value.Should().BeFalse();
+        AppSettings.AddCommitReferenceToCherryPick.Value.Should().BeFalse();
 
         form.DialogResult = WinFormsShims.DialogResult.OK;
         accessor.Save();
-        AppSettings.CommitAutomaticallyAfterCherryPick.Should().BeTrue();
-        AppSettings.AddCommitReferenceToCherryPick.Should().BeTrue();
+        AppSettings.CommitAutomaticallyAfterCherryPick.Value.Should().BeTrue();
+        AppSettings.AddCommitReferenceToCherryPick.Value.Should().BeTrue();
     }
 
     [AvaloniaTest]
@@ -283,7 +283,7 @@ public sealed class CherryPickTests
     public void Cherry_pick_and_revert_should_distinguish_a_rejected_command_from_a_conflict(bool revert, bool createConflict)
     {
         using AppSettingsTestScope settings = new();
-        AppSettings.CloseProcessDialog = true;
+        AppSettings.CloseProcessDialog.Value = true;
         (GitModule module, GitRevision revision) = CreateRepositoryWithCherryPickSource();
         if (revert)
         {
@@ -376,12 +376,112 @@ public sealed class CherryPickTests
     }
 
     [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Cherry_pick_and_revert_should_block_apply_while_its_process_is_open(bool revert)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.CloseProcessDialog.Value = true;
+        (GitModule module, GitRevision revision) = CreateRepositoryWithCherryPickSource();
+        if (revert)
+        {
+            module.GitExecutable.RunCommand("merge --ff-only pick-source").Should().BeTrue();
+        }
+
+        module.GitExecutable.RunCommand("config --local core.editor true").Should().BeTrue();
+        using ServiceContainer services = new();
+        GitExtensions.ServiceContainerRegistry.RegisterServices(services);
+        GitUICommands commands = new(services, module);
+        using GitModuleForm form = revert ? new FormRevertCommit(commands, revision) : new FormCherryPick(commands, revision);
+        form.Show();
+        form.FindControl<CheckBox>(revert ? "AutoCommit" : "cbxAutoCommit")!.IsChecked = true;
+        Button apply = form.FindControl<Button>(revert ? "Revert" : "btnPick")!;
+        List<FormProcess> processes = [];
+        using IDisposable opened = CaptureProcessDialogs(processes);
+        bool attemptedApply = false;
+        using IDisposable reentry = Window.WindowOpenedEvent.AddClassHandler<Window>((window, _) =>
+        {
+            if (window is FormProcess && !attemptedApply)
+            {
+                attemptedApply = true;
+                form.ClickControl(apply);
+            }
+        });
+
+        Dispatcher.UIThread.RunJobs();
+        form.ClickControl(apply);
+
+        attemptedApply.Should().BeTrue();
+        processes.Should().ContainSingle().Which.ErrorOccurred().Should().BeFalse();
+        File.Exists(Path.Combine(_workingDirectory, "picked.txt")).Should().Be(!revert);
+        form.DialogResult.Should().Be(WinFormsShims.DialogResult.OK);
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    [TestCase(true, true)]
+    public void Cherry_pick_and_revert_should_preserve_closure_during_conflict_recovery(bool revert, bool closeBeforePrompt)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.CloseProcessDialog.Value = true;
+        AppSettings.DontConfirmResolveConflicts.Value = false;
+        (GitModule module, GitRevision revision) = CreateRepositoryWithCherryPickSource();
+        if (revert)
+        {
+            module.GitExecutable.RunCommand("merge --ff-only pick-source").Should().BeTrue();
+        }
+
+        module.GitExecutable.RunCommand("config --local core.editor true").Should().BeTrue();
+        File.WriteAllText(Path.Combine(_workingDirectory, "picked.txt"), "conflicting version");
+        module.GitExecutable.RunCommand("add -- picked.txt").Should().BeTrue();
+        module.GitExecutable.RunCommand("commit --quiet -m conflict").Should().BeTrue();
+
+        using ServiceContainer services = new();
+        GitExtensions.ServiceContainerRegistry.RegisterServices(services);
+        GitUICommands commands = new(services, module);
+        using GitModuleForm form = revert ? new FormRevertCommit(commands, revision) : new FormCherryPick(commands, revision);
+        List<FormProcess> processes = [];
+        using IDisposable opened = CaptureProcessDialogs(processes, closeBeforePrompt ? _ => form.Close() : null);
+        Func<WinFormsShims.IWin32Window?, TaskDialogPage, TaskDialogButton> originalPresenter = MessageBoxTestSupport.TaskDialogPresenter;
+        using UpstreamTaskDialogObserver prompts = new(dialog =>
+        {
+            dialog.Owner.Should().BeSameAs(form);
+            form.Close();
+            dialog.IsVisible.Should().BeFalse();
+        });
+        try
+        {
+            MessageBoxTestSupport.TaskDialogPresenter = TaskDialog.ShowDialog;
+
+            form.Show();
+            form.FindControl<CheckBox>(revert ? "AutoCommit" : "cbxAutoCommit")!.IsChecked = true;
+            Dispatcher.UIThread.RunJobs();
+            form.ClickControl(form.FindControl<Button>(revert ? "Revert" : "btnPick")!);
+
+            prompts.Count.Should().Be(closeBeforePrompt ? 0 : 1);
+            prompts.Failure.Should().BeNull();
+            processes.Should().ContainSingle().Which.ErrorOccurred().Should().BeTrue();
+            module.InTheMiddleOfConflictedMerge().Should().BeTrue();
+            form.IsVisible.Should().BeFalse();
+            form.DialogResult.Should().NotBe(WinFormsShims.DialogResult.OK);
+        }
+        finally
+        {
+            MessageBoxTestSupport.TaskDialogPresenter = originalPresenter;
+        }
+    }
+
+    [AvaloniaTest]
     [TestCase(false)]
     [TestCase(true)]
     public void FormCherryPick_should_finish_a_paused_empty_pick_with_no_unmerged_paths(bool useReftable)
     {
         using AppSettingsTestScope settings = new();
-        AppSettings.CloseProcessDialog = true;
+        AppSettings.CloseProcessDialog.Value = true;
         IGitExecutorProvider executors = _serviceContainer.GetRequiredService<IGitExecutorProvider>();
         GitModule module = new(executors, _workingDirectory);
         string refFormat = useReftable ? " --ref-format=reftable" : string.Empty;
@@ -468,23 +568,24 @@ public sealed class CherryPickTests
         return new FormCherryPick(commands, revision);
     }
 
-    private static IDisposable CaptureProcessDialogs(List<FormProcess> processes)
+    private static IDisposable CaptureProcessDialogs(List<FormProcess> processes, Action<FormProcess>? dismiss = null)
         => Window.WindowOpenedEvent.AddClassHandler<Window>((window, _) =>
         {
             if (window is FormProcess process)
             {
                 processes.Add(process);
+                Action close = dismiss is null ? process.Close : () => dismiss(process);
                 Button ok = process.FindControl<Button>("Ok")!;
                 ok.PropertyChanged += (_, e) =>
                 {
                     if (e.Property == Button.IsEnabledProperty && ok.IsEnabled && process.ErrorOccurred())
                     {
-                        Dispatcher.UIThread.Post(process.Close);
+                        Dispatcher.UIThread.Post(close);
                     }
                 };
                 if (ok.IsEnabled && process.ErrorOccurred())
                 {
-                    Dispatcher.UIThread.Post(process.Close);
+                    Dispatcher.UIThread.Post(close);
                 }
             }
         });

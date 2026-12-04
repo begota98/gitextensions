@@ -287,6 +287,13 @@ public sealed partial class RepoObjectsTree : GitModuleControl
         _ = UICommandsSource;
     }
 
+    // Native Browse instances pass their own provider before attaching the trees.
+    internal void BindSubmoduleStatusProvider(ISubmoduleStatusProvider? provider)
+    {
+        _submoduleStatusProvider = provider;
+        _submoduleTree?.Attach(provider);
+    }
+
     /// <summary>
     /// FormBrowse refreshing the left panel when refreshing the grid.
     /// (Update the objects in the panel.)
@@ -383,12 +390,12 @@ public sealed partial class RepoObjectsTree : GitModuleControl
     {
         switch (kind)
         {
-            case RepoTreeKind.Branches: AppSettings.RepoObjectsTreeBranchesIndex = value; break;
-            case RepoTreeKind.Remotes: AppSettings.RepoObjectsTreeRemotesIndex = value; break;
-            case RepoTreeKind.Worktrees: AppSettings.RepoObjectsTreeWorktreesIndex = value; break;
-            case RepoTreeKind.Tags: AppSettings.RepoObjectsTreeTagsIndex = value; break;
-            case RepoTreeKind.Submodules: AppSettings.RepoObjectsTreeSubmodulesIndex = value; break;
-            case RepoTreeKind.Stashes: AppSettings.RepoObjectsTreeStashesIndex = value; break;
+            case RepoTreeKind.Branches: AppSettings.RepoObjectsTreeBranchesIndex.Value = value; break;
+            case RepoTreeKind.Remotes: AppSettings.RepoObjectsTreeRemotesIndex.Value = value; break;
+            case RepoTreeKind.Worktrees: AppSettings.RepoObjectsTreeWorktreesIndex.Value = value; break;
+            case RepoTreeKind.Tags: AppSettings.RepoObjectsTreeTagsIndex.Value = value; break;
+            case RepoTreeKind.Submodules: AppSettings.RepoObjectsTreeSubmodulesIndex.Value = value; break;
+            case RepoTreeKind.Stashes: AppSettings.RepoObjectsTreeStashesIndex.Value = value; break;
             default: throw new ArgumentOutOfRangeException(nameof(kind));
         }
     }
@@ -409,12 +416,12 @@ public sealed partial class RepoObjectsTree : GitModuleControl
     {
         switch (kind)
         {
-            case RepoTreeKind.Branches: AppSettings.RepoObjectsTreeShowBranches = value; break;
-            case RepoTreeKind.Remotes: AppSettings.RepoObjectsTreeShowRemotes = value; break;
-            case RepoTreeKind.Worktrees: AppSettings.RepoObjectsTreeShowWorktrees = value; break;
-            case RepoTreeKind.Tags: AppSettings.RepoObjectsTreeShowTags = value; break;
-            case RepoTreeKind.Submodules: AppSettings.RepoObjectsTreeShowSubmodules = value; break;
-            case RepoTreeKind.Stashes: AppSettings.RepoObjectsTreeShowStashes = value; break;
+            case RepoTreeKind.Branches: AppSettings.RepoObjectsTreeShowBranches.Value = value; break;
+            case RepoTreeKind.Remotes: AppSettings.RepoObjectsTreeShowRemotes.Value = value; break;
+            case RepoTreeKind.Worktrees: AppSettings.RepoObjectsTreeShowWorktrees.Value = value; break;
+            case RepoTreeKind.Tags: AppSettings.RepoObjectsTreeShowTags.Value = value; break;
+            case RepoTreeKind.Submodules: AppSettings.RepoObjectsTreeShowSubmodules.Value = value; break;
+            case RepoTreeKind.Stashes: AppSettings.RepoObjectsTreeShowStashes.Value = value; break;
             default: throw new ArgumentOutOfRangeException(nameof(kind));
         }
     }
@@ -596,7 +603,7 @@ public sealed partial class RepoObjectsTree : GitModuleControl
         FixInvalidTreeToPositionIndices();
         ShowEnabledTrees();
 
-        _submoduleStatusProvider = source.UICommands.GetService(typeof(ISubmoduleStatusProvider)) as ISubmoduleStatusProvider;
+        _submoduleStatusProvider ??= source.UICommands.GetService(typeof(ISubmoduleStatusProvider)) as ISubmoduleStatusProvider;
         _submoduleTree.Attach(_submoduleStatusProvider);
         if (source.UICommands.GetService(typeof(IHotkeySettingsLoader)) is not null)
         {

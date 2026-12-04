@@ -59,6 +59,7 @@ public sealed partial class FormReflog : GitModuleForm
     private string? _sortColumn;
     private bool _sortAscending = true;
     private bool _isDirtyDir;
+
     private int _lastHitRowIndex = -1;
 
     public FormReflog()
@@ -323,13 +324,18 @@ public sealed partial class FormReflog : GitModuleForm
             return;
         }
 
+        IGitUICommands commands = UICommands;
+        IGitModule module = commands.Module;
+        string branch = module.GetSelectedBranch();
+
         // Another Git process can change the working directory or checkout while this dialog is open.
-        SetRepositoryState(Module.IsDirtyDir(), Module.GetSelectedBranch());
+        SetRepositoryState(module.IsDirtyDir(), branch);
         if (!_isBranchCheckedOut)
         {
             return;
         }
 
+        FormResetCurrentBranch.ResetType resetType = GetResetType();
         if (_isDirtyDir
             && MessageBoxes.Show(
                 this,
@@ -337,16 +343,22 @@ public sealed partial class FormReflog : GitModuleForm
                 _continueResetCurrentBranchCaptionText.Text,
                 WinFormsShims.MessageBoxButtons.YesNo,
                 WinFormsShims.MessageBoxIcon.Warning,
-                WinFormsShims.MessageBoxDefaultButton.Button2) == WinFormsShims.DialogResult.No)
+                WinFormsShims.MessageBoxDefaultButton.Button2) != WinFormsShims.DialogResult.Yes)
         {
             return;
         }
 
-        GitRevision gitRevision = Module.GetRevision(refLine.Sha);
-        FormResetCurrentBranch.ResetType resetType = GetResetType();
-        UICommands.DoActionOnRepo(() =>
+        string currentBranch = module.GetSelectedBranch();
+        if (currentBranch != branch)
         {
-            using FormResetCurrentBranch form = FormResetCurrentBranch.Create(UICommands, gitRevision, resetType);
+            SetRepositoryState(module.IsDirtyDir(), currentBranch);
+            return;
+        }
+
+        GitRevision gitRevision = module.GetRevision(refLine.Sha);
+        commands.DoActionOnRepo(() =>
+        {
+            using FormResetCurrentBranch form = FormResetCurrentBranch.Create(commands, gitRevision, resetType);
             return form.ShowDialog(this) == WinFormsShims.DialogResult.OK;
         });
     }

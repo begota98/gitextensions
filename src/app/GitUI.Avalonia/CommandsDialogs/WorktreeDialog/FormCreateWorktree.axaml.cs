@@ -194,9 +194,10 @@ public sealed partial class FormCreateWorktree : GitExtensionsDialog
             }
         }
 
-        DialogResult = UICommands.StartGitCommandProcessDialog(this, CreateWorktreeCommand(Module, relativePath.Quote(), newBranchOption))
-            ? WinFormsShims.DialogResult.OK
-            : WinFormsShims.DialogResult.None;
+        IGitUICommands commands = UICommands;
+        bool created = commands.StartGitCommandProcessDialog(
+            this, CreateWorktreeCommand(commands.Module, relativePath.Quote(), newBranchOption));
+        DialogResult = created ? WinFormsShims.DialogResult.OK : WinFormsShims.DialogResult.None;
     }
 
     private GitArgumentBuilder CreateWorktreeCommand(IGitModule module, string relativePath, string newBranchOption)

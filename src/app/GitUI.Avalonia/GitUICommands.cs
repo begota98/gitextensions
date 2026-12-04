@@ -335,6 +335,8 @@ public sealed class GitUICommands : IGitUICommands
 
         return DoActionOnRepo(owner, action: () =>
         {
+            // The native confirmation pumps the dispatcher while the requesting window is open.
+            Window? visibleOwner = owner is Window { IsVisible: true } window ? window : null;
             string? gitDirectory = WorktreePath.GetLinkedGitDirectory(worktreePath);
             TaskDialogButton result = TaskDialog.ShowDialog(owner!, new TaskDialogPage
             {
@@ -346,7 +348,7 @@ public sealed class GitUICommands : IGitUICommands
                 SizeToContent = true,
             });
 
-            if (result != TaskDialogButton.Yes)
+            if (result != TaskDialogButton.Yes || visibleOwner is { IsVisible: false })
             {
                 return false;
             }
@@ -430,7 +432,7 @@ public sealed class GitUICommands : IGitUICommands
         // The owner may be a child control (e.g. the repository objects tree), so resolve its containing form first.
         if (window is Avalonia.Controls.Control control and not Window)
         {
-            window = Avalonia.Controls.TopLevel.GetTopLevel(control) as IWin32Window;
+            window = ApplicationForms.FindTopLevel(control) as IWin32Window;
         }
 
         if (window is FormBrowse browse)
@@ -1421,7 +1423,7 @@ public sealed class GitUICommands : IGitUICommands
             return;
         }
 
-        bool updateSubmodules = AppSettings.UpdateSubmodulesOnCheckout ?? (AppSettings.DontConfirmUpdateSubmodulesOnCheckout.Value ?? MessageBoxes.ConfirmUpdateSubmodules(owner));
+        bool updateSubmodules = AppSettings.UpdateSubmodulesOnCheckout.Value ?? (AppSettings.DontConfirmUpdateSubmodulesOnCheckout.Value ?? MessageBoxes.ConfirmUpdateSubmodules(owner));
 
         if (updateSubmodules)
         {
@@ -1817,10 +1819,7 @@ public sealed class GitUICommands : IGitUICommands
                 {
                     string modulePath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(Module.WorkingDir));
                     string requestedPath = Path.TrimEndingDirectorySeparator(Path.GetFullPath(args[2]));
-                    StringComparison pathComparison = OperatingSystem.IsWindows()
-                        ? StringComparison.OrdinalIgnoreCase
-                        : StringComparison.Ordinal;
-                    if (string.Equals(modulePath, requestedPath, pathComparison))
+                    if (string.Equals(modulePath, requestedPath, FileSystemPath.Comparison))
                     {
                         Module = superproject;
                     }
@@ -1906,9 +1905,15 @@ public sealed class GitUICommands : IGitUICommands
     {
         GitConfigSettings globalSettings = new(new Executable(AppSettings.GitCommand), GitSettingLevel.Global);
         string? coreEditor = globalSettings.GetValue("core.editor");
-        string? path = AppSettings.GetInstallDir().ToPosixPath();
-        if ((path is not null && coreEditor?.Contains(path, StringComparison.InvariantCultureIgnoreCase) is true)
-            || (FlatpakEnvironment.IsFlatpak() && coreEditor == CommandsDialogs.SettingsDialog.EditorHelper.GetBuiltInEditorCommand()))
+        StringComparison comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+
+        // The shared install directory can belong to WinForms. Match the portable command that configured this editor.
+        string currentCommand = CommandsDialogs.SettingsDialog.EditorHelper.GetBuiltInEditorCommand();
+        string? appHostCommand = FlatpakEnvironment.IsFlatpak()
+            ? null
+            : CommandsDialogs.SettingsDialog.EditorHelper.FormatBuiltInEditorCommand(processPath: null, entryAssembly: null);
+        if (coreEditor is not null && (string.Equals(coreEditor, currentCommand, comparison)
+            || string.Equals(coreEditor, appHostCommand, comparison)))
         {
             globalSettings.SetValue("core.editor", value: null);
             globalSettings.Save();
@@ -2087,7 +2092,30 @@ public sealed class GitUICommands : IGitUICommands
     private string NormalizeFileName(string fileName)
     {
         fileName = fileName.ToPosixPath();
-        return string.IsNullOrEmpty(Module.WorkingDir) ? fileName : fileName.Replace(Module.WorkingDir.ToPosixPath(), string.Empty);
+        string workingDirectory = Module.WorkingDir.ToPosixPath().EnsureTrailingPathSeparator(posix: true);
+        if (workingDirectory.Length == 0 || !Path.IsPathFullyQualified(fileName))
+        {
+            return fileName;
+        }
+
+        // Compare the worktree prefix using platform path semantics and retain the Git filename verbatim.
+        if (fileName.StartsWith(workingDirectory, FileSystemPath.Comparison))
+        {
+            return fileName[workingDirectory.Length..];
+        }
+
+        // Windows can expose the same worktree under an 8.3 alias. Resolve only the existing root.
+        if (OperatingSystem.IsWindows() && new FormFileHistoryController().TryGetExactPath(
+            Path.TrimEndingDirectorySeparator(Module.WorkingDir), out string? exactWorkingDirectory))
+        {
+            string exactPrefix = exactWorkingDirectory.ToPosixPath().EnsureTrailingPathSeparator(posix: true);
+            if (fileName.StartsWith(exactPrefix, FileSystemPath.Comparison))
+            {
+                return fileName[exactPrefix.Length..];
+            }
+        }
+
+        return fileName;
     }
 
     /// <returns>false on error.</returns>
@@ -2235,22 +2263,22 @@ public sealed class GitUICommands : IGitUICommands
     {
         if (arguments.ContainsKey("merge"))
         {
-            AppSettings.DefaultPullAction = GitPullAction.Merge;
+            AppSettings.DefaultPullAction.Value = GitPullAction.Merge;
         }
 
         if (arguments.ContainsKey("rebase"))
         {
-            AppSettings.DefaultPullAction = GitPullAction.Rebase;
+            AppSettings.DefaultPullAction.Value = GitPullAction.Rebase;
         }
 
         if (arguments.ContainsKey("fetch"))
         {
-            AppSettings.DefaultPullAction = GitPullAction.Fetch;
+            AppSettings.DefaultPullAction.Value = GitPullAction.Fetch;
         }
 
         if (arguments.ContainsKey("autostash"))
         {
-            AppSettings.AutoStash = true;
+            AppSettings.AutoStash.Value = true;
         }
     }
 

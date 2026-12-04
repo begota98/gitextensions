@@ -353,7 +353,7 @@ internal sealed partial class FilterToolBar : TranslatedControl
                                 SizeToContent = true,
                             };
                             TaskDialog.ShowDialog(
-                                TopLevel.GetTopLevel(this) as WinFormsShims.IWin32Window,
+                                ApplicationForms.FindTopLevel(this) as WinFormsShims.IWin32Window,
                                 page);
                             continue;
                         }
@@ -414,6 +414,23 @@ internal sealed partial class FilterToolBar : TranslatedControl
     {
         tscboBranchFilter.Text = string.Empty;
         tstxtRevisionFilter.Text = string.Empty;
+    }
+
+    // Avalonia leaves a detached toolbar and its native popup handlers under the window's ownership.
+    protected override void Dispose(bool disposing)
+    {
+        if (disposing)
+        {
+            if (_revisionGridFilter is not null)
+            {
+                _revisionGridFilter.FilterChanged -= revisionGridFilter_FilterChanged;
+            }
+
+            _getRefs = null;
+            Strip.Dispose();
+        }
+
+        base.Dispose(disposing);
     }
 
     private IGitModule GetModule()

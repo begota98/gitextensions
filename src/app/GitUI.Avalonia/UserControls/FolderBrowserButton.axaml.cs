@@ -1,6 +1,7 @@
 using Avalonia.Controls;
 using GitCommands;
 using GitExtensions.Extensibility.Translations.Xliff;
+using GitUI.Compat;
 using Microsoft;
 using ResourceManager;
 using WinFormsShims = GitExtensions.Shims.WinForms;
@@ -50,10 +51,16 @@ public partial class FolderBrowserButton : GitExtensionsControl
     /// </summary>
     public void ShowFolderBrowserDialogWithPreselectedPath(Func<string> getter, Action<string> setter)
     {
+        if (ApplicationForms.FindTopLevel(this) is not WinFormsShims.IWin32Window owner)
+        {
+            return;
+        }
+
+        string initialPath = getter();
         string? directoryInfoPath = null;
         try
         {
-            directoryInfoPath = new DirectoryInfo(getter()).FullName;
+            directoryInfoPath = new DirectoryInfo(initialPath).FullName;
         }
         catch
         {
@@ -61,11 +68,11 @@ public partial class FolderBrowserButton : GitExtensionsControl
         }
 
         // if we do not use the DirectoryInfo then a path with slashes instead of backslashes won't work
-        directoryInfoPath ??= getter();
+        directoryInfoPath ??= initialPath;
 
         // TODO: do we need ParentForm or is "this" ok?
         // The owning TopLevel is Avalonia's ParentForm equivalent.
-        string? userSelectedPath = OsShellUtil.PickFolder((TopLevel.GetTopLevel(this) as WinFormsShims.IWin32Window)!, directoryInfoPath);
+        string? userSelectedPath = OsShellUtil.PickFolder(owner, directoryInfoPath);
 
         if (userSelectedPath is not null)
         {
@@ -81,18 +88,25 @@ public partial class FolderBrowserButton : GitExtensionsControl
             return;
         }
 
-        Validates.NotNull(PathShowingControl);
+        Control? pathControl = PathShowingControl;
+        Validates.NotNull(pathControl);
 
         ShowFolderBrowserDialogWithPreselectedPath(
-            () => PathShowingControl switch
+            () => pathControl switch
             {
                 ComboBox comboBox => comboBox.SelectedItem as string ?? comboBox.Text ?? string.Empty,
                 TextBox textBox => textBox.Text ?? string.Empty,
-                _ => throw new InvalidOperationException($"{PathShowingControl.GetType().Name} does not expose editable text."),
+                _ => throw new InvalidOperationException($"{pathControl.GetType().Name} does not expose editable text."),
             },
             path =>
             {
-                switch (PathShowingControl)
+                // A host can replace the associated control programmatically while the picker is open.
+                if (!ReferenceEquals(pathControl, PathShowingControl))
+                {
+                    return;
+                }
+
+                switch (pathControl)
                 {
                     case ComboBox comboBox:
                         comboBox.Text = path;
@@ -100,8 +114,6 @@ public partial class FolderBrowserButton : GitExtensionsControl
                     case TextBox textBox:
                         textBox.Text = path;
                         break;
-                    default:
-                        throw new InvalidOperationException($"{PathShowingControl.GetType().Name} does not expose editable text.");
                 }
             });
     }

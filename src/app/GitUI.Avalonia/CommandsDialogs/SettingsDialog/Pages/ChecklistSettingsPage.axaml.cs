@@ -139,7 +139,7 @@ public sealed partial class ChecklistSettingsPage : SettingsPageWithHeader
     private void translationConfig_Click(object? sender, EventArgs e)
     {
         using FormChooseTranslation frm = new();
-        frm.ShowDialog(TopLevel.GetTopLevel(this) as WinFormsShims.IWin32Window); // will set Settings.Translation
+        frm.ShowDialog(ApplicationForms.FindTopLevel(this) as WinFormsShims.IWin32Window); // will set Settings.Translation
 
         PageHost.LoadAll();
 
@@ -165,7 +165,7 @@ public sealed partial class ChecklistSettingsPage : SettingsPageWithHeader
             if (SshSettingsPage.AutoFindPuttyPaths())
             {
                 MessageBoxes.Show(
-                    TopLevel.GetTopLevel(this) as WinFormsShims.IWin32Window,
+                    ApplicationForms.FindTopLevel(this) as WinFormsShims.IWin32Window,
                     _puttyFoundAuto.Text,
                     _putty,
                     WinFormsShims.MessageBoxButtons.OK,
@@ -196,7 +196,7 @@ public sealed partial class ChecklistSettingsPage : SettingsPageWithHeader
         if (!CheckSettingsLogic.SolveLinuxToolsDir())
         {
             MessageBoxes.Show(
-                TopLevel.GetTopLevel(this) as WinFormsShims.IWin32Window,
+                ApplicationForms.FindTopLevel(this) as WinFormsShims.IWin32Window,
                 _linuxToolsShNotFound.Text,
                 _linuxToolsShNotFoundCaption.Text,
                 WinFormsShims.MessageBoxButtons.OK,
@@ -206,7 +206,7 @@ public sealed partial class ChecklistSettingsPage : SettingsPageWithHeader
         }
 
         MessageBoxes.Show(
-            TopLevel.GetTopLevel(this) as WinFormsShims.IWin32Window,
+            ApplicationForms.FindTopLevel(this) as WinFormsShims.IWin32Window,
             string.Format(_shCanBeRun.Text, AppSettings.LinuxToolsDir),
             _shCanBeRunCaption.Text,
             WinFormsShims.MessageBoxButtons.OK,
@@ -272,7 +272,7 @@ public sealed partial class ChecklistSettingsPage : SettingsPageWithHeader
         if (!CheckSettingsLogic.SolveGitCommand())
         {
             MessageBoxes.Show(
-                TopLevel.GetTopLevel(this) as WinFormsShims.IWin32Window,
+                ApplicationForms.FindTopLevel(this) as WinFormsShims.IWin32Window,
                 _solveGitCommandFailed.Text,
                 _solveGitCommandFailedCaption.Text,
                 WinFormsShims.MessageBoxButtons.OK,
@@ -282,7 +282,7 @@ public sealed partial class ChecklistSettingsPage : SettingsPageWithHeader
         }
 
         MessageBoxes.Show(
-            TopLevel.GetTopLevel(this) as WinFormsShims.IWin32Window,
+            ApplicationForms.FindTopLevel(this) as WinFormsShims.IWin32Window,
             string.Format(_gitCanBeRun.Text, AppSettings.GitCommandValue),
             _gitCanBeRunCaption.Text,
             WinFormsShims.MessageBoxButtons.OK,
@@ -318,7 +318,7 @@ public sealed partial class ChecklistSettingsPage : SettingsPageWithHeader
             catch (Exception exception)
             {
                 MessageBoxes.Show(
-                    TopLevel.GetTopLevel(this) as WinFormsShims.IWin32Window,
+                    ApplicationForms.FindTopLevel(this) as WinFormsShims.IWin32Window,
                     exception.Message,
                     TranslatedStrings.Error,
                     WinFormsShims.MessageBoxButtons.OK,
@@ -532,13 +532,21 @@ public sealed partial class ChecklistSettingsPage : SettingsPageWithHeader
     }
 
     private bool CheckGlobalUserSettingsValid()
-        => RenderSettingSetUnset(
+    {
+        // Render the warning (red button) if the global user.name/user.email is unset,
+        // but do not trigger the startup settings dialog: this check only looks at the
+        // global config, while FormCommit shows the effective config, and git itself
+        // gives a clear error at commit time if no identification is set.
+        RenderSettingSetUnset(
             () => string.IsNullOrEmpty(GetGlobalSetting(SettingKeyString.UserName))
                 || string.IsNullOrEmpty(GetGlobalSetting(SettingKeyString.UserEmail)),
             UserNameSet,
             UserNameSet_Fix,
             _noEmailSet.Text,
             _emailSet.Text);
+
+        return true;
+    }
 
     private bool CheckEditorTool()
         => !string.IsNullOrEmpty(CommonLogic.GetGlobalEditor());
@@ -589,6 +597,7 @@ public sealed partial class ChecklistSettingsPage : SettingsPageWithHeader
         bool invalid = installDirectory.EndsWith(".exe", StringComparison.OrdinalIgnoreCase)
             || !Directory.Exists(installDirectory)
             || (!Debugger.IsAttached
+                && !CheckSettingsLogic.IsExistingWinFormsInstallDirectory(installDirectory)
                 && !string.Equals(
                     Path.TrimEndingDirectorySeparator(installDirectory),
                     Path.TrimEndingDirectorySeparator(AppSettings.GetGitExtensionsDirectory()!),

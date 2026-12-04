@@ -162,7 +162,10 @@ public sealed partial class FormGitIgnore : GitModuleForm
     private void SaveClick(object sender, EventArgs e)
     {
         // Keep the native editor open after a failed write so its draft can be retried.
-        if (!HasUnsavedChanges() || SaveGitIgnore())
+        bool saved = false;
+        RunFileOperation(() => saved = !HasUnsavedChanges() || SaveGitIgnore());
+
+        if (saved)
         {
             Close();
         }
@@ -213,23 +216,26 @@ public sealed partial class FormGitIgnore : GitModuleForm
     // Avalonia exposes WindowClosingEventArgs at the original FormClosing event boundary.
     private void FormGitIgnoreFormClosing(object sender, WindowClosingEventArgs e)
     {
-        if (HasUnsavedChanges())
+        RunFileOperation(() =>
         {
-            switch (MessageBoxes.Show(this, _dialogModel.SaveFileQuestion, _saveFileQuestionCaption.Text,
-                                WinFormsShims.MessageBoxButtons.YesNoCancel, WinFormsShims.MessageBoxIcon.Question))
+            if (HasUnsavedChanges())
             {
-                case WinFormsShims.DialogResult.Yes:
-                    if (!SaveGitIgnore())
-                    {
-                        e.Cancel = true;
-                    }
+                switch (MessageBoxes.Show(this, _dialogModel.SaveFileQuestion, _saveFileQuestionCaption.Text,
+                                    WinFormsShims.MessageBoxButtons.YesNoCancel, WinFormsShims.MessageBoxIcon.Question))
+                {
+                    case WinFormsShims.DialogResult.Yes:
+                        if (!SaveGitIgnore())
+                        {
+                            e.Cancel = true;
+                        }
 
-                    break;
-                case WinFormsShims.DialogResult.Cancel:
-                    e.Cancel = true;
-                    break;
+                        break;
+                    case WinFormsShims.DialogResult.Cancel:
+                        e.Cancel = true;
+                        break;
+                }
             }
-        }
+        }, e);
     }
 
     private void FormGitIgnoreLoad(object sender, EventArgs e)
@@ -245,7 +251,7 @@ public sealed partial class FormGitIgnore : GitModuleForm
 
     private void AddDefaultClick(object sender, EventArgs e)
     {
-        if (!AddDefault.IsEnabled || (!_NO_TRANSLATE_GitIgnoreEdit.HasFileName && File.Exists(ExcludeFile)))
+        if (FileOperationInProgress || !AddDefault.IsEnabled || (!_NO_TRANSLATE_GitIgnoreEdit.HasFileName && File.Exists(ExcludeFile)))
         {
             return;
         }
@@ -273,14 +279,17 @@ public sealed partial class FormGitIgnore : GitModuleForm
 
     private void AddPattern_Click(object sender, EventArgs e)
     {
-        // The native presenter can only reload the draft after the draft has been saved.
-        if (HasUnsavedChanges() && !SaveGitIgnore())
+        RunFileOperation(() =>
         {
-            return;
-        }
+            // The native presenter can only reload the draft after the draft has been saved.
+            if (HasUnsavedChanges() && !SaveGitIgnore())
+            {
+                return;
+            }
 
-        UICommands.StartAddToGitIgnoreDialog(this, _localExclude, "*.dll");
-        LoadGitIgnore();
+            UICommands.StartAddToGitIgnoreDialog(this, _localExclude, "*.dll");
+            LoadGitIgnore();
+        });
     }
 
     private bool HasUnsavedChanges()

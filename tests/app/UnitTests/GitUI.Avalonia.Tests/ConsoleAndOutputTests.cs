@@ -26,6 +26,7 @@ using GitUI.CommandsDialogs.SettingsDialog.Pages;
 using GitUI.Compat;
 using GitUI.ConsoleEmulation;
 using GitUI.ConsoleEmulation.Embedded;
+using GitUI.ConsoleEmulation.PlainText;
 using GitUI.Models;
 using GitUI.UserControls;
 using Iciclecreek.Terminal;
@@ -79,7 +80,7 @@ public sealed class ConsoleAndOutputTests
         AppSettings.OutputHistoryPanelVisible.Value = false;
         AppSettings.ShowConEmuTab.Value = true;
         AppSettings.ShowOutputHistoryAsTab.Value = true;
-        AppSettings.SerializedHotkeys = string.Empty;
+        AppSettings.SerializedHotkeys.Value = string.Empty;
     }
 
     [TearDown]
@@ -91,7 +92,7 @@ public sealed class ConsoleAndOutputTests
             AppSettings.OutputHistoryPanelVisible.Value = _originalOutputHistoryPanelVisible;
             AppSettings.ShowConEmuTab.Value = _originalShowConsoleTab;
             AppSettings.ShowOutputHistoryAsTab.Value = _originalShowOutputHistoryAsTab;
-            AppSettings.SerializedHotkeys = _originalSerializedHotkeys!;
+            AppSettings.SerializedHotkeys.Value = _originalSerializedHotkeys!;
             AppSettings.ConEmuConsoleFont = _originalConsoleFont;
         }
         finally
@@ -105,6 +106,23 @@ public sealed class ConsoleAndOutputTests
             {
                 _settingsScope.Dispose();
             }
+        }
+    }
+
+    [AvaloniaTest]
+    public void CreateCommandController_should_use_the_monospace_font_for_redirected_process_output()
+    {
+        AppSettings.MonospaceFont = new WinFormsShims.Font("Courier New", 14, WinFormsShims.FontStyle.Bold);
+        AppSettings.ConEmuConsoleFont = new WinFormsShims.Font("Consolas", 10, WinFormsShims.FontStyle.Italic);
+        IConsoleCommandRunner runner = PlainTextConsoleEmulatorsRegistry.Instance.CreateCommandController();
+        using (runner.Should().BeAssignableTo<IDisposable>().Which)
+        {
+            TextEditor output = runner.Control.Should().BeAssignableTo<ContentControl>().Which.Content
+                .Should().BeAssignableTo<TextEditor>().Which;
+            output.FontFamily.Name.Should().Be("Courier New");
+            output.FontSize.Should().BeApproximately(14 * 96d / 72d, 0.001d);
+            output.FontWeight.Should().Be(FontWeight.Bold);
+            output.FontStyle.Should().Be(FontStyle.Normal);
         }
     }
 
@@ -319,10 +337,16 @@ public sealed class ConsoleAndOutputTests
             prompt.TrimEnd().Should().BeOneOf($"{directory.Name} $", $"{directory.Name} #");
             terminal.SessionId.Should().Be(1);
             await terminal.SendInputAsync("ls -1\r");
-            await WaitUntilAsync(() => HasTerminalLine(terminal, "listing-entry-49.txt") && terminal.ViewportY > 0);
+            await WaitUntilAsync(() => HasTerminalLine(terminal, "listing-entry-49.txt")
+                && terminal.ShellState == ShellState.Input && terminal.CurrentLineText == prompt && terminal.ViewportY > 0);
 
-            await terminal.SendInputAsync("while [ ! -f continue-listing ]; do sleep 0.05; done; ls -1\r");
+            // A PTY write completes before the shell consumes and echoes the command.
+            await terminal.SendInputAsync("printf '\\nlisting-started\\n'; while [ ! -f continue-listing ]; do sleep 0.05; done; ls -1\r");
+            await WaitUntilAsync(() => HasTerminalLine(terminal, "listing-started") && terminal.CurrentLineText.Length == 0,
+                () => TerminalScreen(terminal));
+            Dispatcher.UIThread.RunJobs();
             terminal.ScrollToTop();
+            terminal.ViewportY.Should().Be(0, "the shell is waiting for the listing to be released");
             string[] earlierLines = terminal.Terminal.GetVisibleLines();
             await File.WriteAllTextAsync(Path.Combine(directory.FullName, "new-listing-entry.txt"), "");
             await File.WriteAllTextAsync(Path.Combine(directory.FullName, "continue-listing"), "");
@@ -371,8 +395,10 @@ public sealed class ConsoleAndOutputTests
 
             int previousColumns = terminal.Terminal.Cols;
             int previousRows = terminal.Terminal.Rows;
+            // Observe SIGINT directly because Bash's default decision also depends on the exit status of the current stty or sleep.
+            // Start the marker on its own line after the terminal's optional ^C echo.
             const string watchSize = """
-                bash -c 'previous=""; while :; do size=$(stty size); if [ "$size" != "$previous" ]; then echo "reported-size=$size"; previous=$size; fi; sleep 0.05; done' && echo unexpected-completion
+                bash -c 'trap "echo; echo interrupt-received; exit 130" INT; previous=""; while :; do size=$(stty size); if [ "$size" != "$previous" ]; then echo "reported-size=$size"; previous=$size; fi; sleep 0.05; done' && echo unexpected-completion
                 """;
             await terminal.SendInputAsync(watchSize + "\r");
             await WaitUntilAsync(() => HasTerminalLine(terminal, $"reported-size={previousRows} {previousColumns}"),
@@ -389,8 +415,10 @@ public sealed class ConsoleAndOutputTests
             await WaitUntilAsync(() => terminal.ShellState == ShellState.Input,
                 () => $"Ctrl+C sent [{interrupt}], {TerminalScreen(terminal)}");
             HasTerminalLine(terminal, "unexpected-completion").Should().BeFalse();
-            await terminal.SendInputAsync("echo after-interrupt\r");
+            HasTerminalLine(terminal, "interrupt-received").Should().BeTrue("{0}", TerminalScreen(terminal));
+            await terminal.SendInputAsync("echo interrupt-exit=$?; echo after-interrupt\r");
             await WaitUntilAsync(() => HasTerminalLine(terminal, "after-interrupt"));
+            HasTerminalLine(terminal, "interrupt-exit=130").Should().BeTrue();
 
             ProcessExitedEventArgs? exit = null;
             terminal.ProcessExited += (_, args) => exit = args;
@@ -506,8 +534,10 @@ public sealed class ConsoleAndOutputTests
             host.KeyPress(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, keySymbol: null);
             await WaitUntilAsync(() => HasTerminalLine(terminal, "retained-command")
                     && terminal.ShellState == ShellState.Input
-                    && terminal.CurrentLineText.Contains(destination.Name, StringComparison.Ordinal),
+                    && Volatile.Read(ref directoryWrites) > 0,
                 () => TerminalScreen(terminal));
+            await terminal.SendInputAsync("printf 'cwd=%s\\n' \"${PWD##*/}\"\r");
+            await WaitUntilAsync(() => HasTerminalLine(terminal, $"cwd={destination.Name}"), () => TerminalScreen(terminal));
             Volatile.Read(ref directoryWrites).Should().Be(1);
             terminal.Pid.Should().Be(pid);
 
@@ -969,6 +999,74 @@ public sealed class ConsoleAndOutputTests
     }
 
     [AvaloniaTest]
+    public async Task Output_history_should_keep_the_clear_result_when_an_older_read_finishes_later()
+    {
+        IOutputHistoryProvider provider = Substitute.For<IOutputHistoryProvider>();
+        provider.Enabled.Returns(true);
+        const string earlier = "Earlier command";
+        const string cleared = "###";
+        string history = earlier;
+        int holdNextRead = 0;
+        TaskCompletionSource capturedEarlierRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using ManualResetEventSlim releaseEarlierRead = new();
+        provider.History.Returns(_ =>
+        {
+            string captured = Volatile.Read(ref history);
+            if (Interlocked.Exchange(ref holdNextRead, 0) == 1)
+            {
+                capturedEarlierRead.TrySetResult();
+                if (!releaseEarlierRead.Wait(TimeSpan.FromSeconds(15)))
+                {
+                    throw new TimeoutException("The earlier history read was not released.");
+                }
+            }
+
+            return captured;
+        });
+        provider.When(output => output.ClearHistory()).Do(_ =>
+        {
+            Volatile.Write(ref history, cleared);
+            provider.HistoryChanged += Raise.Event<EventHandler>();
+        });
+
+        OutputHistoryControl control = new();
+        using OutputHistoryTabController controller = new(provider, control, new TabControl(), "Output");
+        control.TextBox.Text.Should().Be(earlier);
+        Volatile.Write(ref holdNextRead, 1);
+        Task olderNotification = Task.Run(() => provider.HistoryChanged += Raise.Event<EventHandler>());
+        try
+        {
+            await capturedEarlierRead.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            control.tsmiClear.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent, control.tsmiClear));
+            control.TextBox.Text.Should().Be(cleared);
+        }
+        finally
+        {
+            releaseEarlierRead.Set();
+            await olderNotification.WaitAsync(TimeSpan.FromSeconds(10));
+        }
+
+        Dispatcher.UIThread.RunJobs();
+        control.TextBox.Text.Should().Be(cleared);
+    }
+
+    [AvaloniaTest]
+    public void Output_history_should_release_the_previous_clear_handler_on_disposal()
+    {
+        IOutputHistoryProvider previous = Substitute.For<IOutputHistoryProvider>();
+        previous.History.Returns("Previous history");
+        previous.Enabled.Returns(true);
+        OutputHistoryControl control = new();
+        using OutputHistoryTabController controller = new(previous, control, new TabControl(), "Output");
+        control.tsmiClear.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent, control.tsmiClear));
+
+        controller.Dispose();
+        control.tsmiClear.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent, control.tsmiClear));
+
+        previous.Received(1).ClearHistory();
+    }
+
+    [AvaloniaTest]
     public void Output_history_service_should_format_notify_and_clear_history()
     {
         using ServiceContainer serviceContainer = CreateServiceContainer();
@@ -990,6 +1088,34 @@ public sealed class ConsoleAndOutputTests
         provider.ClearHistory();
         provider.History.Should().Be($"###{Environment.NewLine}");
         notifications.Should().Be(2);
+    }
+
+    [Test]
+    public void Output_history_should_obey_capacity_for_messages_exceptions_and_commands()
+    {
+        OutputHistoryModel disabled = new(historyDepth: 0);
+        int disabledNotifications = 0;
+        disabled.HistoryChanged += (_, _) => disabledNotifications++;
+        disabled.RecordHistory("ignored");
+        disabled.Enabled.Should().BeFalse();
+        disabled.History.Should().Be($"###{Environment.NewLine}");
+        disabledNotifications.Should().Be(0);
+
+        OutputHistoryModel history = new(historyDepth: 2);
+        int notifications = 0;
+        history.HistoryChanged += (_, _) => notifications++;
+        history.RecordHistory("first entry");
+        history.RecordHistory(new InvalidOperationException("error entry"));
+        history.RecordHistory(new RunProcessInfo(
+            string.Empty,
+            string.Empty,
+            "\u001b[32mcommand output\u001b[0m",
+            new DateTime(2026, 12, 3, 12, 0, 0)));
+
+        history.History.Should().NotContain("first entry");
+        history.History.Should().Contain("error entry").And.Contain("---").And.Contain("command output");
+        history.History.Should().NotContain("\u001b[").And.EndWith($"###{Environment.NewLine}");
+        notifications.Should().Be(3);
     }
 
     [AvaloniaTest]

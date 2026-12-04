@@ -111,6 +111,50 @@ public sealed class RevisionGridSupportTests
         window.Close();
     }
 
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Loading_mask_should_stop_its_spinner_after_removal_or_owner_close(bool closeOwner)
+    {
+        Grid host = new();
+        host.Mask();
+        LoadingControl mask = host.Children.OfType<LoadingControl>().Single();
+        WaitSpinner spinner = mask.Content.Should().BeOfType<WaitSpinner>().Subject;
+        Window window = new() { Width = 400, Height = 240, Content = host };
+        window.Show();
+        try
+        {
+            int initialProgress = spinner.ProgressForTest;
+            using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(3));
+            while (spinner.ProgressForTest == initialProgress)
+            {
+                await Task.Delay(10, timeout.Token);
+            }
+
+            if (closeOwner)
+            {
+                window.Close();
+            }
+            else
+            {
+                host.UnMask();
+                host.Children.Should().NotContain(mask);
+            }
+
+            Dispatcher.UIThread.RunJobs();
+            int stoppedProgress = spinner.ProgressForTest;
+            await Task.Delay(100);
+            spinner.ProgressForTest.Should().Be(stoppedProgress);
+        }
+        finally
+        {
+            if (window.IsVisible)
+            {
+                window.Close();
+            }
+        }
+    }
+
     [Test]
     public void Navigation_history_should_walk_backward_forward_and_clear_forward_on_push()
     {
@@ -441,7 +485,7 @@ public sealed class RevisionGridSupportTests
         GitExtensions.Shims.WinForms.IClipboard? originalClipboard = TryGetClipboard();
         try
         {
-            AppSettings.RevisionGridQuickSearchTimeout = 1;
+            AppSettings.RevisionGridQuickSearchTimeout.Value = 1;
             GitExtensions.Shims.WinForms.ShimHost.Clipboard = new RecordingClipboard { Text = "target" };
             ListBox revisions = new()
             {
@@ -491,14 +535,15 @@ public sealed class RevisionGridSupportTests
                 provider.OnPreviewKeyDown(KeyArgs(Avalonia.Input.Key.Back));
                 statusText.Text.Should().EndWith("targe");
 
-                provider.OnPreviewKeyDown(KeyArgs(Avalonia.Input.Key.Escape));
+                provider.Cancel().Should().BeTrue();
                 status.IsVisible.Should().BeFalse();
+                provider.Cancel().Should().BeFalse("Esc reaches the hotkeys when the quick search is inactive");
 
                 provider.OnPreviewKeyDown(KeyArgs(Avalonia.Input.Key.V, KeyModifiers.Control));
                 statusText.Text.Should().EndWith("target");
                 revisions.SelectedIndex.Should().Be(2);
 
-                provider.OnPreviewKeyDown(KeyArgs(Avalonia.Input.Key.Escape));
+                provider.Cancel();
                 input.Text = "missing";
                 provider.OnKeyPress(input);
 
@@ -516,7 +561,7 @@ public sealed class RevisionGridSupportTests
         }
         finally
         {
-            AppSettings.RevisionGridQuickSearchTimeout = originalTimeout;
+            AppSettings.RevisionGridQuickSearchTimeout.Value = originalTimeout;
             GitExtensions.Shims.WinForms.ShimHost.Clipboard = originalClipboard ?? new RecordingClipboard();
         }
 
@@ -886,6 +931,42 @@ public sealed class RevisionGridSupportTests
     }
 
     [AvaloniaTest]
+    public void Revision_grid_tooltip_hide_should_report_whether_the_tooltip_was_shown()
+    {
+        RevisionGridToolTipProvider provider = new(new RevisionGridControl());
+        TextBlock cell = new() { Text = "commit subject" };
+        Window window = new() { Content = cell, Width = 280, Height = 110 };
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            provider.UpdateCell(cell, 1, 0, new GitRevision(ObjectId.Parse("1111111111111111111111111111111111111111")));
+            ToolTip.SetTip(cell, "Commit subject with detail");
+            RevisionGridToolTipProvider.TestAccessor accessor = provider.GetTestAccessor();
+
+            for (int cycle = 0; cycle < 3; cycle++)
+            {
+                ToolTip.SetIsOpen(cell, true);
+                accessor.IsShown.Should().BeTrue();
+                provider.Hide().Should().BeTrue("Esc closes a shown tooltip");
+                ToolTip.GetIsOpen(cell).Should().BeFalse();
+                accessor.IsShown.Should().BeFalse();
+                provider.Hide().Should().BeFalse("Esc reaches the hotkeys when no tooltip is shown");
+
+                // A tooltip which closed on its own, e.g. on pointer leave, does not consume Esc
+                ToolTip.SetIsOpen(cell, true);
+                ToolTip.SetIsOpen(cell, false);
+                accessor.IsShown.Should().BeFalse();
+                provider.Hide().Should().BeFalse();
+            }
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
     public async Task Revision_grid_tooltip_should_close_after_the_source_auto_pop_delay()
     {
         RevisionGridToolTipProvider provider = new(new RevisionGridControl());
@@ -968,7 +1049,7 @@ public sealed class RevisionGridSupportTests
         bool originalCommitBody = AppSettings.ShowCommitBodyInRevisionGrid;
         try
         {
-            AppSettings.ShowCommitBodyInRevisionGrid = true;
+            AppSettings.ShowCommitBodyInRevisionGrid.Value = true;
             RevisionGridControl control = new();
             ICommitDataManager commitDataManager = Substitute.For<ICommitDataManager>();
             MessageColumnProvider provider = new(control, new GitRevisionSummaryBuilder(), commitDataManager);
@@ -982,7 +1063,7 @@ public sealed class RevisionGridSupportTests
         }
         finally
         {
-            AppSettings.ShowCommitBodyInRevisionGrid = originalCommitBody;
+            AppSettings.ShowCommitBodyInRevisionGrid.Value = originalCommitBody;
         }
     }
 
@@ -994,8 +1075,8 @@ public sealed class RevisionGridSupportTests
         bool originalShowTags = AppSettings.ShowTags;
         try
         {
-            AppSettings.ShowAnnotatedTagsMessages = true;
-            AppSettings.ShowTags = true;
+            AppSettings.ShowAnnotatedTagsMessages.Value = true;
+            AppSettings.ShowTags.Value = true;
             RevisionGridControl control = new();
             MessageColumnProvider provider = (MessageColumnProvider)control.ColumnProviders
                 .Single(column => column.Name == "Message");
@@ -1012,8 +1093,8 @@ public sealed class RevisionGridSupportTests
         }
         finally
         {
-            AppSettings.ShowAnnotatedTagsMessages = originalAnnotatedTags;
-            AppSettings.ShowTags = originalShowTags;
+            AppSettings.ShowAnnotatedTagsMessages.Value = originalAnnotatedTags;
+            AppSettings.ShowTags.Value = originalShowTags;
         }
     }
 
@@ -1025,7 +1106,7 @@ public sealed class RevisionGridSupportTests
         bool originalNotesColumn = AppSettings.ShowGitNotesColumn.Value;
         try
         {
-            AppSettings.ShowCommitBodyInRevisionGrid = true;
+            AppSettings.ShowCommitBodyInRevisionGrid.Value = true;
             AppSettings.ShowGitNotesColumn.Value = false;
             RevisionGridControl control = new();
             MessageColumnProvider provider = (MessageColumnProvider)control.ColumnProviders
@@ -1051,7 +1132,7 @@ public sealed class RevisionGridSupportTests
         }
         finally
         {
-            AppSettings.ShowCommitBodyInRevisionGrid = originalCommitBody;
+            AppSettings.ShowCommitBodyInRevisionGrid.Value = originalCommitBody;
             AppSettings.ShowGitNotesColumn.Value = originalNotesColumn;
         }
     }
@@ -1063,7 +1144,7 @@ public sealed class RevisionGridSupportTests
         bool originalCommitBody = AppSettings.ShowCommitBodyInRevisionGrid;
         try
         {
-            AppSettings.ShowCommitBodyInRevisionGrid = false;
+            AppSettings.ShowCommitBodyInRevisionGrid.Value = false;
             RevisionGridControl control = new();
             MessageColumnProvider provider = (MessageColumnProvider)control.ColumnProviders
                 .Single(column => column.Name == "Message");
@@ -1082,7 +1163,7 @@ public sealed class RevisionGridSupportTests
         }
         finally
         {
-            AppSettings.ShowCommitBodyInRevisionGrid = originalCommitBody;
+            AppSettings.ShowCommitBodyInRevisionGrid.Value = originalCommitBody;
         }
     }
 
@@ -1094,7 +1175,7 @@ public sealed class RevisionGridSupportTests
         bool originalTooltips = AppSettings.ShowRevisionGridTooltips.Value;
         try
         {
-            AppSettings.ShowCommitBodyInRevisionGrid = true;
+            AppSettings.ShowCommitBodyInRevisionGrid.Value = true;
             AppSettings.ShowRevisionGridTooltips.Value = false;
             RevisionGridControl control = new();
             ICommitDataManager commitDataManager = Substitute.For<ICommitDataManager>();
@@ -1108,7 +1189,7 @@ public sealed class RevisionGridSupportTests
         }
         finally
         {
-            AppSettings.ShowCommitBodyInRevisionGrid = originalCommitBody;
+            AppSettings.ShowCommitBodyInRevisionGrid.Value = originalCommitBody;
             AppSettings.ShowRevisionGridTooltips.Value = originalTooltips;
         }
     }
@@ -1153,7 +1234,7 @@ public sealed class RevisionGridSupportTests
         bool originalTooltips = AppSettings.ShowRevisionGridTooltips.Value;
         try
         {
-            AppSettings.ShowCommitBodyInRevisionGrid = true;
+            AppSettings.ShowCommitBodyInRevisionGrid.Value = true;
             AppSettings.ShowRevisionGridTooltips.Value = false;
             RevisionGridControl control = new();
             ICommitDataManager commitDataManager = Substitute.For<ICommitDataManager>();
@@ -1168,7 +1249,7 @@ public sealed class RevisionGridSupportTests
         }
         finally
         {
-            AppSettings.ShowCommitBodyInRevisionGrid = originalCommitBody;
+            AppSettings.ShowCommitBodyInRevisionGrid.Value = originalCommitBody;
             AppSettings.ShowRevisionGridTooltips.Value = originalTooltips;
         }
     }

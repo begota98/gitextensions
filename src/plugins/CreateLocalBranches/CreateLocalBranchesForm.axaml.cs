@@ -32,6 +32,12 @@ public partial class CreateLocalBranchesForm : ResourceManager.GitExtensionsForm
             throw new InvalidOperationException($"{nameof(CreateLocalBranchesForm)} was constructed incorrectly.");
         }
 
+        if (!IsVisible)
+        {
+            return;
+        }
+
+        string? remote = _NO_TRANSLATE_Remote.Text;
         GitArgumentBuilder args = new("branch") { "-a" };
         string[] references = _gitUiCommands.GitModule.GitExecutable.GetOutput(args)
             .Split('\n', StringSplitOptions.RemoveEmptyEntries);
@@ -49,12 +55,12 @@ public partial class CreateLocalBranchesForm : ResourceManager.GitExtensionsForm
             {
                 string branchName = reference.Trim(Delimiters.GitOutput);
 
-                if (branchName.StartsWith("remotes/" + _NO_TRANSLATE_Remote.Text + "/"))
+                if (branchName.StartsWith("remotes/" + remote + "/"))
                 {
                     args = new GitArgumentBuilder("branch")
                     {
                         "--track",
-                        branchName.Replace($"remotes/{_NO_TRANSLATE_Remote.Text}/", ""),
+                        branchName.Replace($"remotes/{remote}/", ""),
                         branchName
                     };
                     _gitUiCommands.GitModule.GitExecutable.GetOutput(args);

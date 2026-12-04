@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.Reflection;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Controls.Platform;
 using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
@@ -21,6 +22,8 @@ using GitExtUtils;
 using GitExtUtils.GitUI;
 using GitUI;
 using GitUI.CommandsDialogs;
+using GitUI.Compat;
+using GitUI.Editor;
 using GitUI.HelperDialogs;
 using GitUIPluginInterfaces;
 using Microsoft.VisualStudio.Threading;
@@ -50,7 +53,7 @@ public sealed class VerifyTests
         GitCommands.ServiceContainerRegistry.RegisterServices(_serviceContainer);
         GitUI.ServiceContainerRegistry.RegisterServices(_serviceContainer);
         _closeProcessDialog = AppSettings.CloseProcessDialog;
-        AppSettings.CloseProcessDialog = true;
+        AppSettings.CloseProcessDialog.Value = true;
 
         _workingDirectory = Path.Combine(Path.GetTempPath(), $"GitExtensions.VerifyTests-{Guid.NewGuid():N}");
         Directory.CreateDirectory(_workingDirectory);
@@ -59,7 +62,7 @@ public sealed class VerifyTests
     [TearDown]
     public void TearDown()
     {
-        AppSettings.CloseProcessDialog = _closeProcessDialog;
+        AppSettings.CloseProcessDialog.Value = _closeProcessDialog;
         _serviceContainer.Dispose();
         TestDirectory.Delete(_workingDirectory);
     }
@@ -125,7 +128,7 @@ public sealed class VerifyTests
     public async Task FormVerify_should_select_all_from_mixed_and_clear_a_checked_header(bool keyboard)
     {
         using AppSettingsTestScope settings = new();
-        AppSettings.CloseProcessDialog = true;
+        AppSettings.CloseProcessDialog.Value = true;
         AppSettings.UseConsoleEmulatorForCommands.Value = false;
         GitModule module = CreateRepositoryWithUnreachableCommit();
         File.WriteAllText(Path.Combine(_workingDirectory, "content.txt"), "another unreachable change");
@@ -231,12 +234,82 @@ public sealed class VerifyTests
     }
 
     [AvaloniaTest]
+    public async Task FormVerify_should_clear_the_preview_when_the_filter_has_no_objects()
+    {
+        GitModule module = CreateRepositoryWithUnreachableCommit();
+        using FormVerify form = new(new GitUICommands(_serviceContainer, module));
+        try
+        {
+            form.Show();
+            FormVerifyTestSupport.Accessor accessor = form.GetTestAccessor();
+            FileViewer viewer = form.FindControl<FileViewer>("fileViewer")!;
+            await WaitForWarningsAsync(accessor.Warnings);
+            viewer.GetText().Should().NotBeEmpty();
+
+            accessor.ShowCommits.IsChecked = false;
+
+            accessor.ShowOther.IsChecked.Should().BeTrue();
+            accessor.Warnings.Items.Should().BeEmpty();
+            viewer.GetText().Should().BeEmpty();
+            accessor.CreateCurrentItemView().Should().BeNull();
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task FormVerify_should_sort_completed_blob_types_without_losing_the_preview()
+    {
+        GitModule module = CreateRepositoryWithUnreachableCommit();
+        WriteBlob("details.json", "{}");
+        WriteBlob("details.cpp", "#include <stdio.h>");
+        using FormVerify form = new(new GitUICommands(_serviceContainer, module));
+        try
+        {
+            form.Show();
+            FormVerifyTestSupport.Accessor accessor = form.GetTestAccessor();
+            accessor.ShowOther.IsChecked = true;
+            accessor.ShowCommits.IsChecked = false;
+            accessor.Warnings.Items.Should().HaveCount(2);
+            FileViewer viewer = form.FindControl<FileViewer>("fileViewer")!;
+            object firstBlob = accessor.Warnings.Items[0]!;
+            accessor.Warnings.SelectedItem = firstBlob;
+            string expected = viewer.GetText();
+            expected.Should().NotBeEmpty();
+            accessor.SortByType();
+
+            for (int attempt = 0; attempt < 100 && accessor.RawTypes.Any(rawType => !rawType.Contains("seemingly", StringComparison.Ordinal)); attempt++)
+            {
+                await Task.Delay(20);
+            }
+
+            accessor.RawTypes.Should().Equal("dangling blob (seemingly: cpp)", "dangling blob (seemingly: json)");
+            accessor.Warnings.SelectedItem.Should().BeSameAs(firstBlob);
+            viewer.GetText().Should().Be(expected);
+        }
+        finally
+        {
+            form.Close();
+        }
+
+        void WriteBlob(string fileName, string content)
+        {
+            string path = Path.Combine(module.WorkingDir, fileName);
+            File.WriteAllText(path, content);
+            string hash = module.GitExecutable.GetOutput(new GitArgumentBuilder("hash-object") { "-w", "--", path.Quote() }).Trim();
+            ObjectId.TryParse(hash, out _).Should().BeTrue();
+        }
+    }
+
+    [AvaloniaTest]
     [TestCase(false)]
     [TestCase(true)]
     public async Task FormVerify_should_view_objects_only_when_double_clicking_a_data_column(bool useEmbeddedTerminal)
     {
         using AppSettingsTestScope settings = new();
-        AppSettings.CloseProcessDialog = true;
+        AppSettings.CloseProcessDialog.Value = true;
         AppSettings.UseConsoleEmulatorForCommands.Value = useEmbeddedTerminal;
         AppSettings.ConsoleEmulatorName.Value = "EmbeddedTerminal";
         GitModule module = CreateRepositoryWithUnreachableCommit();
@@ -332,8 +405,8 @@ public sealed class VerifyTests
         string targetPath = Path.Combine(_workingDirectory, "recovered.txt");
         const string content = "An unattached blob";
         File.WriteAllText(originalPath, content);
-        module.GitExecutable.GetOutput(new GitArgumentBuilder("hash-object") { "-w", "--", originalPath.Quote() })
-            .Should().NotBeNullOrWhiteSpace();
+        string blob = module.GitExecutable.GetOutput(new GitArgumentBuilder("hash-object") { "-w", "--", originalPath.Quote() }).Trim();
+        ObjectId.TryParse(blob, out _).Should().BeTrue();
 
         IStorageProvider storage = Substitute.For<IStorageProvider>();
         IStorageFolder repository = Substitute.For<IStorageFolder>();
@@ -358,12 +431,14 @@ public sealed class VerifyTests
             accessor.ShowCommits.IsChecked = false;
             await WaitForWarningsAsync(accessor.Warnings);
             accessor.RawTypes.Should().ContainSingle().Which.Should().StartWith("dangling blob");
+            accessor.SortByType();
             form.FindControl<Button>("btnCloseDialog")!.Focus().Should().BeTrue();
             accessor.Warnings.ContextMenu!.IsOpen.Should().BeFalse();
             form.KeyPressQwerty(PhysicalKey.S, RawInputModifiers.Control);
 
             request.Should().NotBeNull();
             request!.SuggestedStartLocation.Should().BeSameAs(repository);
+            request.SuggestedFileName.Should().Be($"LOST_FOUND_{blob}.txt");
             File.ReadAllText(targetPath).Should().Be(content);
         }
         finally
@@ -403,18 +478,10 @@ public sealed class VerifyTests
             ChooseDestination();
             return result;
         });
-        IXdgDesktopPortal portal = Substitute.For<IXdgDesktopPortal>();
-        portal.IsInterfaceAvailableAsync(XdgDesktopPortal.FileChooserInterface).Returns(true);
-        portal.ShowFileChooserAsync(Arg.Any<XdgFileChooserRequest>()).Returns(_ =>
-        {
-            ChooseDestination();
-            return new XdgFileChooserResult(0, [targetUri]);
-        });
         IStorageProviderFactory factory = Substitute.For<IStorageProviderFactory>();
         factory.CreateProvider(Arg.Any<TopLevel>()).Returns(storage);
         using IDisposable locator = FileRevealTests.InstallStorageFactory(factory);
         using ServiceContainer services = new(_serviceContainer);
-        services.AddService<IXdgDesktopPortal>(portal);
         WinFormsShims.IMessageBoxHost messages = Substitute.For<WinFormsShims.IMessageBoxHost>();
         FieldInfo host = typeof(WinFormsShims.ShimHost).GetField("_messageBoxHost", BindingFlags.Static | BindingFlags.NonPublic)!;
         object? previousHost = host.GetValue(null);
@@ -473,6 +540,75 @@ public sealed class VerifyTests
                 File.Delete(looseObject);
                 File.Exists(looseObject).Should().BeFalse();
             }
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase("confirmed")]
+    [TestCase("declined")]
+    [TestCase("closed")]
+    public async Task FormVerify_should_only_prune_from_its_accepted_and_open_dialog(string outcome)
+    {
+        GitModule module = CreateRepositoryWithUnreachableCommit();
+        string path = Path.Combine(_workingDirectory, "prune-test.txt");
+        File.WriteAllText(path, "An unreachable loose blob.");
+        string objectId = module.GitExecutable.GetOutput(new GitArgumentBuilder("hash-object") { "-w", "--", path.Quote() }).Trim();
+        ObjectId.Parse(objectId).Should().NotBeNull();
+        string looseObject = Path.Combine(module.ResolveGitInternalPath("objects"), objectId[..2], objectId[2..]);
+        File.Exists(looseObject).Should().BeTrue();
+        File.SetLastWriteTimeUtc(looseObject, DateTime.UtcNow.AddDays(-7));
+
+        using FormVerify form = new(new GitUICommands(_serviceContainer, module));
+        Button remove = form.FindControl<Button>("Remove")!;
+        FieldInfo field = typeof(WinFormsShims.ShimHost).GetField("_messageBoxHost", BindingFlags.Static | BindingFlags.NonPublic)!;
+        object? previousHost = field.GetValue(null);
+        int confirmations = 0;
+        int pruneProcesses = 0;
+        using IDisposable opened = Window.WindowOpenedEvent.AddClassHandler<Window>((window, _) =>
+        {
+            if (window is FormProcess { ProcessArguments: "prune" })
+            {
+                pruneProcesses++;
+            }
+        });
+
+        using IDisposable confirmation = DialogTestSupport.OnMessageBoxOpened(dialog =>
+        {
+            if (++confirmations > 1)
+            {
+                dialog.AnswerMessageBox(accept: false);
+                return;
+            }
+
+            form.ClickControl(remove);
+            if (outcome == "closed")
+            {
+                form.Close();
+            }
+            else
+            {
+                dialog.AnswerMessageBox(outcome != "declined");
+            }
+        });
+
+        WinFormsShims.ShimHost.MessageBoxHost = new AvaloniaMessageBoxHost(Substitute.For<IClassicDesktopStyleApplicationLifetime>());
+        try
+        {
+            form.Show();
+            await WaitForWarningsAsync(form.GetTestAccessor().Warnings);
+
+            form.ClickControl(remove);
+
+            confirmations.Should().Be(1);
+            pruneProcesses.Should().Be(outcome == "confirmed" ? 1 : 0);
+            File.Exists(looseObject).Should().Be(outcome != "confirmed");
+            form.IsVisible.Should().Be(outcome != "closed");
+        }
+        finally
+        {
+            form.Close();
+            field.SetValue(null, previousHost);
         }
     }
 

@@ -1,9 +1,13 @@
 ﻿using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
 using Avalonia.Interactivity;
+using Avalonia.Threading;
 using GitCommands;
 using GitUI;
 using GitUI.CommandsDialogs.SettingsDialog.Pages;
+using GitUI.Compat;
 using Microsoft.VisualStudio.Threading;
 using NSubstitute;
 using WinFormsShims = GitExtensions.Shims.WinForms;
@@ -148,7 +152,7 @@ public sealed class FormFixHomeDiscoveryTests
     public void Opening_should_discover_and_select_a_readable_home(int candidate)
     {
         CreateConfig(_candidates[candidate]);
-        AppSettings.CustomHomeDir = Path.Combine(_directory, "previous");
+        AppSettings.CustomHomeDir.Value = Path.Combine(_directory, "previous");
         using FormFixHome form = new();
         try
         {
@@ -213,7 +217,7 @@ public sealed class FormFixHomeDiscoveryTests
     public void LoadSettings_should_preserve_the_configured_choice_when_all_candidate_reads_fail()
     {
         string configuredHome = Path.Combine(_directory, "configured");
-        AppSettings.CustomHomeDir = configuredHome;
+        AppSettings.CustomHomeDir.Value = configuredHome;
         _environment.GetEnvironmentVariable("HOME", EnvironmentVariableTarget.User).Returns(_ => throw new System.Security.SecurityException());
         _environment.GetEnvironmentVariable("HOMEDRIVE").Returns(_ => throw new System.Security.SecurityException());
         _environment.GetEnvironmentVariable("USERPROFILE").Returns(_ => throw new System.Security.SecurityException());
@@ -240,14 +244,119 @@ public sealed class FormFixHomeDiscoveryTests
 
             form.FindControl<Button>("ok")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
 
-            AppSettings.CustomHomeDir.Should().BeEmpty();
-            AppSettings.UserProfileHomeDir.Should().BeTrue();
+            AppSettings.CustomHomeDir.Value.Should().BeEmpty();
+            AppSettings.UserProfileHomeDir.Value.Should().BeTrue();
             EnvironmentConfiguration.GetHomeDir().Should().Be(_candidates[2]);
             form.IsVisible.Should().BeFalse();
         }
         finally
         {
             form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase("accepted")]
+    [TestCase("account home")]
+    [TestCase("blocked edit")]
+    [TestCase("blocked mode")]
+    [TestCase("canceled")]
+    [TestCase("closed")]
+    public void Home_picker_should_start_in_the_profile_and_block_home_input(string action)
+    {
+        using FormFixHome form = new();
+        FormFixHomeTestSupport.Accessor controls = form.GetTestAccessor();
+        string chosen = Path.Combine(_directory, "chosen");
+        string expectedStart = _candidates[2];
+        if (action == "account home")
+        {
+            _environment.GetEnvironmentVariable("USERPROFILE").Returns((string?)null);
+            _environment.GetFolderPath(Environment.SpecialFolder.UserProfile).Returns(expectedStart);
+        }
+
+        Directory.CreateDirectory(expectedStart);
+        Directory.CreateDirectory(chosen);
+        string? startingFolder = null;
+        string? draftDuringPicker = null;
+        bool? otherDuringPicker = null;
+        using IDisposable picker = DialogTestSupport.UseNativeFolderPicker(form, initialDirectory =>
+        {
+            startingFolder = initialDirectory;
+            switch (action)
+            {
+                case "blocked edit":
+                    controls.OtherHomeDirectory.Focus();
+                    form.KeyTextInput("new directory");
+                    break;
+                case "blocked mode":
+                    form.ClickControl(controls.DefaultHome);
+                    break;
+                case "closed":
+                    form.Close();
+                    break;
+            }
+
+            draftDuringPicker = controls.OtherHomeDirectory.Text;
+            otherDuringPicker = controls.OtherHome.IsChecked;
+            return action == "canceled" ? null : chosen;
+        });
+
+        form.Show();
+        controls.OtherHome.IsChecked = true;
+        controls.OtherHomeDirectory.Text = _currentHome;
+        Dispatcher.UIThread.RunJobs();
+        form.ClickControl(form.FindControl<Button>("otherHomeBrowse")!);
+
+        startingFolder.Should().Be(expectedStart);
+        draftDuringPicker.Should().Be(_currentHome);
+        otherDuringPicker.Should().BeTrue();
+        controls.OtherHomeDirectory.Text.Should().Be(action is "closed" or "canceled" ? _currentHome : chosen);
+    }
+
+    [AvaloniaTest]
+    public void Home_validation_should_block_input_until_the_error_is_dismissed()
+    {
+        using FormFixHome form = new();
+        form.Show();
+        FormFixHomeTestSupport.Accessor controls = form.GetTestAccessor();
+        controls.OtherHome.IsChecked = true;
+        controls.OtherHomeDirectory.Text = string.Empty;
+        Button accept = form.FindControl<Button>("ok")!;
+        WinFormsShims.IMessageBoxHost original = WinFormsShims.ShimHost.MessageBoxHost;
+        IClassicDesktopStyleApplicationLifetime desktop = Substitute.For<IClassicDesktopStyleApplicationLifetime>();
+        desktop.MainWindow.Returns(form);
+        int errors = 0;
+        using IDisposable message = DialogTestSupport.OnMessageBoxOpened(dialog =>
+        {
+            errors++;
+            try
+            {
+                controls.OtherHomeDirectory.Focus();
+                form.KeyTextInput(_currentHome);
+                form.ClickControl(accept);
+            }
+            finally
+            {
+                dialog.Close();
+            }
+        });
+
+        WinFormsShims.ShimHost.MessageBoxHost = new AvaloniaMessageBoxHost(desktop);
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            form.ClickControl(accept);
+
+            errors.Should().Be(1);
+            controls.OtherHomeDirectory.Text.Should().BeEmpty();
+            AppSettings.CustomHomeDir.Value.Should().BeEmpty();
+            form.DialogResult.Should().Be(WinFormsShims.DialogResult.None);
+            form.IsVisible.Should().BeTrue();
+        }
+        finally
+        {
+            form.Close();
+            WinFormsShims.ShimHost.MessageBoxHost = original;
         }
     }
 

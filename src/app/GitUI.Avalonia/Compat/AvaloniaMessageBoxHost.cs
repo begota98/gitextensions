@@ -1,4 +1,4 @@
-﻿using Avalonia.Controls;
+using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Layout;
 using GitExtensions.Shims.WinForms;
@@ -14,14 +14,11 @@ public sealed class AvaloniaMessageBoxHost(IClassicDesktopStyleApplicationLifeti
 {
     public DialogResult Show(IWin32Window? owner, string? text, string? caption, MessageBoxButtons buttons, MessageBoxIcon icon, MessageBoxDefaultButton defaultButton)
     {
-        return DispatcherPump.Wait(ShowDialogAsync);
+        DialogResult cancelResult = GetCancelResult(buttons);
+        return ModalDialog.Show(owner, ShowDialogAsync, cancelResult, desktop);
 
-        async Task<DialogResult> ShowDialogAsync()
+        async Task<DialogResult> ShowDialogAsync(Window? ownerWindow)
         {
-            Window? ownerWindow = owner as Window
-                ?? desktop.Windows.FirstOrDefault(window => window.IsActive)
-                ?? desktop.MainWindow;
-
             Window dialog = new()
             {
                 Title = caption ?? string.Empty,
@@ -34,7 +31,7 @@ public sealed class AvaloniaMessageBoxHost(IClassicDesktopStyleApplicationLifeti
             };
             dialog.Classes.Add("gitextensions-message-box");
 
-            DialogResult result = GetCancelResult(buttons);
+            DialogResult result = cancelResult;
 
             StackPanel buttonPanel = new()
             {
@@ -52,7 +49,7 @@ public sealed class AvaloniaMessageBoxHost(IClassicDesktopStyleApplicationLifeti
                     Content = choice.ToString(),
                     MinWidth = 80,
                     IsDefault = index == GetDefaultIndex(defaultButton, choices.Length),
-                    IsCancel = choice is DialogResult.Cancel or DialogResult.No && choices.Length > 0 && choice == GetCancelResult(buttons),
+                    IsCancel = choice is DialogResult.Cancel or DialogResult.No && choices.Length > 0 && choice == cancelResult,
                 };
                 button.Classes.Add("gitextensions-dialog-action");
                 button.Click += (_, _) =>
@@ -92,19 +89,7 @@ public sealed class AvaloniaMessageBoxHost(IClassicDesktopStyleApplicationLifeti
                 },
             };
 
-            if (ownerWindow is not null && ownerWindow.IsVisible)
-            {
-                await dialog.ShowDialog(ownerWindow);
-            }
-            else
-            {
-                // No owner yet (e.g. during startup): show as a floating window and wait for close.
-                TaskCompletionSource closed = new();
-                dialog.Closed += (_, _) => closed.SetResult();
-                dialog.Show();
-                await closed.Task;
-            }
-
+            await ModalDialog.ShowAsync<object>(dialog, ownerWindow);
             return result;
         }
     }

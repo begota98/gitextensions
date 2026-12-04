@@ -2,7 +2,10 @@ using System.ComponentModel.Design;
 using System.Runtime.CompilerServices;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
+using Avalonia.Input;
+using Avalonia.Interactivity;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using GitCommands;
@@ -83,6 +86,8 @@ public sealed class DeleteUnusedBranchesPluginTests
         form.FindControl<Button>("Cancel")!.Width.Should().Be(75);
 
         translation.Received(1).AddTranslationItem(
+            nameof(DeleteUnusedBranchesForm), "includeSessionRefs", "Text", "Include agentic session refs");
+        translation.Received(1).AddTranslationItem(
             nameof(DeleteUnusedBranchesForm), "nameDataGridViewTextBoxColumn", "HeaderText", "Name");
         translation.Received(1).AddTranslationItem(
             nameof(DeleteUnusedBranchesForm), "dateDataGridViewTextBoxColumn", "HeaderText", "Last activity");
@@ -112,7 +117,9 @@ public sealed class DeleteUnusedBranchesPluginTests
     }
 
     [AvaloniaTest]
-    public async Task Delete_unused_branches_form_should_find_sort_and_delete_selected_local_branches()
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Delete_unused_branches_form_should_find_and_sort_local_branches_and_honor_the_confirmation_owner(bool close)
     {
         GitModule module = CreateRepository();
         IGitUICommands commands = Substitute.For<IGitUICommands>();
@@ -129,13 +136,31 @@ public sealed class DeleteUnusedBranchesPluginTests
             regexInvertedFlag: false,
             includeUnmergedBranchesFlag: false,
             includeSessionRefsFlag: false);
-        StubMessageBoxHost messageBoxHost = new();
+        Button? delete = null;
+        DeleteUnusedBranchesForm? owningForm = null;
+        bool confirmedOnUiThread = false;
+        StubMessageBoxHost messageBoxHost = new()
+        {
+            OnConfirmation = _ =>
+            {
+                confirmedOnUiThread = Dispatcher.UIThread.CheckAccess();
+                if (close)
+                {
+                    owningForm!.Close();
+                }
+                else if (confirmedOnUiThread)
+                {
+                    delete!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, delete));
+                }
+            },
+        };
         WinFormsShims.IMessageBoxHost? originalMessageBoxHost = TryGetMessageBoxHost();
         WinFormsShims.ShimHost.MessageBoxHost = messageBoxHost;
 
         try
         {
             using DeleteUnusedBranchesForm form = new(settings, module, commands, plugin);
+            owningForm = form;
             ListBox branchesGrid = form.FindControl<ListBox>("BranchesGrid")!;
             TextBlock status = form.FindControl<TextBlock>("lblStatus")!;
             LoadSettings(form);
@@ -153,13 +178,176 @@ public sealed class DeleteUnusedBranchesPluginTests
             branchesGrid.Items.Cast<Branch>().Select(branch => branch.Name)
                 .Should().ContainInOrder("zeta", "alpha");
 
+            delete = form.FindControl<Button>("Delete")!;
+            delete.RaiseEvent(new RoutedEventArgs(Button.ClickEvent, delete));
+            await DeleteOperations(form).JoinPendingOperationsAsync(CancellationToken.None).WaitAsync(TimeSpan.FromSeconds(15));
+
+            confirmedOnUiThread.Should().BeTrue();
+            string remaining = module.GitExecutable.GetOutput(new GitArgumentBuilder("branch") { "--list", "alpha", "zeta" });
+            if (close)
+            {
+                remaining.Should().Contain("alpha").And.Contain("zeta");
+            }
+            else
+            {
+                remaining.Should().BeNullOrWhiteSpace();
+            }
+
+            form.HasDeletedBranch.Should().Be(!close);
+            commands.RepoChangedNotifier.Received(close ? 0 : 1).Notify();
+            messageBoxHost.Messages.Should().ContainSingle(message => message.Contains("2 selected branches"));
+        }
+        finally
+        {
+            WinFormsShims.ShimHost.MessageBoxHost = originalMessageBoxHost ?? new StubMessageBoxHost();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Delete_unused_branches_should_sort_real_rows_from_each_source_header()
+    {
+        GitModule module = CreateRepository();
+        string? originalCommitterDate = Environment.GetEnvironmentVariable("GIT_COMMITTER_DATE");
+        try
+        {
+            AdvanceBranch("bravo", "Zulu Author", "2006-04-05T12:00:00+00:00");
+            AdvanceBranch("zeta", "Alpha Author", "2007-04-05T12:00:00+00:00");
+            AdvanceBranch("alpha", "Bravo Author", "2008-04-05T12:00:00+00:00");
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("GIT_COMMITTER_DATE", originalCommitterDate);
+        }
+
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        DeleteUnusedBranchesFormSettings settings = new(
+            daysOlderThan: 0,
+            mergedInBranch: "HEAD",
+            removeDeleteRemoteBranchesFromFlag: false,
+            remoteName: "origin",
+            userRegexToFilterBranchesFlag: true,
+            regexFilter: "^(alpha|bravo|zeta)$",
+            regexCaseInsensitiveFlag: false,
+            regexInvertedFlag: false,
+            includeUnmergedBranchesFlag: false,
+            includeSessionRefsFlag: false);
+        using DeleteUnusedBranchesForm form = new(settings, module, commands, Substitute.For<IGitPlugin>());
+        try
+        {
+            form.Show();
+            ListBox grid = form.FindControl<ListBox>("BranchesGrid")!;
+            using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(10));
+            while (grid.ItemCount != 3)
+            {
+                await Task.Delay(20, timeout.Token);
+            }
+
+            grid.Items.Cast<Branch>().Select(branch => branch.Date).Distinct().Should().HaveCount(3);
+            AssertSort("nameDataGridViewTextBoxColumn", ["alpha", "bravo", "zeta"]);
+            AssertSort("dateDataGridViewTextBoxColumn", ["bravo", "zeta", "alpha"]);
+            AssertSort("Author", ["zeta", "alpha", "bravo"]);
+
+            void AssertSort(string name, string[] ascending)
+            {
+                Dispatcher.UIThread.RunJobs();
+                form.UpdateLayout();
+                Border header = form.FindControl<Border>(name)!;
+                Point target = header.TranslatePoint(new Point(header.Bounds.Width / 2, header.Bounds.Height / 2), form)!.Value;
+                form.MouseDown(target, MouseButton.Left);
+                form.MouseUp(target, MouseButton.Left);
+                grid.Items.Cast<Branch>().Select(branch => branch.Name).Should().Equal(ascending);
+
+                form.MouseDown(target, MouseButton.Right);
+                form.MouseUp(target, MouseButton.Right);
+                grid.Items.Cast<Branch>().Select(branch => branch.Name).Should().Equal(ascending);
+
+                form.MouseDown(target, MouseButton.Left);
+                form.MouseUp(target, MouseButton.Left);
+                grid.Items.Cast<Branch>().Select(branch => branch.Name).Should().Equal(ascending.Reverse());
+            }
+        }
+        finally
+        {
+            form.Close();
+        }
+
+        void AdvanceBranch(string branch, string author, string date)
+        {
+            Environment.SetEnvironmentVariable("GIT_COMMITTER_DATE", date);
+            module.GitExecutable.RunCommand(new GitArgumentBuilder("commit") { "--allow-empty", "--quiet", "--author", (author + " <author@example.test>").Quote(), "-m", branch })
+                .Should().BeTrue();
+            module.GitExecutable.RunCommand(new GitArgumentBuilder("branch") { "--force", branch, "HEAD" }).Should().BeTrue();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task SessionRefs_should_follow_the_checkbox_and_report_each_failed_deletion(bool includeByDefault)
+    {
+        using AppSettingsTestScope appSettings = new();
+        AppSettings.SessionRefsFilters.Value = "--exclude=\"refs/agents/**\" --exclude=";
+        GitModule module = CreateRepository();
+        const string blockedRef = "refs/agents/a/blocked";
+        const string removableRef = "refs/agents/b/removable";
+        const string ignoredRef = "refs/keep/agents/c";
+        foreach (string gitRef in new[] { blockedRef, removableRef, ignoredRef })
+        {
+            module.GitExecutable.RunCommand(new GitArgumentBuilder("update-ref") { gitRef, "HEAD" }).Should().BeTrue();
+        }
+
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        IGitPlugin plugin = Substitute.For<IGitPlugin>();
+        DeleteUnusedBranchesFormSettings settings = new(
+            daysOlderThan: 365,
+            mergedInBranch: "HEAD",
+            removeDeleteRemoteBranchesFromFlag: false,
+            remoteName: "origin",
+            userRegexToFilterBranchesFlag: true,
+            regexFilter: "^no-matching-branch$",
+            regexCaseInsensitiveFlag: false,
+            regexInvertedFlag: false,
+            includeUnmergedBranchesFlag: false,
+            includeSessionRefsFlag: includeByDefault);
+        StubMessageBoxHost messageBoxHost = new();
+        WinFormsShims.IMessageBoxHost? originalMessageBoxHost = TryGetMessageBoxHost();
+        WinFormsShims.ShimHost.MessageBoxHost = messageBoxHost;
+
+        try
+        {
+            using DeleteUnusedBranchesForm form = new(settings, module, commands, plugin);
+            LoadSettings(form);
+            CheckBox? includeSessionRefs = form.FindControl<CheckBox>("includeSessionRefs");
+            includeSessionRefs.Should().NotBeNull();
+            includeSessionRefs!.IsChecked.Should().Be(includeByDefault);
+            ListBox branchesGrid = form.FindControl<ListBox>("BranchesGrid")!;
+
+            await RefreshObsoleteBranchesAsync(form);
+            branchesGrid.Items.Should().HaveCount(includeByDefault ? 2 : 0);
+            includeSessionRefs.IsChecked = true;
+            await RefreshObsoleteBranchesAsync(form);
+            Branch[] rows = branchesGrid.Items.Cast<Branch>().ToArray();
+            rows.Select(row => row.Name).Should().BeEquivalentTo(blockedRef, removableRef);
+            rows.Should().OnlyContain(row => row.IsSessionRef && !row.Delete && row.Message == "initial");
+
+            form.FindControl<NumericUpDown>("olderThanDays")!.Value = 0;
+            await RefreshObsoleteBranchesAsync(form);
+            branchesGrid.Items.Cast<Branch>().Should().OnlyContain(row => row.Delete);
+
+            string lockFile = Path.Combine(module.WorkingDir, ".git", "refs", "agents", "a", "blocked.lock");
+            File.WriteAllText(lockFile, string.Empty);
             await DeleteSelectedBranchesAsync(form);
 
-            module.GitExecutable.GetOutput(new GitArgumentBuilder("branch") { "--list", "alpha", "zeta" })
-                .Should().BeNullOrWhiteSpace();
+            string refs = module.GitExecutable.GetOutput("for-each-ref --format=%(refname)");
+            refs.Should().Contain(blockedRef).And.Contain(ignoredRef).And.NotContain(removableRef);
             form.HasDeletedBranch.Should().BeTrue();
             commands.RepoChangedNotifier.Received(1).Notify();
-            messageBoxHost.Messages.Should().ContainSingle(message => message.Contains("2 selected branches"));
+            branchesGrid.Items.Cast<Branch>().Should().ContainSingle().Which.Name.Should().Be(blockedRef);
+            messageBoxHost.Messages.Should().SatisfyRespectively(
+                confirmation => confirmation.Should().Contain("2 of them are agentic session refs."),
+                failure => failure.Should().Contain(blockedRef + ":").And.Contain("blocked.lock"));
         }
         finally
         {
@@ -620,6 +808,10 @@ public sealed class DeleteUnusedBranchesPluginTests
 
     [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "DeleteSelectedBranchesAsync")]
     private static extern Task DeleteSelectedBranchesAsync(DeleteUnusedBranchesForm form);
+
+    // parity-scaffolding: Waits for the native button's owned operation without bypassing the UI route.
+    [UnsafeAccessor(UnsafeAccessorKind.Field, Name = "_operations")]
+    private static extern ref readonly TaskManager DeleteOperations(DeleteUnusedBranchesForm form);
 
     private GitModule CreateRepository()
     {

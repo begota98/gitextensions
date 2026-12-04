@@ -6,6 +6,7 @@ using Avalonia.Headless.NUnit;
 using Avalonia.Interactivity;
 using Avalonia.Media;
 using Avalonia.Threading;
+using CommonTestUtils;
 using GitCommands;
 using GitCommands.Git;
 using GitExtensions.Extensibility;
@@ -184,6 +185,13 @@ public sealed class CreateBranchTests
             tags.FontWeight.Should().Be(FontWeight.Bold);
             tags.Background.Should().NotBeNull();
 
+            control.Revision = new GitRevision(RevisionId);
+            branches.Text.Should().Be("n/a");
+            branches.Background.Should().BeNull();
+            tags.Text.Should().Be("n/a");
+            tags.Background.Should().BeNull();
+
+            control.Revision = revision;
             control.Revision = null;
 
             branches.Text.Should().Be("---");
@@ -237,6 +245,82 @@ public sealed class CreateBranchTests
         finally
         {
             host.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public void CreateClick_should_keep_one_branch_and_its_approved_checkout(bool checkout, bool close)
+    {
+        using GitModuleTestHelper repository = new("create-approved-branch");
+        GitModule module = repository.Module;
+        module.GitExecutable.RunCommand("commit --quiet --allow-empty -m first").Should().BeTrue();
+        ObjectId target = module.GetCurrentCheckout();
+        module.GitExecutable.RunCommand("commit --quiet --allow-empty -m next").Should().BeTrue();
+        ObjectId original = module.GetCurrentCheckout();
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        IGitBranchNameNormaliser normaliser = Substitute.For<IGitBranchNameNormaliser>();
+        normaliser.Normalise(Arg.Any<string>(), Arg.Any<GitBranchNameOptions>()).Returns(call => call.ArgAt<string>(0));
+        commands.GetService(typeof(IGitBranchNameNormaliser)).Returns(normaliser);
+        using FormCreateBranch form = new(commands, target) { CheckoutAfterCreation = checkout };
+        form.Show();
+        TextBox branchName = form.FindControl<TextBox>("BranchNameTextBox")!;
+        CheckBox checkoutAfterCreate = form.FindControl<CheckBox>("chkCheckoutAfterCreate")!;
+        Button create = form.FindControl<Button>("cmdOk")!;
+        branchName.Text = "approved";
+        checkoutAfterCreate.IsChecked = checkout;
+        List<ArgumentString> creations = [];
+        commands.StartGitCommandProcessDialog(form, Arg.Any<ArgumentString>()).Returns(call =>
+        {
+            ArgumentString arguments = call.Arg<ArgumentString>();
+            creations.Add(arguments);
+            if (creations.Count == 1)
+            {
+                using InitializedTestForm process = new() { Title = "Create approved branch" };
+                Dispatcher.UIThread.Post(() =>
+                {
+                    try
+                    {
+                        if (!close)
+                        {
+                            branchName.Text = "later";
+                            checkoutAfterCreate.IsChecked = !checkout;
+                            form.ClickControl(create);
+                        }
+                    }
+                    finally
+                    {
+                        process.Close();
+                        if (close)
+                        {
+                            form.Close();
+                        }
+                    }
+                }, DispatcherPriority.ApplicationIdle);
+                process.ShowDialog(form);
+            }
+
+            return module.GitExecutable.RunCommand(arguments);
+        });
+
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            form.ClickControl(create);
+
+            creations.Should().ContainSingle();
+            module.RevParse("refs/heads/approved").Should().Be(target);
+            module.GetRefs(RefsFilter.Heads).Select(branch => branch.LocalName).Should().NotContain("later");
+            module.GetCurrentCheckout().Should().Be(checkout ? target : original);
+            commands.Received(checkout && !close ? 1 : 0).UpdateSubmodules(form);
+            form.DialogResult.Should().Be(close ? WinFormsShims.DialogResult.None : WinFormsShims.DialogResult.OK);
+        }
+        finally
+        {
+            form.Close();
         }
     }
 

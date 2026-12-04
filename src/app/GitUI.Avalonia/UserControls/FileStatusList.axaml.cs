@@ -65,6 +65,10 @@ public partial class FileStatusList : GitModuleControl
     private readonly IReadOnlyList<GitItemStatus> _noItemStatuses;
     private readonly MenuItem _NO_TRANSLATE_openSubmoduleMenuItem;
     private readonly CancellationTokenSequence _reloadSequence = new();
+    private GitRevision? _grepRevision;
+    private long _revisionRequestVersion;
+    private long _grepRequestVersion;
+    private bool _revisionDiffPending;
     private readonly Separator _sortBySeparator = new();
     private GitItemStatus? _nextItemToSelect;
     private bool _enableSelectedIndexChangeEvent = true;
@@ -398,11 +402,7 @@ public partial class FileStatusList : GitModuleControl
         _diffCalculator.GetActualRevision = getActualRevision;
         SetFileTreeMode(isFileTreeMode);
         lblSplitter.Height = isFileTreeMode ? 1 : 0;
-        if (isFileTreeMode)
-        {
-            _diffCalculator.SetGrep("", fileTreeMode: true);
-        }
-        else
+        if (!isFileTreeMode)
         {
             UpdateToolbar();
         }
@@ -1055,6 +1055,7 @@ public partial class FileStatusList : GitModuleControl
     /// </summary>
     public void SetDiffs(IReadOnlyList<GitRevision> revisions)
     {
+        SetGrepRevision(revisions.FirstOrDefault());
         CancellationToken cancellationToken = _reloadSequence.Next();
         FileStatusListLoading();
         UpdateToolbar(revisions);
@@ -1067,10 +1068,13 @@ public partial class FileStatusList : GitModuleControl
 
     public async Task SetDiffsAsync(IReadOnlyList<GitRevision> revisions, ObjectId headId, CancellationToken cancellationToken)
     {
-        _reloadSequence.CancelCurrent();
+        GitRevision? grepRevision = revisions.FirstOrDefault();
+        SetGrepRevision(grepRevision);
+        long revisionRequest = _revisionRequestVersion;
+        bool isFileTreeMode = _isFileTreeMode;
+        _revisionDiffPending = !isFileTreeMode;
         FileStatusListLoading();
         UpdateToolbar(revisions);
-        bool isFileTreeMode = _isFileTreeMode;
         _enableDisablingShowDiffForAllParents = !isFileTreeMode;
         bool showSkipWorktreeFiles = tsmiShowSkipWorktreeFiles.IsChecked == true;
         bool showUntrackedFiles = tsmiShowUntrackedFiles.IsChecked == true;
@@ -1082,11 +1086,18 @@ public partial class FileStatusList : GitModuleControl
         }
         else
         {
+            // Native revision loads can also overlap. Each calculator owns its revision inputs.
+            IGitModule? module = grepRevision is null ? null : Module;
+            FileStatusDiffCalculator calculator = new(() => module!)
+            {
+                DescribeRevision = _diffCalculator.DescribeRevision,
+                GetActualRevision = _diffCalculator.GetActualRevision,
+            };
+            calculator.SetDiff(revisions, headId, allowMultiDiff: true, showSkipWorktreeFiles, showUntrackedFiles);
             groups = await Task.Run(() =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
-                _diffCalculator.SetDiff(revisions, headId, allowMultiDiff: true, showSkipWorktreeFiles, showUntrackedFiles);
-                IReadOnlyList<FileStatusWithDescription> changes = _diffCalculator.Calculate(
+                IReadOnlyList<FileStatusWithDescription> changes = calculator.Calculate(
                     prevList: [], refreshDiff: true, refreshGrep: false, cancellationToken);
                 if (!showSkipWorktreeFiles || !changes.Any(group => group.Statuses.Any(status => status.IsSkipWorktree)))
                 {
@@ -1095,7 +1106,7 @@ public partial class FileStatusList : GitModuleControl
 
                 // Replace the shared quoted flag rows with the same Git index entries using literal names.
                 IReadOnlyList<GitItemStatus> skipWorktreeFiles = GitIndexPaths.ReadIndexFlags(
-                    Module, excludeAssumeUnchangedFiles: true, excludeSkipWorktreeFiles: false, cancellationToken);
+                    module!, excludeAssumeUnchangedFiles: true, excludeSkipWorktreeFiles: false, cancellationToken);
                 return [.. changes.Select(group => group.Statuses.Any(status => status.IsSkipWorktree)
                     ? new FileStatusWithDescription(group.FirstRev, group.SecondRev, group.Summary,
                         [.. group.Statuses.Where(status => !status.IsSkipWorktree), .. skipWorktreeFiles],
@@ -1104,6 +1115,12 @@ public partial class FileStatusList : GitModuleControl
             }, cancellationToken);
 
             await mainThreadFactory.SwitchToMainThreadAsync(cancellationToken);
+            if (revisionRequest != _revisionRequestVersion || (module is not null && !ReferenceEquals(module, Module)))
+            {
+                return;
+            }
+
+            _revisionDiffPending = false;
             bool withGitGrep = FindInCommitFilesGitGrepActive;
             UpdateFileStatusListView(groups, gitGrepState: withGitGrep ? GitGrepState.Preparing : GitGrepState.None, cancellationToken: cancellationToken);
 
@@ -1115,20 +1132,40 @@ public partial class FileStatusList : GitModuleControl
         }
 
         string search = cboFindInCommitFilesGitGrep.Text ?? "";
-        groups = await Task.Run(() =>
-        {
-            cancellationToken.ThrowIfCancellationRequested();
-            if (isFileTreeMode)
-            {
-                _diffCalculator.SetDiff(revisions, headId, allowMultiDiff: false);
-            }
-
-            _diffCalculator.SetGrep(GetGrepArguments(search), fileTreeMode: isFileTreeMode && string.IsNullOrWhiteSpace(search));
-            return _diffCalculator.Calculate(prevList: groups, refreshDiff: false, refreshGrep: true, cancellationToken);
-        }, cancellationToken);
+        long grepRequest = _grepRequestVersion;
+        groups = await CalculateGrepAsync(grepRevision, search, groups, cancellationToken);
 
         await mainThreadFactory.SwitchToMainThreadAsync(cancellationToken);
-        UpdateFileStatusListView(groups, gitGrepState: GitGrepState.Provided, cancellationToken: cancellationToken);
+        if (grepRequest == _grepRequestVersion)
+        {
+            UpdateFileStatusListView(groups, gitGrepState: GitGrepState.Provided, cancellationToken: cancellationToken);
+        }
+    }
+
+    private void SetGrepRevision(GitRevision? revision)
+    {
+        // Avalonia input and revision loads can each have an outstanding background request.
+        _reloadSequence.CancelCurrent();
+        _grepRevision = revision;
+        _revisionDiffPending = false;
+        _revisionRequestVersion++;
+        _grepRequestVersion++;
+    }
+
+    private Task<IReadOnlyList<FileStatusWithDescription>> CalculateGrepAsync(
+        GitRevision? revision, string search, IReadOnlyList<FileStatusWithDescription> previous, CancellationToken cancellationToken)
+    {
+        if (revision is null)
+        {
+            return Task.FromResult<IReadOnlyList<FileStatusWithDescription>>([]);
+        }
+
+        // A native toolbar request can overlap a revision load. Give it its own mutable calculator.
+        IGitModule module = Module;
+        FileStatusDiffCalculator calculator = new(() => module) { DescribeRevision = _diffCalculator.DescribeRevision };
+        calculator.SetDiff([revision], headId: default, allowMultiDiff: false);
+        calculator.SetGrep(GetGrepArguments(search), fileTreeMode: _isFileTreeMode && string.IsNullOrWhiteSpace(search));
+        return Task.Run(() => calculator.Calculate(previous, refreshDiff: false, refreshGrep: true, cancellationToken), cancellationToken);
     }
 
     /// <summary>
@@ -1177,7 +1214,7 @@ public partial class FileStatusList : GitModuleControl
 
     public void ClearDiffs()
     {
-        _reloadSequence.CancelCurrent();
+        SetGrepRevision(revision: null);
         UpdateToolbar([]);
         UpdateFileStatusListView([]);
     }
@@ -1279,6 +1316,16 @@ public partial class FileStatusList : GitModuleControl
 
     protected override void DisposeCustomResources()
     {
+        SetGrepRevision(revision: null);
+        _reloadSequence.Dispose();
+        cboFindInCommitFilesGitGrep.PropertyChanged -= cboFindInCommitFilesGitGrep_TextUpdate;
+        cboFindInCommitFilesGitGrep.SelectionChanged -= cboFindInCommitFilesGitGrep_SelectedIndexChanged;
+        if (_formFindInCommitFilesGitGrep is { } dialog)
+        {
+            _formFindInCommitFilesGitGrep = null;
+            ((IDisposable)dialog).Dispose();
+        }
+
         _selectedIndexChangeSubscription.Stop();
         _diffListSortSubscription?.Dispose();
         _diffListSortSubscription = null;
@@ -2024,6 +2071,23 @@ public partial class FileStatusList : GitModuleControl
 
     private void FileStatusListView_DoubleClick(object? sender, EventArgs e)
     {
+        // The original tree raises DoubleClick for a node hit. Avalonia also bubbles taps from its viewport.
+        if (e is not RoutedEventArgs { Source: Visual source })
+        {
+            return;
+        }
+
+        bool onItem = sender switch
+        {
+            ListBox list => source.FindAncestorOfType<ListBoxItem>(includeSelf: true)?.FindAncestorOfType<ListBox>() == list,
+            TreeView tree => source.FindAncestorOfType<TreeViewItem>(includeSelf: true)?.FindAncestorOfType<TreeView>() == tree,
+            _ => false,
+        };
+        if (!onItem)
+        {
+            return;
+        }
+
         if (DoubleClick is null)
         {
             if (SelectedItem?.Item is null)
@@ -2101,12 +2165,18 @@ public partial class FileStatusList : GitModuleControl
         PointerPoint point = e.GetCurrentPoint(this);
 
         // SELECT
-        if (!e.Handled && point.Properties.PointerUpdateKind == PointerUpdateKind.RightButtonPressed)
+        // Native items can mark their press handled before the source selection and focus route runs.
+        if (point.Properties.PointerUpdateKind == PointerUpdateKind.RightButtonPressed)
         {
             Avalonia.Visual? source = e.Source as Avalonia.Visual;
-            if (source?.FindAncestorOfType<TreeViewItem>(includeSelf: true) is { DataContext: object treeItem })
+            if (source?.FindAncestorOfType<TreeViewItem>(includeSelf: true) is { DataContext: object treeItem } treeRow)
             {
-                if (_isFileTreeMode)
+                // Native selected rows can take pointer focus without replacing the group's selection.
+                if (treeRow.IsSelected)
+                {
+                    treeRow.Focus(NavigationMethod.Pointer);
+                }
+                else if (_isFileTreeMode)
                 {
                     tvFiles.SelectedItem = treeItem;
                 }
@@ -2115,9 +2185,16 @@ public partial class FileStatusList : GitModuleControl
                     tvDiffFiles.SelectedItem = treeItem;
                 }
             }
-            else if (source?.FindAncestorOfType<ListBoxItem>(includeSelf: true) is { DataContext: object listItem })
+            else if (source?.FindAncestorOfType<ListBoxItem>(includeSelf: true) is { DataContext: object listItem } listRow)
             {
-                lstFiles.SelectedItem = listItem;
+                if (listRow.IsSelected)
+                {
+                    listRow.Focus(NavigationMethod.Pointer);
+                }
+                else
+                {
+                    lstFiles.SelectedItem = listItem;
+                }
             }
         }
 
@@ -2349,8 +2426,7 @@ public partial class FileStatusList : GitModuleControl
             string posixFilterText = PathUtil.ToPosixPath(filterText);
 
             // Unix can have distinct directories whose names differ only by case.
-            StringComparison comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
-            if (posixFilterText.StartsWith(posixWorkingDir, comparison))
+            if (posixFilterText.StartsWith(posixWorkingDir, FileSystemPath.Comparison))
             {
                 filterText = posixFilterText[posixWorkingDir.Length..];
                 SetFilterText(filterText);
@@ -2454,28 +2530,32 @@ public partial class FileStatusList : GitModuleControl
     {
         SetDeleteSearchButtonVisibility();
 
+        long grepRequest = ++_grepRequestVersion;
         CancellationToken cancellationToken = _reloadSequence.Next();
         this.InvokeAndForget(async () =>
         {
             // delay to handle keypresses
             await Task.Delay(delay, cancellationToken);
-            bool isFileTreeMode = _isFileTreeMode;
-            IReadOnlyList<FileStatusWithDescription> previous = GitItemStatusesWithDescription;
-            IReadOnlyList<FileStatusWithDescription> groups = await Task.Run(() =>
-            {
-                _diffCalculator.SetGrep(GetGrepArguments(search), fileTreeMode: isFileTreeMode && string.IsNullOrWhiteSpace(search));
-                return _diffCalculator.Calculate(
-                    prevList: previous,
-                    refreshDiff: false,
-                    refreshGrep: true,
-                    cancellationToken);
-            }, cancellationToken);
+
+            // The revision load applies the latest query after computing the new diff groups.
+            IReadOnlyList<FileStatusWithDescription>? groups = _revisionDiffPending
+                ? null
+                : await CalculateGrepAsync(_grepRevision, search, GitItemStatusesWithDescription, cancellationToken);
 
             await Dispatcher.UIThread.InvokeAsync(() =>
             {
                 cancellationToken.ThrowIfCancellationRequested();
+                if (grepRequest != _grepRequestVersion)
+                {
+                    return;
+                }
+
                 cboFindInCommitFilesGitGrep.Classes.Set("file-filter-active", !string.IsNullOrEmpty(search));
-                UpdateFileStatusListView(groups, gitGrepState: string.IsNullOrEmpty(search) ? GitGrepState.None : GitGrepState.Provided, cancellationToken: cancellationToken);
+                if (groups is not null)
+                {
+                    UpdateFileStatusListView(groups, gitGrepState: string.IsNullOrEmpty(search) ? GitGrepState.None : GitGrepState.Provided, cancellationToken: cancellationToken);
+                }
+
                 if (!string.IsNullOrEmpty(search))
                 {
                     AddToSearchFilter(search);
@@ -3183,7 +3263,7 @@ public partial class FileStatusList : GitModuleControl
     // Avalonia computes row and viewport bounds during layout instead of owner drawing.
     private void RefreshFileStatusLabels(bool layoutChanged = false)
     {
-        if (layoutChanged && (!IsEffectivelyVisible || AppSettings.TruncatePathMethod is not (TruncatePathMethod.Compact or TruncatePathMethod.TrimStart)))
+        if (layoutChanged && (!IsEffectivelyVisible || AppSettings.TruncatePathMethod.Value is not (TruncatePathMethod.Compact or TruncatePathMethod.TrimStart)))
         {
             return;
         }

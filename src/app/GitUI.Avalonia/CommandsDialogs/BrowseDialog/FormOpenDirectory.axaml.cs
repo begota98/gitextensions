@@ -5,6 +5,7 @@ using GitCommands;
 using GitCommands.UserRepositoryHistory;
 using GitExtensions.Extensibility.Git;
 using GitExtUtils;
+using GitUI.Compat;
 using ResourceManager;
 using ToolTip = GitUI.Compat.Components.ToolTip;
 using WinFormsShims = GitExtensions.Shims.WinForms;
@@ -21,6 +22,7 @@ public partial class FormOpenDirectory : GitExtensionsForm
 
     private readonly IGitExecutorProvider _executorProvider = null!;
     private IGitModule? _chosenModule;
+    private Func<bool>? _ownsOpenRequest;
 
     // parity-scaffolding: Avalonia's view inventory and designer require a parameterless constructor.
     public FormOpenDirectory()
@@ -45,10 +47,14 @@ public partial class FormOpenDirectory : GitExtensionsForm
         InitializeToolTips();
         InitializeComplete();
 
-        IList<Repository> repositoryHistory = ThreadHelper.JoinableTaskFactory.Run(RepositoryHistoryManager.Locals.LoadRecentHistoryAsync);
+        IList<Repository> repositoryHistory = ThreadHelper.JoinableTaskFactory.Run(LocalRepositoryHistory.Manager.LoadRecentHistoryAsync);
         _NO_TRANSLATE_Directory.ItemsSource = GetDirectories(currentModule, repositoryHistory);
 
-        _NO_TRANSLATE_Directory.Focus();
+        // The WinForms data source selects its first item. Avalonia leaves the collection unselected.
+        if (_NO_TRANSLATE_Directory.ItemCount > 0)
+        {
+            _NO_TRANSLATE_Directory.SelectedIndex = 0;
+        }
     }
 
     // Framework constraint: native XAML leaves component setup to the two constructors.
@@ -65,6 +71,7 @@ public partial class FormOpenDirectory : GitExtensionsForm
         MaxWidth = 784;
         MinHeight = 77;
         MaxHeight = 77;
+        _NO_TRANSLATE_Directory.Focus();
     }
 
     private static IReadOnlyList<string> GetDirectories(IGitModule? currentModule, IEnumerable<Repository> repositoryHistory)
@@ -73,7 +80,7 @@ public partial class FormOpenDirectory : GitExtensionsForm
 
         if (!string.IsNullOrWhiteSpace(AppSettings.DefaultCloneDestinationPath))
         {
-            directories.Add(AppSettings.DefaultCloneDestinationPath.EnsureTrailingPathSeparator());
+            directories.Add(AppSettings.DefaultCloneDestinationPath.Value.EnsureTrailingPathSeparator());
         }
 
         if (!string.IsNullOrWhiteSpace(currentModule?.WorkingDir))
@@ -89,9 +96,10 @@ public partial class FormOpenDirectory : GitExtensionsForm
 
         if (directories.Count == 0)
         {
-            if (!string.IsNullOrWhiteSpace(AppSettings.RecentWorkingDir))
+            string? recentWorkingDir = AppSettings.RecentWorkingDir.Value;
+            if (!string.IsNullOrWhiteSpace(recentWorkingDir))
             {
-                directories.Add(AppSettings.RecentWorkingDir.EnsureTrailingPathSeparator());
+                directories.Add(recentWorkingDir.EnsureTrailingPathSeparator());
             }
 
             string homeDir = EnvironmentConfiguration.GetHomeDir();
@@ -106,16 +114,42 @@ public partial class FormOpenDirectory : GitExtensionsForm
 
     public static IGitModule? OpenModule(WinFormsShims.IWin32Window owner, IGitExecutorProvider executorProvider, IGitModule? currentModule)
     {
-        using FormOpenDirectory open = new(executorProvider, currentModule);
-        open.ShowDialog(owner);
-        return open._chosenModule;
+        // A native picker can yield before the selected repository is opened.
+        Visual? ownerVisual = owner as Visual;
+        TopLevel? ownerTopLevel = GetOwnerTopLevel();
+        GitExtensionsForm? ownerForm = ownerTopLevel as GitExtensionsForm;
+        IGitUICommands? ownerCommands = ownerForm is not null && ownerForm.TryGetUICommands(out IGitUICommands? commands) ? commands : null;
+        IGitModule? ownerModule = ownerCommands?.Module;
+        using FormOpenDirectory open = new(executorProvider, currentModule) { _ownsOpenRequest = IsCurrentOwner };
+        return open.ShowDialog(owner) != WinFormsShims.DialogResult.Cancel && IsCurrentOwner() ? open._chosenModule : null;
+
+        TopLevel? GetOwnerTopLevel() => owner as TopLevel
+            ?? (ownerVisual is null ? null : TopLevel.GetTopLevel(ownerVisual));
+
+        bool IsCurrentOwner() => ownerTopLevel is not Window { PlatformImpl: null }
+            && ReferenceEquals(ownerTopLevel, GetOwnerTopLevel())
+            && (ownerCommands is null || ownerForm!.HasRepositoryContext(ownerCommands, ownerModule!));
     }
 
     private void LoadClick(object? sender, EventArgs e)
     {
-        _NO_TRANSLATE_Directory.Text = (_NO_TRANSLATE_Directory.Text ?? string.Empty).Trim();
+        if (_ownsOpenRequest?.Invoke() is false)
+        {
+            Close();
+            return;
+        }
 
-        _chosenModule = OpenGitRepository(_executorProvider, _NO_TRANSLATE_Directory.Text, RepositoryHistoryManager.Locals);
+        string path = _NO_TRANSLATE_Directory.Text ?? string.Empty;
+        string trimmedPath = path.Trim();
+
+        // Directory names can include spaces at the start or end of the entered path.
+        if (path != trimmedPath && !Directory.Exists(path))
+        {
+            path = trimmedPath;
+        }
+
+        _NO_TRANSLATE_Directory.Text = path;
+        _chosenModule = OpenGitRepository(_executorProvider, path, LocalRepositoryHistory.Manager);
         if (_chosenModule is not null)
         {
             Close();
@@ -129,6 +163,8 @@ public partial class FormOpenDirectory : GitExtensionsForm
     {
         if (e.Key == Key.Enter)
         {
+            // Avalonia also forwards an unhandled Enter to the default Open button.
+            e.Handled = true;
             LoadClick(this, EventArgs.Empty);
         }
     }
@@ -188,7 +224,8 @@ public partial class FormOpenDirectory : GitExtensionsForm
             return null;
         }
 
-        GitModule chosenModule = new(executorProvider, path.EnsureTrailingPathSeparator());
+        // The shared executor normalizes working directories as absolute URIs.
+        GitModule chosenModule = new(executorProvider, Path.GetFullPath(path).EnsureTrailingPathSeparator());
         if (!chosenModule.IsValidGitWorkingDir())
         {
             return null;

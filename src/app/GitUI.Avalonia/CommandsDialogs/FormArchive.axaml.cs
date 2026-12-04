@@ -129,26 +129,7 @@ public sealed partial class FormArchive : GitModuleForm
     }
 
     private void Save_Click(object? sender, EventArgs e)
-    {
-        if (!IsVisible || !buttonArchiveRevision.IsEnabled)
-        {
-            return;
-        }
-
-        // The native chooser completes asynchronously. Keep the original single Save action active.
-        buttonArchiveRevision.IsEnabled = false;
-        this.InvokeAndForget(async () =>
-        {
-            try
-            {
-                await SaveAsync();
-            }
-            finally
-            {
-                buttonArchiveRevision.IsEnabled = true;
-            }
-        });
-    }
+        => this.InvokeAndForget(SaveAsync);
 
     private async Task SaveAsync()
     {
@@ -179,14 +160,10 @@ public sealed partial class FormArchive : GitModuleForm
         }
 
         FilePickerSaveOptions options = CreateSaveFileOptions();
-        IXdgDesktopPortal portal = UICommands.GetService(typeof(IXdgDesktopPortal)) as IXdgDesktopPortal ?? new XdgDesktopPortal();
-        if (!await PortalPickerGuard.IsAvailableAsync(portal) || !IsVisible)
-        {
-            return;
-        }
-
-        string? fileName = await PortalPickerGuard.SaveFilePathAsync(StorageProvider, options, portal, OperatingSystem.IsLinux);
-        if (!IsVisible || string.IsNullOrWhiteSpace(fileName))
+        IGitUICommands commands = UICommands;
+        IGitModule module = commands.Module;
+        string? fileName = await NativePicker.PickPathAsync(this, options, initialDirectory: null);
+        if (string.IsNullOrWhiteSpace(fileName))
         {
             return;
         }
@@ -195,7 +172,7 @@ public sealed partial class FormArchive : GitModuleForm
         using StagedFile stagedFile = new(fileName);
         string arguments = BuildArchiveArguments(stagedFile.FileName, revision, options.DefaultExtension!, pathArgument, compareRevisions);
         bool succeeded = false;
-        using (FormProcess form = new(UICommands, arguments, Module.WorkingDir, input: null, useDialogSettings: true))
+        using (FormProcess form = new(commands, arguments, module.WorkingDir, input: null, useDialogSettings: true))
         {
             form.HandleOnExitCallback = (ref bool isError, FormProcess _) =>
             {
@@ -205,7 +182,7 @@ public sealed partial class FormArchive : GitModuleForm
             form.ShowDialog(this);
         }
 
-        if (!succeeded)
+        if (!succeeded || !HasRepositoryContext(commands, module))
         {
             return;
         }

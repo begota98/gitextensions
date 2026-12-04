@@ -1,12 +1,15 @@
-﻿using System.Collections.Immutable;
+using System.Collections.Immutable;
 using Avalonia.Controls;
+using Avalonia.Platform.Storage;
 using GitCommands;
 using GitCommands.Git;
 using GitCommands.UserRepositoryHistory;
 using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
 using GitExtUtils;
+using GitUI.Compat;
 using GitUI.HelperDialogs;
+using Microsoft.VisualStudio.Threading;
 using ResourceManager;
 using WinFormsShims = GitExtensions.Shims.WinForms;
 
@@ -17,6 +20,8 @@ public sealed partial class FormAddSubmodule : GitModuleForm
 {
     private readonly TranslationString _remoteAndLocalPathRequired
         = new("A remote path and local path are required");
+
+    private readonly CancellationTokenSequence _branchLoads = new();
 
     public FormAddSubmodule()
     {
@@ -56,6 +61,7 @@ public sealed partial class FormAddSubmodule : GitModuleForm
                 DirectoryTextUpdate(sender!, EventArgs.Empty);
             }
         };
+
         Branch.DropDownOpened += BranchDropDown;
     }
 
@@ -65,18 +71,26 @@ public sealed partial class FormAddSubmodule : GitModuleForm
     private string GetBranchText()
         => Branch.SelectedItem as string ?? Branch.Text ?? string.Empty;
 
+    protected override void OnClosed(EventArgs e)
+    {
+        _branchLoads.Dispose();
+        base.OnClosed(e);
+    }
+
     private void BrowseClick(object? sender, EventArgs e)
     {
-        string? userSelectedPath = OsShellUtil.PickFolder(this, GetDirectoryText());
-
+        string? userSelectedPath = NativePicker.PickPath(this, new FolderPickerOpenOptions(), GetDirectoryText());
         if (userSelectedPath is not null)
         {
+            Directory.SelectedIndex = -1;
             Directory.Text = userSelectedPath;
         }
     }
 
     private void AddClick(object? sender, EventArgs e)
     {
+        _branchLoads.CancelCurrent();
+        IGitModule module = Module;
         string directory = GetDirectoryText();
         string localPath = LocalPath.Text ?? string.Empty;
         if (string.IsNullOrEmpty(directory) || string.IsNullOrEmpty(localPath))
@@ -95,7 +109,7 @@ public sealed partial class FormAddSubmodule : GitModuleForm
             ArgumentString command = Commands.AddSubmodule(directory, localPath, GetBranchText(), chkForce.IsChecked == true);
 
             // A rejected Git command leaves both entered paths available to retry.
-            if (FormProcess.ShowDialog(this, UICommands, arguments: command, Module.WorkingDir, input: null, useDialogSettings: true))
+            if (FormProcess.ShowDialog(this, UICommands, arguments: command, module.WorkingDir, input: null, useDialogSettings: true))
             {
                 Close();
             }
@@ -109,11 +123,46 @@ public sealed partial class FormAddSubmodule : GitModuleForm
 
     private void BranchDropDown(object? sender, EventArgs e)
     {
-        Branch.ItemsSource = LoadRemoteRepoBranches(Module.GitExecutable, GetDirectoryText()).ToArray();
+        if (!IsVisible || !TryGetUICommands(out IGitUICommands? commands))
+        {
+            return;
+        }
+
+        // Start Git off the native popup dispatcher and keep its reply with the same remote and window.
+        IGitModule module = commands.Module;
+        string url = GetDirectoryText();
+        CancellationToken cancellationToken = _branchLoads.Next();
+        this.InvokeAndForget(async () =>
+        {
+            try
+            {
+                await TaskScheduler.Default.SwitchTo(alwaysYield: true);
+                string[] branches = LoadRemoteRepoBranches(module.GitExecutable, url, cancellationToken).ToArray();
+                await this.SwitchToMainThreadAsync(cancellationToken);
+                if (IsVisible && TryGetUICommands(out IGitUICommands? current) && ReferenceEquals(commands, current)
+                    && ReferenceEquals(module, current.Module) && GetDirectoryText() == url)
+                {
+                    string draft = GetBranchText();
+                    Branch.ItemsSource = branches;
+                    Branch.Text = draft;
+                }
+            }
+            catch (OperationCanceledException) when (cancellationToken.IsCancellationRequested)
+            {
+            }
+        });
     }
 
     private void DirectoryTextUpdate(object? sender, EventArgs e)
     {
+        _branchLoads.CancelCurrent();
+        if (Branch.ItemsSource is not null)
+        {
+            string draft = GetBranchText();
+            Branch.ItemsSource = null;
+            Branch.Text = draft;
+        }
+
         string path = PathUtil.GetRepositoryName(GetDirectoryText());
 
         if (path != string.Empty)
@@ -129,7 +178,8 @@ public sealed partial class FormAddSubmodule : GitModuleForm
     /// Hence there is no need for a GitModule.
     /// <param name="gitExecutable">the git executable.</param>
     /// <param name="url">the repo URL; can also be a local path.</param>
-    private static IEnumerable<string> LoadRemoteRepoBranches(IExecutable gitExecutable, string url)
+    /// <param name="cancellationToken">Cancels a native branch lookup after its remote changes or its dialog closes.</param>
+    private static IEnumerable<string> LoadRemoteRepoBranches(IExecutable gitExecutable, string url, CancellationToken cancellationToken = default)
     {
         if (string.IsNullOrWhiteSpace(url))
         {
@@ -138,7 +188,7 @@ public sealed partial class FormAddSubmodule : GitModuleForm
 
         string normalizedUrl = url.Replace('\\', '/');
         GitArgumentBuilder gitArguments = new("ls-remote") { "--heads", normalizedUrl.Quote() };
-        string heads = gitExecutable.GetOutput(gitArguments);
+        string heads = gitExecutable.Execute(gitArguments, throwOnErrorExit: false, cancellationToken: cancellationToken).StandardOutput;
         return heads.LazySplit('\n', StringSplitOptions.RemoveEmptyEntries)
                     .Select(head =>
                     {

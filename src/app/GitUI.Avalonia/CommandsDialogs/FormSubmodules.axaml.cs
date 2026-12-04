@@ -114,12 +114,11 @@ public partial class FormSubmodules : GitModuleForm
 
     private void AddSubmoduleClick(object? sender, EventArgs e)
     {
-        using (FormAddSubmodule formAddSubmodule = new(UICommands))
+        RunSubmoduleOperation((commands, _) =>
         {
+            using FormAddSubmodule formAddSubmodule = new(commands);
             formAddSubmodule.ShowDialog(this);
-        }
-
-        Initialize();
+        });
     }
 
     private void FormSubmodulesShown(object sender, EventArgs e)
@@ -129,6 +128,11 @@ public partial class FormSubmodules : GitModuleForm
 
     private void Initialize()
     {
+        if (!IsVisible)
+        {
+            return;
+        }
+
         string? oldLocalPath = (Submodules.SelectedItem as IGitSubmoduleInfo)?.LocalPath;
         CancellationToken cancellationToken = _loadSequence.Next();
         Cursor = new Cursor(StandardCursorType.Wait);
@@ -191,27 +195,37 @@ public partial class FormSubmodules : GitModuleForm
 
     private void SynchronizeSubmoduleClick(object? sender, EventArgs e)
     {
-        using (WaitCursorScope.Enter())
+        RunSubmoduleOperation((commands, module) =>
         {
-            FormProcess.ShowDialog(this, UICommands, arguments: Commands.SubmoduleSync(SubModuleLocalPath.Text), Module.WorkingDir, input: null, useDialogSettings: true);
-            Initialize();
-        }
+            using (WaitCursorScope.Enter())
+            {
+                FormProcess.ShowDialog(this, commands, arguments: Commands.SubmoduleSync(SubModuleLocalPath.Text), module.WorkingDir, input: null, useDialogSettings: true);
+            }
+        });
     }
 
     private void UpdateSubmoduleClick(object? sender, EventArgs e)
     {
-        using (WaitCursorScope.Enter())
+        RunSubmoduleOperation((commands, module) =>
         {
-            FormProcess.ShowDialog(this, UICommands, arguments: Commands.SubmoduleUpdate(SubModuleLocalPath.Text), Module.WorkingDir, input: null, useDialogSettings: true);
-            Initialize();
-        }
+            using (WaitCursorScope.Enter())
+            {
+                FormProcess.ShowDialog(this, commands, arguments: Commands.SubmoduleUpdate(SubModuleLocalPath.Text), module.WorkingDir, input: null, useDialogSettings: true);
+            }
+        });
     }
 
     private void RemoveSubmoduleClick(object? sender, EventArgs e)
     {
         // The native confirmation can dispatch a selection update. Keep the row that was confirmed.
-        if (Submodules.SelectedItem is not IGitSubmoduleInfo submodule
-            || MessageBoxes.Show(
+        if (Submodules.SelectedItem is not IGitSubmoduleInfo submodule)
+        {
+            return;
+        }
+
+        IGitUICommands commands = UICommands;
+        IGitModule module = commands.Module;
+        if (MessageBoxes.Show(
                 this,
                 _removeSelectedSubmodule.Text,
                 _removeSelectedSubmoduleCaption.Text,
@@ -221,6 +235,16 @@ public partial class FormSubmodules : GitModuleForm
             return;
         }
 
+        // Git can yield to Close all while removing the selected submodule.
+        if (RemoveConfirmedSubmodule(module, submodule) && HasRepositoryContext(commands, module))
+        {
+            Initialize();
+        }
+    }
+
+    // The native confirmation hands its captured repository and row to the synchronous Git operation.
+    private bool RemoveConfirmedSubmodule(IGitModule module, IGitSubmoduleInfo submodule)
+    {
         using (WaitCursorScope.Enter())
         {
             string localPath = submodule.LocalPath;
@@ -229,48 +253,58 @@ public partial class FormSubmodules : GitModuleForm
             try
             {
                 // Git rejects unfinished config sections that the shared config editor can skip.
-                ExecutionResult validation = Module.GitExecutable.Execute("config --file .gitmodules --list", throwOnErrorExit: false);
+                ExecutionResult validation = module.GitExecutable.Execute("config --file .gitmodules --list", throwOnErrorExit: false);
                 if (!validation.ExitedSuccessfully)
                 {
-                    throw new GitConfigurationException(Path.Join(Module.WorkingDir, ".gitmodules"), validation.StandardError, innerException: null);
+                    throw new GitConfigurationException(Path.Join(module.WorkingDir, ".gitmodules"), validation.StandardError, innerException: null);
                 }
 
-                submoduleConfigFile = Module.GetSubmodulesConfigFile();
+                submoduleConfigFile = module.GetSubmodulesConfigFile();
             }
             catch (GitConfigurationException ex)
             {
                 MessageBoxes.ShowGitConfigurationExceptionMessage(this, ex);
-                return;
+                return false;
             }
 
-            Module.UnstageFile(localPath);
+            module.UnstageFile(localPath);
             submoduleConfigFile.RemoveConfigSection("submodule \"" + name + "\"");
             if (submoduleConfigFile.ConfigSections.Count > 0)
             {
                 submoduleConfigFile.Save();
-                Module.StageFile(".gitmodules");
+                module.StageFile(".gitmodules");
             }
             else
             {
-                Module.UnstageFile(".gitmodules");
+                module.UnstageFile(".gitmodules");
             }
 
-            Module.RemoveConfigSection("submodule", name);
-            Initialize();
+            module.RemoveConfigSection("submodule", name);
+            return true;
         }
     }
 
     private void Pull_Click(object? sender, EventArgs e)
     {
-        if (Submodules.SelectedItem is not IGitSubmoduleInfo)
+        if (Submodules.SelectedItem is not IGitSubmoduleInfo submodule)
         {
             return;
         }
 
-        IGitModule submodule = Module.GetSubmodule(SubModuleLocalPath.Text);
-        UICommands.WithGitModule(submodule).StartPullDialog(this);
+        RunSubmoduleOperation((commands, module) =>
+        {
+            IGitModule submoduleModule = module.GetSubmodule(submodule.LocalPath);
+            commands.WithGitModule(submoduleModule).StartPullDialog(this);
+        });
+    }
 
-        using (WaitCursorScope.Enter())
+    // Pull scripts and process callbacks can close the manager or change its repository.
+    private void RunSubmoduleOperation(Action<IGitUICommands, IGitModule> operation)
+    {
+        IGitUICommands commands = UICommands;
+        IGitModule module = commands.Module;
+        operation(commands, module);
+        if (HasRepositoryContext(commands, module))
         {
             Initialize();
         }

@@ -29,14 +29,14 @@ public sealed class AutoCompletionTests
         _originalApplicationExecutablePath = settingsAccessor.ApplicationExecutablePath;
         settingsAccessor.ApplicationExecutablePath = Path.Combine(TestContext.CurrentContext.WorkDirectory, "GitExtensions.Avalonia.exe");
         _originalProvideAutocompletion = AppSettings.ProvideAutocompletion;
-        AppSettings.ProvideAutocompletion = true;
+        AppSettings.ProvideAutocompletion.Value = true;
     }
 
     [TearDown]
     public void TearDown()
     {
         AppSettings.GetTestAccessor().ApplicationExecutablePath = _originalApplicationExecutablePath;
-        AppSettings.ProvideAutocompletion = _originalProvideAutocompletion;
+        AppSettings.ProvideAutocompletion.Value = _originalProvideAutocompletion;
     }
 
     [Test]
@@ -179,6 +179,37 @@ public sealed class AutoCompletionTests
     }
 
     [AvaloniaTest]
+    public async Task EditNetSpell_should_discard_visible_suggestions_when_the_repository_words_change()
+    {
+        string[] words = ["BranchParser", "BranchPolicy"];
+        using EditNetSpell control = new();
+        control.AddAutoCompleteProvider(new StaticAutoCompleteProvider(words));
+        Window window = new() { Width = 386, Height = 336, Content = control };
+        try
+        {
+            window.Show();
+            control.Text = "Br";
+            control.CaretIndex = control.Text.Length;
+            EditNetSpellTestSupport.Accessor editor = control.GetSpellTestAccessor();
+            await editor.ShowAutoCompleteAsync(calledByUser: true);
+            editor.AutoComplete.Items.Cast<AutoCompleteWord>().Select(item => item.Word).Should().Equal(words);
+
+            words[0] = "BranchNew";
+            words[1] = "BranchNewer";
+            control.RefreshAutoCompleteWords();
+            editor.IsAutoCompleteVisible.Should().BeFalse();
+            control.Text.Should().Be("Br");
+
+            await editor.ShowAutoCompleteAsync(calledByUser: true);
+            editor.AutoComplete.Items.Cast<AutoCompleteWord>().Select(item => item.Word).Should().Equal(words);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
     public async Task EditNetSpell_should_cancel_a_pending_provider_when_words_are_refreshed()
     {
         CancellationAwareAutoCompleteProvider provider = new();
@@ -195,10 +226,14 @@ public sealed class AutoCompletionTests
         {
             window.Show();
             await provider.Started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            EditNetSpellTestSupport.Accessor editor = control.GetSpellTestAccessor();
+            editor.KeyDown(Key.Space, KeyModifiers.Control).Should().BeTrue();
+            ToolTip.GetIsOpen(editor.TextBox).Should().BeTrue();
 
             control.RefreshAutoCompleteWords();
 
             await provider.Cancelled.Task.WaitAsync(TimeSpan.FromSeconds(5));
+            ToolTip.GetIsOpen(editor.TextBox).Should().BeFalse();
         }
         finally
         {
@@ -224,7 +259,7 @@ public sealed class AutoCompletionTests
             accessor.ShowAutoCompleteForCapture([new AutoCompleteWord("BranchParser")]);
             accessor.IsAutoCompleteVisible.Should().BeTrue();
 
-            AppSettings.ProvideAutocompletion = false;
+            AppSettings.ProvideAutocompletion.Value = false;
             accessor.ToggleAutoCompletion();
 
             accessor.IsAutoCompleteVisible.Should().BeFalse();

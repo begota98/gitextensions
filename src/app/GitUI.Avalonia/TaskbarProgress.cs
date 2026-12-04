@@ -11,7 +11,7 @@ public static class TaskbarProgress
         {
             try
             {
-                action(TaskbarManager.Instance);
+                TaskbarManager.RunWithTaskbar(() => action(TaskbarManager.Instance));
             }
             catch (InvalidOperationException)
             {

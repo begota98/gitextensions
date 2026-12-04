@@ -138,6 +138,11 @@ public sealed partial class FormCreateBranch : GitExtensionsDialog
 
     private void cmdOk_Click(object? sender, EventArgs e)
     {
+        if (HasClosed)
+        {
+            return;
+        }
+
         // Ok button set as the "AcceptButton" for the form
         // if the user hits [Enter] at any point, we need to trigger BranchNameTextBox Leave event
         cmdOk.Focus();
@@ -171,11 +176,14 @@ public sealed partial class FormCreateBranch : GitExtensionsDialog
 
         try
         {
-            ObjectId originalHash = Module.GetCurrentCheckout();
+            IGitUICommands commands = UICommands;
+            IGitModule module = commands.Module;
+            ObjectId originalHash = module.GetCurrentCheckout();
+            bool checkout = chkCheckoutAfterCreate.IsChecked == true;
 
             ArgumentString command = chkCreateOrphan.IsChecked == true
                 ? Commands.CreateOrphan(branchName, objectId)
-                : Commands.Branch(branchName, objectId, chkCheckoutAfterCreate.IsChecked == true);
+                : Commands.Branch(branchName, objectId, checkout);
 
             if (chkCreateOrphan.IsChecked == true && chkClearOrphan.IsChecked == true)
             {
@@ -183,11 +191,12 @@ public sealed partial class FormCreateBranch : GitExtensionsDialog
                 command = new GitArgumentBuilder("switch") { "--orphan", branchName };
             }
 
-            bool success = UICommands.StartGitCommandProcessDialog(this, command);
+            bool success = commands.StartGitCommandProcessDialog(this, command);
 
-            if (success && chkCheckoutAfterCreate.IsChecked == true && objectId != originalHash)
+            // Close all can arrive while the process creates the branch.
+            if (success && checkout && objectId != originalHash && !HasClosed)
             {
-                UICommands.UpdateSubmodules(this);
+                commands.UpdateSubmodules(this);
             }
 
             DialogResult = success ? DialogResult.OK : DialogResult.None;

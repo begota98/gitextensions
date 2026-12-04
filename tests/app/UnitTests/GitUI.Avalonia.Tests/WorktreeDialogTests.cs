@@ -320,6 +320,69 @@ public sealed class WorktreeDialogTests
     }
 
     [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Worktree_creation_should_keep_the_confirmed_branch_through_a_modal(bool closeDuringProcess)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.AutoNormaliseBranchName.Value = false;
+        using GitModuleTestHelper repository = new(nameof(WorktreeDialogTests));
+        GitModule module = repository.Module;
+        module.GitExecutable.RunCommand("commit --allow-empty --quiet -m initial").Should().BeTrue();
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        commands.GetService(typeof(IGitBranchNameNormaliser)).Returns(Substitute.For<IGitBranchNameNormaliser>());
+        string initialDirectory = Path.Combine(repository.TemporaryPath, "checkout");
+        using FormCreateWorktree form = new(commands, initialDirectory);
+        WorktreeDialogTestSupport.CreateAccessor accessor = form.GetTestAccessor();
+        using TranslationTestScope translation = new("");
+        using UpstreamTaskDialogObserver modal = new(dialog =>
+        {
+            if (!closeDuringProcess)
+            {
+                form.ClickControl(accessor.Create);
+            }
+
+            UpstreamTaskDialogObserver.Click(dialog, "OK");
+            if (closeDuringProcess)
+            {
+                form.Close();
+            }
+        });
+        commands.StartGitCommandProcessDialog(form, Arg.Any<ArgumentString>()).Returns(call =>
+        {
+            GitUI.Compat.TaskDialogPage confirmation = new() { Caption = "Create worktree" };
+            confirmation.Buttons.Add(GitUI.Compat.TaskDialogButton.OK);
+            GitUI.Compat.TaskDialog.ShowDialog(form, confirmation);
+            return module.GitExecutable.RunCommand(call.ArgAt<ArgumentString>(1));
+        });
+
+        form.Show();
+        try
+        {
+            using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+            await ThreadHelper.JoinPendingOperationsAsync(deadline.Token);
+            accessor.SetBranches([]);
+            accessor.SelectNewBranch("confirmed");
+            Dispatcher.UIThread.RunJobs();
+            accessor.Create.IsEnabled.Should().BeTrue();
+            form.ClickControl(accessor.Create);
+
+            modal.Failure.Should().BeNull();
+            modal.Count.Should().Be(1);
+            commands.Received(1).StartGitCommandProcessDialog(form, Arg.Any<ArgumentString>());
+            GitWorktree added = module.GetWorktrees().Skip(1).Should().ContainSingle().Subject;
+            added.Branch.Should().Be("confirmed");
+            Path.GetFullPath(added.Path).Should().Be(initialDirectory + "_confirmed");
+            form.DialogResult.Should().Be(closeDuringProcess ? WinFormsShims.DialogResult.None : WinFormsShims.DialogResult.OK);
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
     public void FormCreateWorktree_should_build_the_original_relative_path_command()
     {
         IGitModule module = Substitute.For<IGitModule>();
@@ -447,9 +510,10 @@ public sealed class WorktreeDialogTests
 
     [AvaloniaTest]
     [NonParallelizable]
-    [TestCase(false)]
-    [TestCase(true)]
-    public void WorktreeDelete_should_recheck_the_linked_checkout_after_confirmation(bool replacedWhileConfirming)
+    [TestCase("confirmed")]
+    [TestCase("replaced")]
+    [TestCase("closed")]
+    public void WorktreeDelete_should_recheck_the_linked_checkout_after_confirmation(string change)
     {
         using AppSettingsTestScope settings = new();
         using TranslationTestScope translation = new("");
@@ -470,7 +534,7 @@ public sealed class WorktreeDialogTests
                 return;
             }
 
-            if (replacedWhileConfirming)
+            if (change == "replaced")
             {
                 Directory.Move(linked, Path.Combine(repository.TemporaryPath, "moved-checkout"));
                 Directory.CreateDirectory(linked);
@@ -478,6 +542,10 @@ public sealed class WorktreeDialogTests
             }
 
             UpstreamTaskDialogObserver.Click(window, "Yes");
+            if (change == "closed")
+            {
+                form.Close();
+            }
         });
 
         try
@@ -485,20 +553,20 @@ public sealed class WorktreeDialogTests
             form.Show();
             bool removed = commands.WorktreeDelete(form, linked);
             dialogs.Failure.Should().BeNull();
-            if (replacedWhileConfirming)
+            if (change == "replaced")
             {
                 File.ReadAllText(protectedFile).Should().Be("unrelated content");
             }
 
-            removed.Should().Be(!replacedWhileConfirming);
-            if (replacedWhileConfirming)
+            removed.Should().Be(change == "confirmed");
+            if (change == "replaced")
             {
                 dialogs.Count.Should().Be(2);
                 dialogText.Should().Contain(text => text != null && text.Contains(linked) && text.Contains("failed", StringComparison.OrdinalIgnoreCase));
             }
             else
             {
-                Directory.Exists(linked).Should().BeFalse();
+                Directory.Exists(linked).Should().Be(change == "closed");
                 dialogs.Count.Should().Be(1);
             }
         }
@@ -508,9 +576,40 @@ public sealed class WorktreeDialogTests
         }
     }
 
+    [AvaloniaTest]
+    [NonParallelizable]
+    public void WorktreeSwitch_should_ignore_confirmation_after_the_requesting_window_closes()
+    {
+        using AppSettingsTestScope settings = new();
+        using TranslationTestScope translation = new("");
+        using GitModuleTestHelper repository = new(nameof(WorktreeDialogTests));
+        AppSettings.DontConfirmSwitchWorktree.Value = false;
+        string linked = CreateLinkedWorktree(repository);
+        GitUICommands commands = new(GitUICommands.EmptyServiceProvider, repository.Module);
+        using FormManageWorktree form = new(commands);
+        using UpstreamTaskDialogObserver dialogs = new(window =>
+        {
+            UpstreamTaskDialogObserver.Click(window, "Yes");
+            form.Close();
+        });
+
+        form.Show();
+        try
+        {
+            commands.WorktreeSwitch(form, linked).Should().BeFalse();
+            dialogs.Failure.Should().BeNull();
+            dialogs.Count.Should().Be(1);
+            Directory.Exists(linked).Should().BeTrue();
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
     private static void AssertFileTreeProtectsCurrentCheckout(GitModule module)
     {
-        AppSettings.RepoObjectsTreeShowWorktrees = true;
+        AppSettings.RepoObjectsTreeShowWorktrees.Value = true;
         IGitUICommands treeCommands = Substitute.For<IGitUICommands>();
         treeCommands.Module.Returns(module);
         IHotkeySettingsLoader hotkeys = Substitute.For<IHotkeySettingsLoader>();

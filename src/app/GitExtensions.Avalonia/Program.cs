@@ -48,6 +48,12 @@ internal static class Program
             return LinuxLauncherShell.RunDesktopAction(desktopAction);
         }
 
+        // is this exception caused by the configuration?
+        if (StartupSettingsRepair.Detect() is { } settingsRepair)
+        {
+            return HandleConfigurationException(settingsRepair, args);
+        }
+
         ServiceContainerRegistry.RegisterServices(_serviceContainer);
 
         InitializeDocumentationBaseUrl();
@@ -76,8 +82,11 @@ internal static class Program
     ///  Also used by the Avalonia designer/previewer tooling, which discovers it by name.
     /// </summary>
     public static AppBuilder BuildAvaloniaApp()
+        => CreateAvaloniaAppBuilder(() => new App());
+
+    private static AppBuilder CreateAvaloniaAppBuilder(Func<App> createApplication)
     {
-        AppBuilder builder = AppBuilder.Configure<App>()
+        AppBuilder builder = AppBuilder.Configure(createApplication)
             .UsePlatformDetect();
 
         if (ShouldUseWayland(OperatingSystem.IsLinux(), Environment.GetEnvironmentVariable("WAYLAND_DISPLAY")))
@@ -301,6 +310,14 @@ internal static class Program
         }
     }
 
+    /// <summary>
+    /// Used in the rare event that the configuration file for the application is corrupted.
+    /// </summary>
+    private static int HandleConfigurationException(StartupSettingsRepair repair, string[] args)
+    {
+        return CreateAvaloniaAppBuilder(() => new App(repair)).StartWithClassicDesktopLifetime(args);
+    }
+
     private static bool LocateMissingGit(Func<bool> solveGitCommand)
     {
         TaskDialogPage page = new()
@@ -345,13 +362,8 @@ internal static class Program
 
         return located;
 
-        static async Task<string?> PickGitExecutableAsync(Window owner)
+        static Task<string?> PickGitExecutableAsync(Window owner)
         {
-            if (!await PortalPickerGuard.IsAvailableAsync())
-            {
-                return null;
-            }
-
             FilePickerOpenOptions options = new()
             {
                 AllowMultiple = false,
@@ -363,8 +375,7 @@ internal static class Program
                     ]
                     : [new FilePickerFileType("git") { Patterns = ["git"] }],
             };
-            IReadOnlyList<IStorageFile> files = await PortalPickerGuard.OpenFilePickerAsync(owner.StorageProvider, options);
-            return files.FirstOrDefault()?.TryGetLocalPath();
+            return NativePicker.PickPathAsync(owner, options, initialDirectory: null);
         }
     }
 }

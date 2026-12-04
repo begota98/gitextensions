@@ -178,18 +178,11 @@ public partial class FormApplyPatch : GitModuleForm
 
     // The native storage provider returns its picker result asynchronously.
 #pragma warning disable VSTHRD200 // Preserve the original picker member name.
-    private async Task<string?> SelectPatchFile(string initialDirectory)
+    private Task<string?> SelectPatchFile(string initialDirectory)
 #pragma warning restore VSTHRD200
     {
-        TopLevel? topLevel = TopLevel.GetTopLevel(this);
-        if (topLevel is null)
-        {
-            return PatchFile.Text;
-        }
-
         FilePickerOpenOptions options = new()
         {
-            AllowMultiple = false,
             Title = _selectPatchFileCaption.Text,
             FileTypeFilter =
             [
@@ -199,25 +192,17 @@ public partial class FormApplyPatch : GitModuleForm
                 },
             ],
         };
-        if (!string.IsNullOrEmpty(initialDirectory))
-        {
-            options.SuggestedStartLocation = await topLevel.StorageProvider.TryGetFolderFromPathAsync(initialDirectory);
-        }
-
-        if (!await PortalPickerGuard.IsAvailableAsync())
-        {
-            return PatchFile.Text;
-        }
-
-        IReadOnlyList<IStorageFile> files = await PortalPickerGuard.OpenFilePickerAsync(topLevel.StorageProvider, options);
-        string? path = files.FirstOrDefault()?.TryGetLocalPath();
-        return string.IsNullOrEmpty(path) ? PatchFile.Text : path;
+        return NativePicker.PickPathAsync(this, options, initialDirectory);
     }
 
     private void BrowsePatch_Click(object? sender, EventArgs e)
         => this.InvokeAndForget(async () =>
         {
-            PatchFile.Text = await SelectPatchFile(Environment.CurrentDirectory);
+            string? selected = await SelectPatchFile(Environment.CurrentDirectory);
+            if (selected is not null)
+            {
+                PatchFile.Text = selected;
+            }
         });
 
     private void Apply_Click(object? sender, EventArgs e)
@@ -378,8 +363,8 @@ public partial class FormApplyPatch : GitModuleForm
         => Mergetool_Click(sender, e);
 
     private void IgnoreWhitespace_CheckedChanged(object? sender, EventArgs e)
-        => AppSettings.ApplyPatchIgnoreWhitespace = IgnoreWhitespace.IsChecked == true;
+        => AppSettings.ApplyPatchIgnoreWhitespace.Value = IgnoreWhitespace.IsChecked == true;
 
     private void SignOff_CheckedChanged(object? sender, EventArgs e)
-        => AppSettings.ApplyPatchSignOff = SignOff.IsChecked == true;
+        => AppSettings.ApplyPatchSignOff.Value = SignOff.IsChecked == true;
 }

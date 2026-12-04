@@ -316,25 +316,14 @@ public partial class EditNetSpell : GitModuleControl
     {
         get
         {
-            string? configuredDirectory;
-            if (OperatingSystem.IsWindows())
-            {
-                configuredDirectory = AppSettings.GetDictionaryDir();
-            }
-            else
-            {
-                // The shared resource lookup asserts a Windows executable name in Debug.
-                string? installDirectory = AppSettings.IsPortable() ? null : AppSettings.GetString("InstallDir", null);
-                configuredDirectory = string.IsNullOrEmpty(installDirectory) ? null : Path.Join(installDirectory, "Dictionaries");
-            }
-
-            if (configuredDirectory is not null && Directory.Exists(configuredDirectory))
+            string configuredDirectory = AppSettings.GetDictionaryDir();
+            if (Directory.Exists(configuredDirectory))
             {
                 return configuredDirectory;
             }
 
-            // Cross-platform test and app-host layouts deploy dictionaries beside the entry assembly.
-            return Path.Combine(Path.TrimEndingDirectorySeparator(AppContext.BaseDirectory), "Dictionaries");
+            // Use the bundled copy when the configured installation has no dictionary directory.
+            return Path.Join(WinFormsShims.Application.StartupPath, "Dictionaries");
         }
     }
 
@@ -615,7 +604,7 @@ public partial class EditNetSpell : GitModuleControl
         };
         mi.Click += (_, _) =>
         {
-            AppSettings.ProvideAutocompletion = !AppSettings.ProvideAutocompletion;
+            AppSettings.ProvideAutocompletion.Value = !AppSettings.ProvideAutocompletion;
             ToggleAutoCompletion();
         };
         _spellCheckContextMenuItems.Add(mi);
@@ -649,7 +638,7 @@ public partial class EditNetSpell : GitModuleControl
 
     private void MarkIllFormedLinesInCommitMsgClick(object? sender, EventArgs e)
     {
-        AppSettings.MarkIllFormedLinesInCommitMsg = !AppSettings.MarkIllFormedLinesInCommitMsg;
+        AppSettings.MarkIllFormedLinesInCommitMsg.Value = !AppSettings.MarkIllFormedLinesInCommitMsg;
         CheckSpelling();
     }
 
@@ -1005,6 +994,8 @@ public partial class EditNetSpell : GitModuleControl
 
     public void RefreshAutoCompleteWords()
     {
+        // The native suggestion list remains visible until the owner dismisses it.
+        CloseAutoComplete();
         if (AppSettings.ProvideAutocompletion)
         {
             InitializeAutoCompleteWordsTask();
@@ -1209,6 +1200,9 @@ public partial class EditNetSpell : GitModuleControl
         _autoCompleteCancellationTokenSource.Cancel();
         AutoCompleteToolTipTimer.Stop();
         AutoCompleteTimer.Stop();
+
+        // Avalonia's attached tooltip does not hide when its timer stops.
+        ToolTip.SetIsOpen(TextBox, false);
     }
 
     private void ReplaceText(int start, int length, string replacement)

@@ -20,13 +20,13 @@ public sealed class BrowseStatusTests
     public void SetUp()
     {
         _showAheadBehindData = AppSettings.ShowAheadBehindData;
-        AppSettings.ShowAheadBehindData = true;
+        AppSettings.ShowAheadBehindData.Value = true;
     }
 
     [TearDown]
     public void TearDown()
     {
-        AppSettings.ShowAheadBehindData = _showAheadBehindData;
+        AppSettings.ShowAheadBehindData.Value = _showAheadBehindData;
     }
 
     [AvaloniaTest]
@@ -61,6 +61,11 @@ public sealed class BrowseStatusTests
         ToolTip.GetTip(button)?.ToString().Should().Contain("3 new commit(s) will be pushed")
             .And.Contain("2 commit(s) should be integrated")
             .And.Contain("Ctrl+Up");
+
+        button.ResetBeforeUpdate();
+
+        button.GetTestAccessor().GetButtonText().Should().BeEmpty();
+        ToolTip.GetTip(button)?.ToString().Should().Be("Push");
 
         button.DisplayAheadBehindInformation(aheadBehindData: null, branchName, shortcut: string.Empty);
 

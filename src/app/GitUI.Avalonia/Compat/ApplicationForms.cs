@@ -3,11 +3,12 @@ using System.Runtime.InteropServices;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Controls.Primitives;
 
 namespace GitUI.Compat;
 
-// Framework constraint: WinForms Form.Handle and Form.ActiveForm have no direct Avalonia equivalents.
-internal static class ApplicationForms
+/// <summary>Resolves the owning windows and handles for WinForms-shaped application operations.</summary>
+public static class ApplicationForms
 {
     // parity-scaffolding: substitutes only native window handles in a headless host.
     private static Func<TopLevel, nint>? _handleForTesting;
@@ -16,7 +17,28 @@ internal static class ApplicationForms
     private static Func<nint>? _activeWindowForTesting;
 
     private static readonly ConditionalWeakTable<TopLevel, StrongBox<nint>> StandInHandles = new();
+    private static readonly List<Window> OpenWindows = [];
     private static long _lastStandInHandle;
+
+    static ApplicationForms()
+    {
+        Window.WindowOpenedEvent.AddClassHandler<Window>((window, _) =>
+        {
+            if (!OpenWindows.Contains(window))
+            {
+                OpenWindows.Add(window);
+            }
+        });
+        Window.WindowClosedEvent.AddClassHandler<Window>((window, _) =>
+        {
+            OpenWindows.Remove(window);
+        });
+    }
+
+    // Register before any windows are shown, including in a host without a desktop lifetime.
+    internal static void TrackWindows()
+    {
+    }
 
     /// <summary>
     /// Gets the application's window that is currently active, like WinForms <c>Form.ActiveForm</c>.
@@ -51,6 +73,18 @@ internal static class ApplicationForms
     internal static Window? FindWindow(nint windowHandle)
         => windowHandle == 0 ? null : GetWindows().FirstOrDefault(window => GetHandle(window) == windowHandle);
 
+    /// <summary>Finds the top level that owns the visual, including visuals inside native popups.</summary>
+    public static TopLevel? FindTopLevel(Visual? visual)
+    {
+        TopLevel? topLevel = TopLevel.GetTopLevel(visual);
+        while (topLevel is PopupRoot popup)
+        {
+            topLevel = popup.ParentTopLevel;
+        }
+
+        return topLevel;
+    }
+
     /// <summary>
     /// Gets the native window handle, like WinForms <c>Form.Handle</c>. A WinForms form always has a
     /// handle, so where the platform gives windows none (Wayland, the headless host) each window gets a
@@ -68,16 +102,10 @@ internal static class ApplicationForms
             : StandInHandles.GetValue(window, static _ => new StrongBox<nint>((nint)Interlocked.Decrement(ref _lastStandInHandle))).Value;
     }
 
-    private static IEnumerable<Window> GetWindows()
-    {
-        IEnumerable<Window> windows = WindowsCloseRequests.GetOpenForms();
-        if (Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
-        {
-            windows = desktop.Windows.Concat(windows).Distinct();
-        }
-
-        return windows;
-    }
+    internal static IEnumerable<Window> GetWindows()
+        => Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop
+            ? desktop.Windows.Concat(OpenWindows).Distinct()
+            : OpenWindows;
 
     [DllImport("user32.dll", ExactSpelling = true)]
     private static extern nint GetActiveWindow();

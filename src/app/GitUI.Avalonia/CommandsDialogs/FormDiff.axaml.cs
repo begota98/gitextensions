@@ -21,7 +21,7 @@ public partial class FormDiff : GitModuleForm
     private string? _secondCommitDisplayStr;
     private GitRevision? _firstRevision;
     private GitRevision? _secondRevision;
-    private readonly GitRevision? _mergeBase;
+    private GitRevision? _mergeBase;
     private Lazy<ObjectId> _currentHead = null!;
 
     private readonly IGitRevisionTester _revisionTester = null!;
@@ -30,6 +30,9 @@ public partial class FormDiff : GitModuleForm
     private readonly IFindFilePredicateProvider _findFilePredicateProvider = null!;
     private readonly CancellationTokenSequence _populateDiffFilesSequence = new();
     private readonly CancellationTokenSequence _viewChangesSequence = new();
+
+    // The native lists and file viewer can still have Git work when their window is closed.
+    private readonly TaskManager _comparisonOperations = DesignTimeTaskManager.Create();
 
     private readonly ToolTip _toolTipControl = new();
 
@@ -61,24 +64,10 @@ public partial class FormDiff : GitModuleForm
         _firstRevision = new GitRevision(firstId);
         _secondRevision = new GitRevision(secondId);
 
-        // _mergeBase is not changed if first/second is changed
-        // similar, _currentHead is not updated if changed in Browse
+        // _mergeBase is updated if first/second is changed
+        // _currentHead is not updated if changed in Browse
         _currentHead = new(() => Module.GetCurrentCheckout());
-        ObjectId firstMergeId = firstId.IsArtificial ? _currentHead.Value : firstId;
-        ObjectId secondMergeId = secondId.IsArtificial ? _currentHead.Value : secondId;
-        if (firstMergeId.IsZero || secondMergeId.IsZero || firstMergeId == secondMergeId)
-        {
-            _mergeBase = null;
-        }
-        else
-        {
-            ObjectId mergeBase = Module.GetMergeBase(firstMergeId, secondMergeId);
-            _mergeBase = mergeBase.IsZero ? null : new GitRevision(mergeBase);
-        }
-
-        ckCompareToMergeBase.Content = AvaloniaTranslationUtils.ToAvaloniaMnemonics(
-            $"{_ckCompareToMergeBase} ({_mergeBase?.ObjectId.ToShortString()})");
-        ckCompareToMergeBase.IsEnabled = _mergeBase is not null;
+        UpdateMergeBase(firstId, secondId);
 
         _fullPathResolver = new FullPathResolver(() => Module.WorkingDir);
         _findFilePredicateProvider = new FindFilePredicateProvider();
@@ -102,6 +91,11 @@ public partial class FormDiff : GitModuleForm
 
     private void PopulateDiffFiles()
     {
+        if (HasClosed)
+        {
+            return;
+        }
+
         // Avalonia Label exposes its text through Content instead of WinForms Label.Text.
         lblFirstCommit.Content = _firstCommitDisplayStr;
         lblSecondCommit.Content = _secondCommitDisplayStr;
@@ -126,13 +120,23 @@ public partial class FormDiff : GitModuleForm
             revisions = [_secondRevision, _firstRevision];
         }
 
-        DiffFiles.InvokeAndForget(() => DiffFiles.SetDiffsAsync(revisions, _currentHead.Value, _populateDiffFilesSequence.Next()));
+        _viewChangesSequence.CancelCurrent();
+
+        // Start on the owner dispatcher before tracking the asynchronous Git work.
+        Task populate = DiffFiles.SetDiffsAsync(revisions, _currentHead.Value, _populateDiffFilesSequence.Next());
+        _comparisonOperations.FileAndForget(populate);
     }
 
     private void ShowSelectedFileDiff()
     {
-        _ = DiffText.ViewChangesAsync(DiffFiles.SelectedFileStatusItem,
+        if (HasClosed)
+        {
+            return;
+        }
+
+        Task view = DiffText.ViewChangesAsync(DiffFiles.SelectedFileStatusItem,
             cancellationToken: _viewChangesSequence.Next());
+        _comparisonOperations.FileAndForget(view);
     }
 
     private void btnSwap_Click(object sender, EventArgs e)
@@ -205,22 +209,60 @@ public partial class FormDiff : GitModuleForm
         using FormCompareToBranch form = new(UICommands, preSelectCommit.ObjectId);
         if (form.ShowDialog(this) == DialogResult.OK)
         {
+            ObjectId objectId = form.BranchCommit;
+            if (objectId.IsZero)
+            {
+                MessageBoxes.CannotFindGitRevision(this);
+                return;
+            }
+
             displayStr = form.BranchName;
-            ObjectId objectId = Module.RevParse(form.BranchName!);
-            revision = objectId.IsZero ? null : new GitRevision(objectId);
-            PopulateDiffFiles();
+            revision = new GitRevision(objectId);
+            RefreshComparison();
         }
     }
 
     private void PickAnotherCommit(GitRevision preSelect, ref string? displayStr, ref GitRevision? revision)
     {
         using FormChooseCommit form = new(UICommands, preselectCommit: preSelect.Guid, showArtificial: true);
-        if (form.ShowDialog(this) == DialogResult.OK)
+        if (form.ShowDialog(this) == DialogResult.OK && form.SelectedRevision is GitRevision selected)
         {
-            revision = form.SelectedRevision;
-            displayStr = form.SelectedRevision?.Subject;
-            PopulateDiffFiles();
+            revision = selected;
+            displayStr = selected.Subject;
+            RefreshComparison();
         }
+    }
+
+    private void RefreshComparison()
+    {
+        UpdateMergeBase(_firstRevision?.ObjectId ?? default, _secondRevision?.ObjectId ?? default);
+        if (_mergeBase is null && ckCompareToMergeBase.IsChecked == true)
+        {
+            // The native checked-change handler now refreshes the ordinary comparison.
+            ckCompareToMergeBase.IsChecked = false;
+            return;
+        }
+
+        PopulateDiffFiles();
+    }
+
+    private void UpdateMergeBase(ObjectId firstId, ObjectId secondId)
+    {
+        ObjectId firstMergeId = firstId.IsArtificial ? _currentHead.Value : firstId;
+        ObjectId secondMergeId = secondId.IsArtificial ? _currentHead.Value : secondId;
+        if (firstMergeId.IsZero || secondMergeId.IsZero || firstMergeId == secondMergeId)
+        {
+            _mergeBase = null;
+        }
+        else
+        {
+            ObjectId mergeBase = Module.GetMergeBase(firstMergeId, secondMergeId);
+            _mergeBase = mergeBase.IsZero ? null : new GitRevision(mergeBase);
+        }
+
+        ckCompareToMergeBase.Content = AvaloniaTranslationUtils.ToAvaloniaMnemonics(
+            $"{_ckCompareToMergeBase} ({_mergeBase?.ObjectId.ToShortString()})");
+        ckCompareToMergeBase.IsEnabled = _mergeBase is not null;
     }
 
     // parity-scaffolding: Avalonia's view inventory and designer require a parameterless constructor.
@@ -236,6 +278,13 @@ public partial class FormDiff : GitModuleForm
     /// </summary>
     protected override void OnClosed(EventArgs e)
     {
+        _populateDiffFilesSequence.CancelCurrent();
+        _viewChangesSequence.CancelCurrent();
+        DispatcherPump.Wait(async () =>
+        {
+            await _comparisonOperations.JoinPendingOperationsAsync(CancellationToken.None);
+            return true;
+        });
         _populateDiffFilesSequence.Dispose();
         _viewChangesSequence.Dispose();
         base.OnClosed(e);

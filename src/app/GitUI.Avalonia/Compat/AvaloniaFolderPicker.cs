@@ -1,3 +1,4 @@
+using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Platform.Storage;
 using GitExtensions.Shims.WinForms;
@@ -12,28 +13,12 @@ public sealed class AvaloniaFolderPicker(IClassicDesktopStyleApplicationLifetime
 {
     public string? PickFolder(IWin32Window? owner, string? selectedPath)
     {
-        return DispatcherPump.Wait(PickAsync);
-
-        async Task<string?> PickAsync()
+        return DispatcherPump.Wait(() =>
         {
-            if (!await PortalPickerGuard.IsAvailableAsync())
-            {
-                return null;
-            }
-
-            if (desktop.MainWindow?.StorageProvider is not { } storageProvider)
-            {
-                return null;
-            }
-
-            FolderPickerOpenOptions options = new() { AllowMultiple = false };
-            if (selectedPath is not null)
-            {
-                options.SuggestedStartLocation = await storageProvider.TryGetFolderFromPathAsync(selectedPath);
-            }
-
-            IReadOnlyList<IStorageFolder> folders = await PortalPickerGuard.OpenFolderPickerAsync(storageProvider, options);
-            return folders.Count > 0 ? folders[0].TryGetLocalPath() : null;
-        }
+            Window? ownerWindow = ModalDialog.ResolveOwner(owner, desktop) ?? desktop.MainWindow;
+            return ownerWindow is null
+                ? Task.FromResult<string?>(null)
+                : NativePicker.PickPathAsync(ownerWindow, new FolderPickerOpenOptions(), selectedPath);
+        });
     }
 }

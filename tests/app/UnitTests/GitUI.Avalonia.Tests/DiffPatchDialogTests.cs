@@ -1,9 +1,11 @@
 using System.Reflection;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
 using Avalonia.Interactivity;
+using Avalonia.LogicalTree;
 using Avalonia.Media;
 using Avalonia.Styling;
 using Avalonia.Threading;
@@ -18,8 +20,11 @@ using GitExtensions.Extensibility.Translations;
 using GitExtUtils;
 using GitUI;
 using GitUI.CommandsDialogs;
+using GitUI.Compat;
 using GitUI.Editor;
 using GitUI.Editor.Diff;
+using GitUI.HelperDialogs;
+using GitUI.UserControls;
 using GitUIPluginInterfaces;
 using Microsoft.VisualStudio.Threading;
 using NSubstitute;
@@ -43,6 +48,45 @@ public sealed class DiffPatchDialogTests
         _messageBoxes = new StubMessageBoxHost();
         WinFormsShims.ShimHost.FolderPicker = _folderPicker;
         WinFormsShims.ShimHost.MessageBoxHost = _messageBoxes;
+    }
+
+    [AvaloniaTest]
+    [TestCase("accepted")]
+    [TestCase("blocked edit")]
+    [TestCase("closed")]
+    public void Apply_patch_folder_picker_should_block_directory_edits_and_cancel_when_closed(string change)
+    {
+        (IGitUICommands commands, IGitModule module) = CreateCommands();
+        module.GetRebaseDir().Returns(Path.Combine(module.WorkingDir, "rebase-apply") + Path.DirectorySeparatorChar);
+        string previousPath = Path.Combine(module.WorkingDir, "previous patch folder");
+        string selectedPath = Path.Combine(module.WorkingDir, "picked patch folder");
+        using FormApplyPatch form = new(commands);
+        form.SetPatchDir(previousPath);
+        TextBox directory = form.FindControl<TextBox>("PatchDir")!;
+        int requests = 0;
+        using IDisposable picker = DialogTestSupport.UseNativeFolderPicker(form, initialPath =>
+        {
+            requests++;
+            initialPath.Should().BeNull();
+            if (change == "blocked edit")
+            {
+                form.TypeText(directory, "blocked");
+                directory.Text.Should().Be(previousPath);
+            }
+            else if (change == "closed")
+            {
+                form.Close();
+            }
+
+            return selectedPath;
+        });
+
+        form.Show();
+        Dispatcher.UIThread.RunJobs();
+        form.ClickControl(form.FindControl<Button>("BrowseDir")!);
+
+        requests.Should().Be(1);
+        directory.Text.Should().Be(change == "closed" ? previousPath : selectedPath);
     }
 
     [AvaloniaTest]
@@ -338,11 +382,16 @@ public sealed class DiffPatchDialogTests
             Label currentBranch = form.FindControl<Label>("CurrentBranch")!;
             selectedBranch.Bounds.X.Should().Be(3);
             selectedBranch.Bounds.Y.Should().Be(0);
-            selectedBranch.Bounds.Width.Should().Be(120);
-            selectedBranch.Bounds.Height.Should().Be(15);
-            currentBranch.Bounds.X.Should().Be(129);
+            currentBranch.Bounds.X.Should().Be(selectedBranch.Bounds.Right + 6);
             currentBranch.Bounds.Y.Should().Be(0);
-            currentBranch.Bounds.Height.Should().Be(15);
+            double originalWidth = selectedBranch.Bounds.Width;
+            double originalHeight = selectedBranch.Bounds.Height;
+            selectedBranch.Content = "Current branch: releases/maintenance-and-security";
+            selectedBranch.FontSize += 3;
+            form.UpdateLayout();
+            selectedBranch.Bounds.Width.Should().BeGreaterThan(originalWidth);
+            selectedBranch.Bounds.Height.Should().BeGreaterThan(originalHeight);
+            currentBranch.Bounds.X.Should().Be(selectedBranch.Bounds.Right + 6);
             output.TabIndex.Should().Be(1);
             browse.TabIndex.Should().Be(2);
             revisions.TabIndex.Should().Be(1);
@@ -409,14 +458,134 @@ public sealed class DiffPatchDialogTests
         (IGitUICommands commands, IGitModule module) = CreateCommands();
         module.GetRefs(RefsFilter.Remotes).Returns([remoteBranch]);
         module.GetCurrentCheckout().Returns(currentCheckout);
-        module.GetCommitCountString(expectedCommit, "origin/main").Returns("1 ahead, 2 behind");
+        module.GetCommitCountString(expectedCommit, "refs/remotes/origin/main").Returns("1 ahead, 2 behind");
         FormCompareToBranch form = new(commands, useCurrentCheckout ? default : selectedCommit);
         WorkflowViewTestSupport.CompareAccessor accessor = form.GetTestAccessor();
 
         accessor.BranchSelector.GetTestAccessor().Branches.SelectedItem = "origin/main";
         await WaitUntilAsync(() => accessor.BranchSelector.GetTestAccessor().Changes.Text == "1 ahead, 2 behind");
 
-        module.Received(1).GetCommitCountString(expectedCommit, "origin/main");
+        module.Received(1).GetCommitCountString(expectedCommit, "refs/remotes/origin/main");
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task Compare_to_branch_should_ignore_a_commit_count_for_an_older_selection(bool switchToLocalBranches)
+    {
+        ObjectId selectedCommit = ObjectId.Parse("2222222222222222222222222222222222222222");
+        IGitRef slowBranch = Substitute.For<IGitRef>();
+        slowBranch.Name.Returns("origin/slow");
+        IGitRef latestBranch = Substitute.For<IGitRef>();
+        latestBranch.Name.Returns("origin/latest");
+        (IGitUICommands commands, IGitModule module) = CreateCommands();
+        module.GetRefs(RefsFilter.Remotes).Returns([slowBranch, latestBranch]);
+        module.GetRefs(RefsFilter.Heads).Returns([]);
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
+        using ManualResetEventSlim releaseSlow = new();
+        TaskCompletionSource<bool> slowStarted = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource slowReplied = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        module.GetCommitCountString(selectedCommit, "refs/remotes/origin/slow").Returns(_ =>
+        {
+            bool isOnUiThread = Dispatcher.UIThread.CheckAccess();
+            slowStarted.TrySetResult(isOnUiThread);
+            if (!isOnUiThread)
+            {
+                releaseSlow.Wait(deadline.Token);
+            }
+
+            slowReplied.TrySetResult();
+            return "old count";
+        });
+        module.GetCommitCountString(selectedCommit, "refs/remotes/origin/latest").Returns("new count");
+
+        using FormCompareToBranch form = new(commands, selectedCommit);
+        WorkflowViewTestSupport.CompareAccessor accessor = form.GetTestAccessor();
+        SmallControlTestSupport.BranchSelectorAccessor selector = accessor.BranchSelector.GetTestAccessor();
+        try
+        {
+            form.Show();
+            selector.Branches.SelectedItem = "origin/slow";
+            (await slowStarted.Task.WaitAsync(deadline.Token)).Should().BeFalse("Git should count revisions without blocking branch selection");
+            if (switchToLocalBranches)
+            {
+                accessor.BranchSelector.FindControl<RadioButton>("LocalBranch")!.IsChecked = true;
+                selector.Branches.Items.Should().BeEmpty();
+                selector.Changes.Text.Should().BeEmpty();
+            }
+            else
+            {
+                selector.Branches.SelectedItem = "origin/latest";
+                await WaitUntilAsync(() => selector.Changes.Text == "new count");
+            }
+
+            releaseSlow.Set();
+            await slowReplied.Task.WaitAsync(deadline.Token);
+            await ThreadHelper.JoinPendingOperationsAsync(deadline.Token).WaitAsync(deadline.Token);
+
+            selector.Changes.Text.Should().Be(switchToLocalBranches ? string.Empty : "new count");
+        }
+        finally
+        {
+            releaseSlow.Set();
+            await ThreadHelper.JoinPendingOperationsAsync(deadline.Token);
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase("repository")]
+    [TestCase("comparison")]
+    [TestCase("closed")]
+    public async Task Compare_to_branch_should_ignore_counts_for_an_obsolete_owner_or_revision(string change)
+    {
+        ObjectId selection = ObjectId.Parse("2222222222222222222222222222222222222222");
+        ObjectId replacement = ObjectId.Parse("3333333333333333333333333333333333333333");
+        IGitRef branch = Substitute.For<IGitRef>();
+        branch.Name.Returns("origin/unchanged");
+        (IGitUICommands commands, IGitModule module) = CreateCommands();
+        module.GetRefs(RefsFilter.Remotes).Returns([branch]);
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
+        using ManualResetEventSlim release = new();
+        TaskCompletionSource started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        module.GetCommitCountString(selection, "refs/remotes/origin/unchanged").Returns(_ =>
+        {
+            started.TrySetResult();
+            release.Wait(deadline.Token);
+            return "obsolete count";
+        });
+        using FormCompareToBranch form = new(commands, selection);
+        BranchSelector branchSelector = form.GetTestAccessor().BranchSelector;
+        SmallControlTestSupport.BranchSelectorAccessor controls = branchSelector.GetTestAccessor();
+        form.Show();
+        try
+        {
+            controls.Branches.SelectedItem = "origin/unchanged";
+            await started.Task.WaitAsync(deadline.Token);
+            switch (change)
+            {
+                case "repository":
+                    commands.Module.Returns(Substitute.For<IGitModule>());
+                    break;
+                case "comparison":
+                    branchSelector.CommitToCompare = replacement;
+                    break;
+                case "closed":
+                    form.Close();
+                    break;
+            }
+
+            release.Set();
+            await ThreadHelper.JoinPendingOperationsAsync(deadline.Token).WaitAsync(deadline.Token);
+
+            controls.Changes.Text.Should().BeEmpty();
+        }
+        finally
+        {
+            release.Set();
+            await ThreadHelper.JoinPendingOperationsAsync(deadline.Token);
+            form.Close();
+        }
     }
 
     [AvaloniaTest]
@@ -473,6 +642,11 @@ public sealed class DiffPatchDialogTests
         FormDiff form = new(commands, parent, head, "HEAD~1", "HEAD");
         WorkflowViewTestSupport.DiffAccessor accessor = form.GetDiffTestAccessor();
 
+        using FormDiff designer = new();
+        ITranslation translation = Substitute.For<ITranslation>();
+        designer.AddTranslationItems(translation);
+        translation.Received(1).AddTranslationItem(nameof(FormDiff), "_ckCompareToMergeBase", "Text", "Compare to merge &base");
+        translation.DidNotReceive().AddTranslationItem(nameof(FormDiff), "ckCompareToMergeBase", "Text", Arg.Any<string>());
         accessor.CompareToMergeBase.IsEnabled.Should().BeTrue();
         accessor.CompareToMergeBase.Content.Should().Be($"Compare to merge _base ({parent.ToShortString()})");
         Avalonia.Controls.ToolTip.GetTip(form.FindControl<Button>("btnAnotherFirstBranch")!).Should().Be("Select another branch");
@@ -545,6 +719,88 @@ public sealed class DiffPatchDialogTests
         accessor.FirstCommit.Content.Should().Be("HEAD");
         accessor.SecondCommit.Content.Should().Be("HEAD~1");
         module.Received(1).OpenWithDifftoolDirDiff(head.ToString(), parent.ToString(), customTool: null);
+    }
+
+    [AvaloniaTest]
+    [TestCase(true, "accepted")]
+    [TestCase(false, "accepted")]
+    [TestCase(true, "blocked swap")]
+    [TestCase(false, "blocked swap")]
+    [TestCase(true, "closed")]
+    [TestCase(false, "closed")]
+    public void Diff_should_block_swapping_sides_while_choosing_a_revision(bool chooseBranch, string change)
+    {
+        using GitModuleTestHelper repository = new(nameof(DiffPatchDialogTests));
+        GitModule module = repository.Module;
+        module.GitExecutable.RunCommand("commit --allow-empty --quiet -m first").Should().BeTrue();
+        ObjectId first = module.GetCurrentCheckout();
+        module.GitExecutable.RunCommand("commit --allow-empty --quiet -m second").Should().BeTrue();
+        ObjectId second = module.GetCurrentCheckout();
+        module.GitExecutable.RunCommand("branch picker-result").Should().BeTrue();
+        (IGitUICommands commands, _) = CreateCommands();
+        commands.Module.Returns(module);
+        using FormDiff form = new(commands, first, second, "BASE", "Compare");
+        Exception? pickerFailure = null;
+        int accepted = 0;
+        using IDisposable branchPicker = Window.WindowOpenedEvent.AddClassHandler<FormCompareToBranch>((dialog, _) =>
+            Dispatcher.UIThread.Post(() =>
+            {
+                WorkflowViewTestSupport.CompareAccessor picker = dialog.GetTestAccessor();
+                picker.BranchSelector.GetTestAccessor().Branches.Text = "picker-result";
+                Accept(() => picker.Compare.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)));
+            }));
+        using IDisposable commitPicker = Window.WindowOpenedEvent.AddClassHandler<FormChooseCommit>((dialog, _) =>
+            dialog.InvokeAndForget(async () =>
+            {
+                try
+                {
+                    await WaitUntilAsync(() => dialog.SelectedRevision?.ObjectId == first);
+                    Accept(() => dialog.FindControl<Button>("btnOK")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent)));
+                }
+                catch (Exception ex)
+                {
+                    pickerFailure = ex;
+                    dialog.Close();
+                }
+            }));
+
+        form.Show();
+        try
+        {
+            Button button = form.FindControl<Button>(chooseBranch ? "btnAnotherFirstBranch" : "btnAnotherFirstCommit")!;
+            button.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            pickerFailure.Should().BeNull();
+            bool chose = change != "closed";
+            accepted.Should().Be(chose ? 1 : 0);
+            form.GetTestAccessor().FirstId.Should().Be(chose && chooseBranch ? second : first);
+            form.GetTestAccessor().SecondId.Should().Be(second);
+            if (chose)
+            {
+                form.FindControl<Label>("lblFirstCommit")!.Content.Should().Be(chooseBranch ? "picker-result" : "first");
+            }
+        }
+        finally
+        {
+            form.Close();
+        }
+
+        void Accept(Action click)
+        {
+            if (change == "closed")
+            {
+                form.Close();
+                return;
+            }
+
+            if (change == "blocked swap")
+            {
+                form.ClickControl(form.FindControl<Button>("btnSwap")!);
+            }
+
+            accepted++;
+            click();
+        }
     }
 
     [AvaloniaTest]
@@ -678,6 +934,48 @@ public sealed class DiffPatchDialogTests
         accessor.Browse.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         accessor.OutputPath.Text.Should().Be(Path.GetTempPath());
         _folderPicker.Owners.Should().OnlyContain(owner => ReferenceEquals(owner, form));
+    }
+
+    [AvaloniaTest]
+    [TestCase("blocked edit")]
+    [TestCase("closed")]
+    public void Format_patch_picker_should_block_output_edits_and_cancel_when_closed(string change)
+    {
+        using AppSettingsTestScope settings = new();
+        using GitModuleTestHelper repository = new(nameof(DiffPatchDialogTests));
+        (IGitUICommands commands, _) = CreateCommands();
+        commands.Module.Returns(repository.Module);
+        string previousPath = Directory.CreateDirectory(Path.Combine(repository.TemporaryPath, "previous")).FullName;
+        string selectedPath = Directory.CreateDirectory(Path.Combine(repository.TemporaryPath, "late reply")).FullName;
+        using FormFormatPatch form = new(commands);
+        DialogTestSupport.FormatPatchAccessor accessor = form.GetTestAccessor();
+        int requests = 0;
+        using IDisposable picker = DialogTestSupport.UseNativeFolderPicker(form, initialPath =>
+        {
+            requests++;
+            initialPath.Should().BeNull();
+            if (change == "blocked edit")
+            {
+                form.TypeText(accessor.OutputPath, "blocked");
+                accessor.OutputPath.Text.Should().Be(previousPath);
+            }
+            else
+            {
+                form.Close();
+            }
+
+            return selectedPath;
+        });
+        form.Show();
+        accessor.OutputPath.Text = previousPath;
+        Dispatcher.UIThread.RunJobs();
+        form.ClickControl(accessor.Browse);
+        Dispatcher.UIThread.RunJobs();
+
+        requests.Should().Be(1);
+        string expected = change == "closed" ? previousPath : selectedPath;
+        accessor.OutputPath.Text.Should().Be(expected);
+        AppSettings.LastFormatPatchDir.Value.Should().Be(expected);
     }
 
     [AvaloniaTest]
@@ -815,9 +1113,38 @@ public sealed class DiffPatchDialogTests
                 _messageBoxes.Requests.Clear();
             }
 
-            accessor.FormatPatch.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            string? result = null;
+            int prompts = 0;
+            using IDisposable prompt = DialogTestSupport.OnMessageBoxOpened(dialog =>
+            {
+                try
+                {
+                    if (++prompts == 1)
+                    {
+                        result = dialog.GetLogicalDescendants().OfType<SelectableTextBlock>().Single().Text;
+                        form.TypeText(accessor.OutputPath, "blocked");
+                        accessor.OutputPath.Text.Should().Be(outputPath);
+                        form.ClickControl(accessor.FormatPatch);
+                    }
+                }
+                finally
+                {
+                    dialog.ClickControl(dialog.GetLogicalDescendants().OfType<Button>().Single());
+                }
+            });
+            WinFormsShims.ShimHost.MessageBoxHost = new AvaloniaMessageBoxHost(Substitute.For<IClassicDesktopStyleApplicationLifetime>());
+            try
+            {
+                accessor.FormatPatch.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            }
+            finally
+            {
+                WinFormsShims.ShimHost.MessageBoxHost = _messageBoxes;
+            }
 
-            string[] reportedPaths = _messageBoxes.Messages.Single().Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
+            prompts.Should().Be(1);
+            result.Should().NotBeNull();
+            string[] reportedPaths = result!.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries);
             reportedPaths.Should().HaveCount(3);
             reportedPaths.Select(Path.GetFullPath).Should().Equal(
                 Path.Combine(outputPath, "0001-first.patch"),

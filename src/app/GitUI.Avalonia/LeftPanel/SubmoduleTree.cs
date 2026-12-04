@@ -5,6 +5,7 @@ using GitCommands.Submodules;
 using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
 using GitExtUtils;
+using GitUI.Compat;
 using TreeNode = Avalonia.Controls.TreeViewItem;
 
 namespace GitUI.LeftPanel;
@@ -14,9 +15,6 @@ internal sealed class SubmoduleTree : Tree
     private ISubmoduleStatusProvider? _submoduleStatusProvider;
     private SubmoduleStatusEventArgs? _currentSubmoduleInfo;
     private Nodes? _currentNodes;
-    private readonly StringComparer _pathComparer = OperatingSystem.IsWindows()
-        ? StringComparer.OrdinalIgnoreCase
-        : StringComparer.Ordinal;
 
     public SubmoduleTree(TreeNode treeNode, IGitUICommandsSource commandsSource)
         : base(treeNode, commandsSource)
@@ -34,7 +32,7 @@ internal sealed class SubmoduleTree : Tree
 
     private void Provider_StatusUpdated(object? sender, SubmoduleStatusEventArgs e)
     {
-        if (e.Token.IsCancellationRequested)
+        if (e.Token.IsCancellationRequested || !IsForCurrentModule(e.Info, Module))
         {
             return;
         }
@@ -59,7 +57,8 @@ internal sealed class SubmoduleTree : Tree
 
     private void OnStatusUpdated(SubmoduleStatusEventArgs e)
     {
-        if (e.Token.IsCancellationRequested || !ReferenceEquals(_currentSubmoduleInfo, e) || !IsAttached || !IsEnabled)
+        if (e.Token.IsCancellationRequested || !ReferenceEquals(_currentSubmoduleInfo, e) || !IsAttached || !IsEnabled
+            || !IsForCurrentModule(e.Info, Module))
         {
             return;
         }
@@ -83,6 +82,13 @@ internal sealed class SubmoduleTree : Tree
 
         Interlocked.CompareExchange(ref _currentSubmoduleInfo, null, e);
     }
+
+    // The native toolbar and repository tree consume results published outside the dispatcher.
+    internal static bool IsForCurrentModule(SubmoduleInfoResult info, IGitModule module)
+        => info.Module is null || string.Equals(
+            Path.TrimEndingDirectorySeparator(info.Module.WorkingDir),
+            Path.TrimEndingDirectorySeparator(module.WorkingDir),
+            FileSystemPath.Comparison);
 
     public void Load(SubmoduleInfoResult result)
         => OwnerControl.UpdateNodes(() =>
@@ -207,7 +213,7 @@ internal sealed class SubmoduleTree : Tree
         }
 
         // Sort descending so we find the nearest outer folder first
-        modulePaths = [.. modulePaths.OrderByDescending(path => path, _pathComparer)];
+        modulePaths = [.. modulePaths.OrderByDescending(path => path, FileSystemPath.Comparer)];
 
         foreach (SubmoduleInfo submoduleInfo in result.AllSubmodules)
         {
@@ -234,7 +240,7 @@ internal sealed class SubmoduleTree : Tree
         return;
 
         string? GetSubmoduleSuperPath(string submodulePath) =>
-            modulePaths.Find(path => !_pathComparer.Equals(submodulePath, path) && IsChildPath(path, submodulePath));
+            modulePaths.Find(path => !FileSystemPath.Comparer.Equals(submodulePath, path) && IsChildPath(path, submodulePath));
     }
 
     private static string GetNodeRelativePath(IGitModule topModule, SubmoduleNode node)
@@ -279,7 +285,7 @@ internal sealed class SubmoduleTree : Tree
         IGitModule topModule = threadModule.GetTopModule();
 
         // Build a mapping of top-module-relative path to node
-        Dictionary<string, Node> pathToNodes = new(_pathComparer);
+        Dictionary<string, Node> pathToNodes = new(FileSystemPath.Comparer);
 
         // Add existing SubmoduleNodes
         foreach (SubmoduleNode node in submoduleNodes)
@@ -390,7 +396,7 @@ internal sealed class SubmoduleTree : Tree
             return false;
         }
 
-        Dictionary<string, SubmoduleInfo> infos = info.AllSubmodules.ToDictionary(item => NormalizePath(item.Path), item => item, _pathComparer);
+        Dictionary<string, SubmoduleInfo> infos = info.AllSubmodules.ToDictionary(item => NormalizePath(item.Path), item => item, FileSystemPath.Comparer);
         infos[NormalizePath(info.TopProject.Path)] = info.TopProject;
         SubmoduleNode[] nodes = [.. _currentNodes.DepthEnumerator<SubmoduleNode>()];
         foreach (SubmoduleNode node in nodes)
@@ -423,13 +429,18 @@ internal sealed class SubmoduleTree : Tree
 
     public void ResetSubmodule(IWin32Window owner, SubmoduleNode node)
     {
+        // Native status updates can replace the node's information while the confirmation is open.
+        IGitUICommands commands = UICommands;
+        IGitModule ownerModule = commands.Module;
+        string path = node.Info.Path;
         CommandsDialogs.FormResetChanges.ActionEnum resetType = CommandsDialogs.FormResetChanges.ShowResetDialog(owner, true, true);
-        if (resetType == CommandsDialogs.FormResetChanges.ActionEnum.Cancel)
+        if (resetType == CommandsDialogs.FormResetChanges.ActionEnum.Cancel
+            || !ReferenceEquals(UICommands, commands) || !ReferenceEquals(Module, ownerModule))
         {
             return;
         }
 
-        GitModule module = new(UICommands.GetRequiredService<IGitExecutorProvider>(), node.Info.Path);
+        GitModule module = new(commands.GetRequiredService<IGitExecutorProvider>(), path);
         module.ResetAllChanges(clean: resetType == CommandsDialogs.FormResetChanges.ActionEnum.ResetAndDelete);
     }
 
@@ -447,7 +458,7 @@ internal sealed class SubmoduleTree : Tree
 
     private bool IsChildPath(string parent, string child)
     {
-        if (child.Length <= parent.Length || !child.StartsWith(parent, OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal))
+        if (child.Length <= parent.Length || !child.StartsWith(parent, FileSystemPath.Comparison))
         {
             return false;
         }

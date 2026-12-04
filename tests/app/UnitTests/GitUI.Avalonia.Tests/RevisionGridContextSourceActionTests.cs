@@ -7,6 +7,7 @@ using Avalonia.Headless.NUnit;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Media.Imaging;
+using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using CommonTestUtils;
@@ -243,7 +244,7 @@ public sealed class RevisionGridContextSourceActionTests
             fixture.Module.GetCustomDiffMergeTools(isDiff: true, Arg.Any<CancellationToken>()).Returns(
                 "'git difftool --tool=<tool>' may be set to one of the following:\n\t\tkdiff3\n\t\tmeld\n");
             await CustomDiffMergeToolCache.DiffToolCache.GetToolsAsync(fixture.Module, delay: 0, CancellationToken.None);
-            AppSettings.ShowAvailableDiffTools = true;
+            AppSettings.ShowAvailableDiffTools.Value = true;
             fixture.Grid.LoadCustomDifftools();
             using CancellationTokenSource cancellation = new(TimeSpan.FromSeconds(10));
             await ThreadHelper.JoinPendingOperationsAsync(cancellation.Token);
@@ -271,6 +272,106 @@ public sealed class RevisionGridContextSourceActionTests
             await CustomDiffMergeToolCache.DiffToolCache.ClearAsync();
             CachedTools.SetValue(CustomDiffMergeToolCache.DiffToolCache, previousTools);
         }
+    }
+
+    [AvaloniaTest]
+    [TestCase("checkout", false)]
+    [TestCase("checkout", true)]
+    [TestCase("checkout-remote", false)]
+    [TestCase("checkout-remote", true)]
+    [TestCase("push", false)]
+    [TestCase("push", true)]
+    [TestCase("merge-commit", false)]
+    [TestCase("merge-commit", true)]
+    [TestCase("rename", false)]
+    [TestCase("rename", true)]
+    [TestCase("delete", false)]
+    [TestCase("delete", true)]
+    [TestCase("delete-remote", false)]
+    [TestCase("delete-remote", true)]
+    [TestCase("delete-tag", false)]
+    [TestCase("delete-tag", true)]
+    [TestCase("select-single", false)]
+    [TestCase("select-single", true)]
+    public void Revision_ref_menu_should_keep_its_offered_actions_with_the_opening_repository(string action, bool switchRepository)
+    {
+        string refs = action switch
+        {
+            "merge-commit" => "none",
+            "select-single" => "local",
+            _ => "mixed",
+        };
+        using GridFixture fixture = new(bare: false, refs: refs);
+        fixture.OpenContextMenu();
+        (string parent, string? command, string target) = action switch
+        {
+            "checkout" => ("checkoutBranchToolStripMenuItem", nameof(IGitUICommands.StartCheckoutBranch), "other"),
+            "checkout-remote" => ("checkoutBranchToolStripMenuItem", nameof(IGitUICommands.StartCheckoutRemoteBranch), "origin/other"),
+            "push" => ("tsmiPushBranch", nameof(IGitUICommands.StartPushDialog), "other"),
+            "merge-commit" => ("mergeBranchToolStripMenuItem", nameof(IGitUICommands.StartMergeBranchDialog), fixture.Revisions[0].Guid),
+            "rename" => ("renameBranchToolStripMenuItem", nameof(IGitUICommands.StartRenameDialog), "other"),
+            "delete" => ("deleteBranchToolStripMenuItem", nameof(IGitUICommands.StartDeleteBranchDialog), "other"),
+            "delete-remote" => ("deleteBranchToolStripMenuItem", nameof(IGitUICommands.StartDeleteRemoteBranchDialog), "origin/other"),
+            "delete-tag" => ("deleteTagToolStripMenuItem", nameof(IGitUICommands.StartDeleteTagDialog), "release"),
+            _ => ("tsmiSelectInLeftPanel", null, "other"),
+        };
+        MenuItem menu = fixture.Item(parent);
+        MenuItem selected = command is null
+            ? menu
+            : menu.Items.OfType<MenuItem>().Single(item => item.Header?.ToString() == target);
+        if (switchRepository)
+        {
+            fixture.Commands.Module.Returns(Substitute.For<IGitModule>());
+        }
+
+        selected.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+
+        if (command is null)
+        {
+            fixture.SelectedRefs.Should().Equal(switchRepository ? [] : [target]);
+        }
+        else
+        {
+            var calls = fixture.Commands.ReceivedCalls().Where(call => call.GetMethodInfo().Name == command);
+            calls.Should().HaveCount(switchRepository ? 0 : 1);
+            if (!switchRepository)
+            {
+                calls.Single().GetArguments().Should().Contain(target);
+            }
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false, false)]
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public void Revision_rebase_confirmation_should_use_the_repository_that_offered_the_target(bool interactive, bool switchRepository)
+    {
+        using AppSettingsTestScope settings = new();
+        using TranslationTestScope translation = new("");
+        AppSettings.DontConfirmRebase.Value = false;
+        using GridFixture fixture = new(bare: false, refs: "local");
+        fixture.OpenContextMenu();
+        using UpstreamTaskDialogObserver confirmation = new(window =>
+        {
+            if (switchRepository)
+            {
+                fixture.Commands.Module.Returns(Substitute.For<IGitModule>());
+            }
+
+            UpstreamTaskDialogObserver.Click(window, "Yes");
+        });
+
+        string item = interactive ? "rebaseInteractivelyToolStripMenuItem" : "rebaseToolStripMenuItem";
+        fixture.Item(item).RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+
+        confirmation.Count.Should().Be(1);
+        confirmation.Failure.Should().BeNull();
+        fixture.Commands.Received(!interactive && !switchRepository ? 1 : 0)
+            .StartRebase(Arg.Any<WinFormsShims.IWin32Window?>(), "other");
+        fixture.Commands.Received(interactive && !switchRepository ? 1 : 0)
+            .StartInteractiveRebase(Arg.Any<WinFormsShims.IWin32Window?>(), "other");
     }
 
     [AvaloniaTest]
@@ -302,7 +403,7 @@ public sealed class RevisionGridContextSourceActionTests
             Environment.SetEnvironmentVariable(names[1], config);
             Environment.SetEnvironmentVariable(names[2], "1");
             PortableSequenceEditor.TestAccessor.IsMacOS = () => true;
-            AppSettings.CloseProcessDialog = true;
+            AppSettings.CloseProcessDialog.Value = true;
             using GitModuleTestHelper repository = new(nameof(RevisionGridContextSourceActionTests));
             repository.Module.SetSetting("commit.gpgsign", "false");
             repository.Module.SetSetting("core.editor", "true");
@@ -334,7 +435,7 @@ public sealed class RevisionGridContextSourceActionTests
         finally
         {
             PortableSequenceEditor.TestAccessor.IsMacOS = previousPlatform;
-            AppSettings.CloseProcessDialog = previousClose;
+            AppSettings.CloseProcessDialog.Value = previousClose;
             foreach ((string name, string? value) in previous)
             {
                 Environment.SetEnvironmentVariable(name, value);
@@ -362,6 +463,184 @@ public sealed class RevisionGridContextSourceActionTests
         openedWindows.Should().Be(0);
     }
 
+    [AvaloniaTest]
+    [TestCase("accept")]
+    [TestCase("cancel")]
+    [TestCase("repository")]
+    [TestCase("detach")]
+    public void Advanced_filter_should_apply_only_while_its_history_grid_owns_the_dialog(string outcome)
+    {
+        using GridFixture fixture = new(bare: false);
+        fixture.Grid.CurrentFilter.ByMessage = true;
+        fixture.Grid.CurrentFilter.Message = "original query";
+        int opened = 0;
+        using IDisposable observer = Window.WindowOpenedEvent.AddClassHandler<Window>((window, _) =>
+        {
+            if (window is not FormRevisionFilter dialog)
+            {
+                return;
+            }
+
+            opened++;
+            Dispatcher.UIThread.Post(() =>
+            {
+                try
+                {
+                    dialog.FindControl<TextBox>("Message")!.Text.Should().Be("original query");
+                    dialog.FindControl<TextBox>("Message")!.Text = "new query";
+                    if (outcome == "cancel")
+                    {
+                        return;
+                    }
+
+                    ChangeDialogOwner(fixture, outcome);
+                    dialog.FindControl<Button>("Ok")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                }
+                finally
+                {
+                    if (dialog.IsVisible)
+                    {
+                        dialog.Close();
+                    }
+                }
+            });
+        });
+
+        bool branchFilterEnabled = AppSettings.BranchFilterEnabled;
+        try
+        {
+            fixture.Grid.ShowRevisionFilterDialog();
+        }
+        finally
+        {
+            AppSettings.BranchFilterEnabled.Value = branchFilterEnabled;
+        }
+
+        opened.Should().Be(1);
+        fixture.Grid.CurrentFilter.Message.Should().Be(outcome == "accept" ? "new query" : "original query");
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Grid_stash_drop_should_keep_the_repository_that_offered_the_stash(bool switchRepository)
+    {
+        using AppSettingsTestScope settings = new();
+        using TranslationTestScope translation = new("");
+        AppSettings.DontConfirmStashDrop.Value = false;
+        using GridFixture fixture = new(bare: false, kind: "stash");
+        string selector = fixture.Revisions[0].ReflogSelector!;
+        ObjectId objectId = fixture.Revisions[0].ObjectId;
+        fixture.Module.RevParse(selector).Returns(objectId);
+        IGitModule otherModule = Substitute.For<IGitModule>();
+        otherModule.RevParse(selector).Returns(objectId);
+        using UpstreamTaskDialogObserver confirmation = new(window =>
+        {
+            if (switchRepository)
+            {
+                fixture.Commands.Module.Returns(otherModule);
+            }
+
+            UpstreamTaskDialogObserver.Click(window, "Yes");
+        });
+
+        fixture.OpenContextMenu();
+        fixture.Item("dropStashToolStripMenuItem").RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+
+        confirmation.Count.Should().Be(1);
+        confirmation.Failure.Should().BeNull();
+        fixture.Commands.Received(switchRepository ? 0 : 1).StashDrop(Arg.Any<WinFormsShims.IWin32Window?>(), selector);
+    }
+
+    [AvaloniaTest]
+    [TestCase(true, "accept")]
+    [TestCase(true, "repository")]
+    [TestCase(false, "accept")]
+    [TestCase(false, "detach")]
+    public void Quick_ref_actions_should_use_only_the_grid_that_offered_the_refs(bool rename, string outcome)
+    {
+        using GridFixture fixture = new(bare: false, refs: "topics");
+        int opened = 0;
+        using IDisposable observer = Window.WindowOpenedEvent.AddClassHandler<Window>((window, _) =>
+        {
+            if (window is not FormQuickGitRefSelector dialog)
+            {
+                return;
+            }
+
+            opened++;
+            Dispatcher.UIThread.Post(() =>
+            {
+                try
+                {
+                    ListBox refs = dialog.FindControl<ListBox>("lbxRefs")!;
+                    refs.SelectedItem = refs.Items.OfType<ListBoxItem>().Single(item => item.Tag is IGitRef gitRef && gitRef.Name == "topic-two");
+                    ChangeDialogOwner(fixture, outcome);
+                    dialog.FindControl<Button>("btnAction")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                }
+                finally
+                {
+                    if (dialog.IsVisible)
+                    {
+                        dialog.Close();
+                    }
+                }
+            });
+        });
+
+        RevisionGridControl.Command command = rename ? RevisionGridControl.Command.RenameRef : RevisionGridControl.Command.DeleteRef;
+        fixture.Grid.ExecuteCommand(command).Should().BeTrue();
+
+        opened.Should().Be(1);
+        fixture.Commands.Received(rename && outcome == "accept" ? 1 : 0)
+            .StartRenameDialog(Arg.Any<WinFormsShims.IWin32Window?>(), "topic-two");
+        fixture.Commands.Received(!rename && outcome == "accept" ? 1 : 0)
+            .StartDeleteBranchDialog(Arg.Any<WinFormsShims.IWin32Window?>(), "topic-two");
+    }
+
+    [AvaloniaTest]
+    [TestCase("accept")]
+    [TestCase("repository")]
+    [TestCase("detach")]
+    public void Dropped_patches_should_stop_when_the_first_dialog_loses_its_grid(string outcome)
+    {
+        using GridFixture fixture = new(bare: false);
+        string first = Path.Combine(Path.GetTempPath(), "first fix.patch");
+        string second = Path.Combine(Path.GetTempPath(), "second fix.PATCH");
+        using DataTransfer data = new();
+        foreach (string path in new[] { first, second })
+        {
+            IStorageFile file = Substitute.For<IStorageFile>();
+            file.Path.Returns(new Uri(path));
+            data.Add(DataTransferItem.CreateFile(file));
+        }
+
+        fixture.Commands.StartApplyPatchDialog(Arg.Any<WinFormsShims.IWin32Window?>(), first).Returns(_ =>
+        {
+            ChangeDialogOwner(fixture, outcome);
+            return true;
+        });
+
+        ListBox revisions = fixture.Grid._gridView;
+        revisions.RaiseEvent(new DragEventArgs(DragDrop.DropEvent, data, revisions, new Point(10, 10), KeyModifiers.None));
+
+        fixture.Commands.Received(1).StartApplyPatchDialog(Arg.Any<WinFormsShims.IWin32Window?>(), first);
+        fixture.Commands.Received(outcome == "accept" ? 1 : 0)
+            .StartApplyPatchDialog(Arg.Any<WinFormsShims.IWin32Window?>(), second);
+    }
+
+    private static void ChangeDialogOwner(GridFixture fixture, string outcome)
+    {
+        if (outcome == "repository")
+        {
+            fixture.Commands.Module.Returns(Substitute.For<IGitModule>());
+        }
+        else if (outcome == "detach")
+        {
+            fixture.Window.Content = null;
+        }
+    }
+
     private sealed class GridFixture : IDisposable
     {
         private readonly Dictionary<string, string?> _settings;
@@ -377,11 +656,11 @@ public sealed class RevisionGridContextSourceActionTests
                 "AlwaysShowAdvOpt",
             ];
             _settings = keys.ToDictionary(key => key, key => AppSettings.SettingsContainer.GetValue(key), StringComparer.Ordinal);
-            AppSettings.ShowAvailableDiffTools = false;
-            AppSettings.ShowAuthorAvatarColumn = false;
-            AppSettings.ShowRemoteBranches = true;
-            AppSettings.ShowTags = true;
-            AppSettings.AlwaysShowAdvOpt = false;
+            AppSettings.ShowAvailableDiffTools.Value = false;
+            AppSettings.ShowAuthorAvatarColumn.Value = false;
+            AppSettings.ShowRemoteBranches.Value = true;
+            AppSettings.ShowTags.Value = true;
+            AppSettings.AlwaysShowAdvOpt.Value = false;
             Module = module ?? Substitute.For<IGitModule>();
             if (module is null)
             {
@@ -421,6 +700,7 @@ public sealed class RevisionGridContextSourceActionTests
                 {
                     "current" => [Ref("refs/heads/current")],
                     "local" => [Ref("refs/heads/other")],
+                    "topics" => [Ref("refs/heads/topic-one"), Ref("refs/heads/topic-two")],
                     "remote" => [Ref("refs/remotes/origin/other")],
                     "tag" => [Ref("refs/tags/release")],
                     "mixed" => [Ref("refs/heads/current"), Ref("refs/heads/other"), Ref("refs/remotes/origin/other"), Ref("refs/tags/release")],

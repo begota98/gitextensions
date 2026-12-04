@@ -1,9 +1,11 @@
-﻿using Avalonia.Controls;
+using Avalonia.Controls;
 using GitCommands;
 using GitCommands.Git;
 using GitCommands.UserRepositoryHistory;
+using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
 using GitExtUtils;
+using GitUI.Compat;
 using ResourceManager;
 using WinFormsShims = GitExtensions.Shims.WinForms;
 
@@ -80,7 +82,7 @@ public sealed partial class FormInit : GitExtensionsDialog
 
     private void InitClick(object sender, EventArgs e)
     {
-        string directoryPath = _NO_TRANSLATE_Directory.SelectedItem as string ?? _NO_TRANSLATE_Directory.Text ?? string.Empty;
+        string directoryPath = (_NO_TRANSLATE_Directory.SelectedItem as string ?? _NO_TRANSLATE_Directory.Text ?? string.Empty).TrimStart();
 
         if (!IsRootedDirectoryPath(directoryPath))
         {
@@ -94,18 +96,41 @@ public sealed partial class FormInit : GitExtensionsDialog
             return;
         }
 
-        GitModule module = new(UICommands.GetRequiredService<IGitExecutorProvider>(), directoryPath);
-
-        if (!System.IO.Directory.Exists(module.WorkingDir))
+        GitModule module;
+        string output;
+        try
         {
-            System.IO.Directory.CreateDirectory(module.WorkingDir);
+            // Keep literal terminal spaces when the shared executor normalizes this directory as a URI.
+            string workingDirectory = Path.GetFullPath(directoryPath).EnsureTrailingPathSeparator();
+            module = new(UICommands.GetRequiredService<IGitExecutorProvider>(), workingDirectory);
+            if (!System.IO.Directory.Exists(module.WorkingDir))
+            {
+                System.IO.Directory.CreateDirectory(module.WorkingDir);
+            }
+
+            output = module.Init(Central.IsChecked == true, Central.IsChecked == true);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or ExternalOperationException)
+        {
+            // Keep the selected destination available when creating the folder or running Git fails.
+            MessageBoxes.Show(this, $"{directoryPath}{Environment.NewLine}{ex.Message}", _initMsgBoxCaption.Text, WinFormsShims.MessageBoxButtons.OK, WinFormsShims.MessageBoxIcon.Error);
+            if (IsVisible)
+            {
+                _NO_TRANSLATE_Directory.Focus();
+            }
+
+            return;
         }
 
-        MessageBoxes.Show(this, module.Init(Central.IsChecked == true, Central.IsChecked == true), _initMsgBoxCaption.Text, WinFormsShims.MessageBoxButtons.OK, WinFormsShims.MessageBoxIcon.Information);
+        MessageBoxes.Show(this, output, _initMsgBoxCaption.Text, WinFormsShims.MessageBoxButtons.OK, WinFormsShims.MessageBoxIcon.Information);
 
-        _gitModuleChanged?.Invoke(this, new GitModuleEventArgs(module));
+        // A completed initialization still enters history if its native window was dismissed.
+        if (IsVisible)
+        {
+            _gitModuleChanged?.Invoke(this, new GitModuleEventArgs(module));
+        }
 
-        ThreadHelper.JoinableTaskFactory.Run(() => RepositoryHistoryManager.Locals.AddAsMostRecentAsync(directoryPath));
+        ThreadHelper.JoinableTaskFactory.Run(() => LocalRepositoryHistory.Manager.AddAsMostRecentAsync(module.WorkingDir));
         Close();
     }
 
@@ -121,7 +146,8 @@ public sealed partial class FormInit : GitExtensionsDialog
             // this is going to throw if it's an invalid path (e.g. contains special chars)
             DirectoryInfo info = new(path);
 
-            return Path.IsPathRooted(path.Trim());
+            // A drive-relative Windows path has a root designator but depends on a current directory.
+            return Path.IsPathFullyQualified(path);
         }
         catch (Exception)
         {
@@ -139,6 +165,7 @@ public sealed partial class FormInit : GitExtensionsDialog
 
         if (userSelectedPath is not null)
         {
+            _NO_TRANSLATE_Directory.SelectedIndex = -1;
             _NO_TRANSLATE_Directory.Text = userSelectedPath;
         }
     }

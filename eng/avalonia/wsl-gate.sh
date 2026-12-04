@@ -17,6 +17,7 @@ Usage:
   eng/avalonia/wsl-gate.sh sync
   eng/avalonia/wsl-gate.sh build
   eng/avalonia/wsl-gate.sh test <dotnet-test-filter>
+  eng/avalonia/wsl-gate.sh test-project <project> [dotnet test arguments...]
   eng/avalonia/wsl-gate.sh gate <dotnet-test-filter>
   eng/avalonia/wsl-gate.sh runtime
   eng/avalonia/wsl-gate.sh flatpak
@@ -110,6 +111,14 @@ build_solution()
     dotnet build GitExtensions.Avalonia.slnx -m:1 --no-restore -v:minimal
 }
 
+run_in_test_temp()
+(
+    test_temp="$(mktemp -d "${TMPDIR:-/tmp}/ge-XXXXXXXX")"
+    trap 'rm -rf -- "$test_temp" || exit 1' EXIT
+    export TMPDIR="$test_temp"
+    "$@"
+)
+
 run_tests()
 {
     local filter=$1
@@ -121,7 +130,7 @@ run_tests()
     fi
 
     cd "$mirror_root"
-    dotnet test tests/app/UnitTests/GitUI.Avalonia.Tests/GitUI.Avalonia.Tests.csproj \
+    run_in_test_temp dotnet test tests/app/UnitTests/GitUI.Avalonia.Tests/GitUI.Avalonia.Tests.csproj \
         -p:BuildAvalonia=true \
         --filter "$filter" \
         -m:1 \
@@ -135,18 +144,27 @@ run_runtime_smokes()
 {
     mkdir -p "$evidence_root"
     cd "$mirror_root"
-    GITEXTENSIONS_CAPTURE_SCRIPT="$source_root/eng/avalonia/Capture-SmokeWindow.ps1" \
-        eng/avalonia/linux-runtime-smoke.sh wayland "$evidence_root/wayland"
-    GITEXTENSIONS_CAPTURE_SCRIPT="$source_root/eng/avalonia/Capture-SmokeWindow.ps1" \
-        eng/avalonia/linux-runtime-smoke.sh x11 "$evidence_root/x11"
+    for backend in wayland x11; do
+        if [[ -n "${GITEXTENSIONS_PRIVATE_XVFB:-}" ]]; then
+            bash eng/avalonia/with-private-x11.sh bash eng/avalonia/linux-runtime-smoke.sh "$backend" "$evidence_root/$backend"
+        else
+            GITEXTENSIONS_CAPTURE_SCRIPT="$source_root/eng/avalonia/Capture-SmokeWindow.ps1" \
+                eng/avalonia/linux-runtime-smoke.sh "$backend" "$evidence_root/$backend"
+        fi
+    done
 }
 
 run_flatpak_smoke()
 {
     mkdir -p "$evidence_root"
     cd "$mirror_root"
-    GITEXTENSIONS_CAPTURE_SCRIPT="$source_root/eng/avalonia/Capture-SmokeWindow.ps1" \
-        eng/avalonia/flatpak/build-and-smoke.sh "$evidence_root/flatpak"
+    if [[ -n "${GITEXTENSIONS_PRIVATE_XVFB:-}" ]]; then
+        FLATPAK_USER_DIR="${FLATPAK_USER_DIR:-${XDG_DATA_HOME:-$HOME/.local/share}/flatpak}" \
+            bash eng/avalonia/with-private-x11.sh --temporary-home bash eng/avalonia/flatpak/build-and-smoke.sh "$evidence_root/flatpak"
+    else
+        GITEXTENSIONS_CAPTURE_SCRIPT="$source_root/eng/avalonia/Capture-SmokeWindow.ps1" \
+            eng/avalonia/flatpak/build-and-smoke.sh "$evidence_root/flatpak"
+    fi
 }
 
 command_name=${1:-}
@@ -162,6 +180,13 @@ case "$command_name" in
         [[ $# -eq 2 ]] || { usage >&2; exit 2; }
         sync_source
         run_tests "$2"
+        ;;
+    test-project)
+        [[ $# -ge 2 ]] || { usage >&2; exit 2; }
+        shift
+        sync_source
+        cd "$mirror_root"
+        run_in_test_temp dotnet test "$@"
         ;;
     gate)
         [[ $# -eq 2 ]] || { usage >&2; exit 2; }

@@ -1,6 +1,7 @@
 using System.Text;
 using Avalonia;
 using Avalonia.Automation;
+using Avalonia.Automation.Peers;
 using Avalonia.Controls;
 using Avalonia.Controls.Platform;
 using Avalonia.Headless;
@@ -17,6 +18,7 @@ using GitCommands;
 using GitCommands.DiffMergeTools;
 using GitCommands.ExternalLinks;
 using GitCommands.Settings;
+using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
 using GitExtensions.Extensibility.Settings;
 using GitExtensions.Extensibility.Translations;
@@ -31,6 +33,7 @@ using GitUI.Compat;
 using GitUI.ConsoleEmulation;
 using GitUI.Hotkey;
 using GitUI.ScriptsEngine;
+using GitUI.UserControls.Settings;
 using GitUIPluginInterfaces;
 using Microsoft.VisualStudio.Threading;
 using NSubstitute;
@@ -168,6 +171,8 @@ public sealed class SettingsDialogTests
             Grid footer = form.FindControl<Grid>("flowLayoutPanel4")!;
             footer.Bounds.Height.Should().Be(32);
             footer.Bounds.Right.Should().Be(939);
+            Avalonia.Point buttonOrigin = accessor.OkButton.TranslatePoint(default, footer)!.Value;
+            accessor.InstantSaveNotice.Bounds.Right.Should().BeLessThanOrEqualTo(buttonOrigin.X);
 
             SettingsPageHeader header = accessor.CurrentPage.Should().BeOfType<SettingsPageHeader>().Subject;
             header.FindControl<Grid>("HeaderPanel")!.Bounds.Should().Be(new Avalonia.Rect(0, 0, 736, 58));
@@ -213,6 +218,58 @@ public sealed class SettingsDialogTests
     }
 
     [AvaloniaTest]
+    public void Settings_tree_search_should_follow_tree_order_through_collapsed_pages()
+    {
+        SettingsTreeViewUserControl control = new();
+        TestPage firstRoot = new("First group");
+        TestPage secondRoot = new("Matching second root");
+        TestPage child = new("Matching first child");
+        control.AddSettingsPage(firstRoot, parentPageReference: null, icon: null);
+        control.AddSettingsPage(secondRoot, parentPageReference: null, icon: null);
+        control.AddSettingsPage(child, firstRoot.PageReference, icon: null);
+        TreeView tree = control.FindControl<TreeView>("treeView1")!;
+        TreeViewItem group = (TreeViewItem)tree.Items[0]!;
+        TreeViewItem childNode = (TreeViewItem)group.Items[0]!;
+        TreeViewItem secondNode = (TreeViewItem)tree.Items[1]!;
+        Window window = new() { Content = control, Width = 300, Height = 250 };
+        try
+        {
+            window.Show();
+            group.IsExpanded = false;
+            tree.SelectedItem = null;
+            Dispatcher.UIThread.RunJobs();
+            TextBox search = control.FindControl<TextBox>("textBoxFind")!;
+            search.Focus().Should().BeTrue();
+            search.Text = "Matching";
+            Dispatcher.UIThread.RunJobs();
+            group.IsExpanded.Should().BeTrue();
+            ControlAutomationPeer.CreatePeerForElement(group)!.GetName().Should().Be("First group");
+            ControlAutomationPeer.CreatePeerForElement(childNode)!.GetName().Should().Be("Matching first child");
+            childNode.Classes.Should().Contain("settings-search-match");
+            secondNode.Classes.Should().Contain("settings-search-match");
+
+            window.KeyPress(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, keySymbol: null);
+            window.KeyRelease(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, keySymbol: null);
+            tree.SelectedItem.Should().BeSameAs(childNode);
+            window.KeyPress(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, keySymbol: null);
+            window.KeyRelease(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, keySymbol: null);
+            tree.SelectedItem.Should().BeSameAs(secondNode);
+            window.KeyPress(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, keySymbol: null);
+            window.KeyRelease(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, keySymbol: null);
+            tree.SelectedItem.Should().BeSameAs(childNode);
+
+            search.Text = string.Empty;
+            Dispatcher.UIThread.RunJobs();
+            childNode.Classes.Should().NotContain("settings-search-match");
+            secondNode.Classes.Should().NotContain("settings-search-match");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
     public void FormSettings_should_apply_discard_and_cancel_through_the_original_page_lifecycle()
     {
         FormSettings form = new();
@@ -230,6 +287,44 @@ public sealed class SettingsDialogTests
         form.Show();
         accessor.CancelButton.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
         page.SaveCount.Should().Be(1, "Cancel must discard deferred page edits without saving them");
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void FormSettings_should_use_the_save_notice_of_the_latest_page_after_reentrant_navigation(bool latestSavesImmediately)
+    {
+        using AppSettingsTestScope settings = new();
+        using GitModuleTestHelper repository = new("settings-navigation");
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(repository.Module);
+        using FormSettings form = new(commands);
+        FormSettingsTestSupport.Accessor accessor = form.GetTestAccessor();
+        TestPage latest = new("Latest settings") { IsInstantSavePage = latestSavesImmediately };
+        TestPage initial = new("Initial settings")
+        {
+            IsInstantSavePage = !latestSavesImmediately,
+            WhenShown = () => form.GotoPage(latest.PageReference),
+        };
+        accessor.SettingsTreeView.AddSettingsPage(initial, parentPageReference: null, icon: null);
+        accessor.SettingsTreeView.AddSettingsPage(latest, parentPageReference: null, icon: null);
+
+        System.Reflection.FieldInfo lastPage = typeof(FormSettings).GetField("_lastSelectedSettingsPageType",
+            System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
+        object? previous = lastPage.GetValue(null);
+        try
+        {
+            form.GotoPage(initial.PageReference);
+
+            accessor.CurrentPage.Should().BeSameAs(latest.GuiControl);
+            accessor.InstantSaveNotice.IsVisible.Should().Be(latestSavesImmediately);
+            form.Title.Should().Be("Settings - Latest settings");
+        }
+        finally
+        {
+            lastPage.SetValue(null, previous);
+            form.Close();
+        }
     }
 
     [AvaloniaTest]
@@ -302,6 +397,64 @@ public sealed class SettingsDialogTests
     }
 
     [AvaloniaTest]
+    public void FormSettings_should_keep_one_apply_while_the_validation_dialog_is_open()
+    {
+        using FormSettings form = new();
+        FormSettingsTestSupport.Accessor controls = form.GetTestAccessor();
+        TestPage page = new("Applying")
+        {
+            SaveException = new SaveSettingsException(new InvalidOperationException("Invalid page value")),
+        };
+        controls.SettingsTreeView.AddSettingsPage(page, parentPageReference: null, icon: null);
+        form.Show();
+        Dispatcher.UIThread.RunJobs();
+        int loadsBefore = page.LoadCount;
+        int prompts = 0;
+        bool remainedOpen = false;
+        using IDisposable opened = Window.WindowOpenedEvent.AddClassHandler<Window>((window, _) =>
+        {
+            if (!window.Classes.Contains("gitextensions-task-dialog"))
+            {
+                return;
+            }
+
+            Dispatcher.UIThread.Post(() =>
+            {
+                if (++prompts == 1)
+                {
+                    form.ClickControl(controls.ApplyButton);
+                    form.ClickControl(form.FindControl<Button>("buttonOk")!);
+                    form.ClickControl(controls.DiscardButton);
+                    form.ClickControl(controls.CancelButton);
+                    remainedOpen = form.IsVisible;
+                }
+
+                window.Close();
+            });
+        });
+
+        try
+        {
+            form.ClickControl(controls.ApplyButton);
+
+            prompts.Should().Be(1);
+            page.SaveCount.Should().Be(1);
+            page.LoadCount.Should().Be(loadsBefore);
+            remainedOpen.Should().BeTrue();
+            form.IsVisible.Should().BeTrue();
+
+            form.ClickControl(controls.ApplyButton);
+            page.SaveCount.Should().Be(2);
+            prompts.Should().Be(2);
+            form.IsVisible.Should().BeTrue();
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
     public void FormSettings_modal_close_after_save_should_return_ok_without_reentering_close()
     {
         FormSettings form = new();
@@ -345,13 +498,13 @@ public sealed class SettingsDialogTests
         string originalCloneDestination = AppSettings.DefaultCloneDestinationPath;
         try
         {
-            AppSettings.MaxRevisionGraphCommits = 42000;
-            AppSettings.ShowGitStatusInBrowseToolbar = false;
-            AppSettings.ShowGitStatusForArtificialCommits = false;
-            AppSettings.ShowSubmoduleStatus = true;
-            AppSettings.UpdateSubmodulesOnCheckout = null;
-            AppSettings.DefaultPullAction = GitPullAction.FetchAll;
-            AppSettings.DefaultCloneDestinationPath = @"D:\Repositories";
+            AppSettings.MaxRevisionGraphCommits.Value = 42000;
+            AppSettings.ShowGitStatusInBrowseToolbar.Value = false;
+            AppSettings.ShowGitStatusForArtificialCommits.Value = false;
+            AppSettings.ShowSubmoduleStatus.Value = true;
+            AppSettings.UpdateSubmodulesOnCheckout.Value = null;
+            AppSettings.DefaultPullAction.Value = GitPullAction.FetchAll;
+            AppSettings.DefaultCloneDestinationPath.Value = @"D:\Repositories";
 
             FormSettings form = new();
             FormSettingsTestSupport.Accessor formAccessor = form.GetTestAccessor();
@@ -388,21 +541,21 @@ public sealed class SettingsDialogTests
             accessor.DefaultCloneDestination.Text = @"C:\Source";
             page.SaveSettings();
 
-            AppSettings.ShowSubmoduleStatus.Should().BeTrue();
-            AppSettings.MaxRevisionGraphCommits.Should().Be(0);
-            AppSettings.UpdateSubmodulesOnCheckout.Should().BeFalse();
-            AppSettings.DefaultPullAction.Should().Be(GitPullAction.Rebase);
-            AppSettings.DefaultCloneDestinationPath.Should().Be(@"C:\Source");
+            AppSettings.ShowSubmoduleStatus.Value.Should().BeTrue();
+            AppSettings.MaxRevisionGraphCommits.Value.Should().Be(0);
+            AppSettings.UpdateSubmodulesOnCheckout.Value.Should().BeFalse();
+            AppSettings.DefaultPullAction.Value.Should().Be(GitPullAction.Rebase);
+            AppSettings.DefaultCloneDestinationPath.Value.Should().Be(@"C:\Source");
         }
         finally
         {
-            AppSettings.MaxRevisionGraphCommits = originalMaxCommits;
-            AppSettings.ShowGitStatusInBrowseToolbar = originalToolbarStatus;
-            AppSettings.ShowGitStatusForArtificialCommits = originalArtificialStatus;
-            AppSettings.ShowSubmoduleStatus = originalSubmoduleStatus;
-            AppSettings.UpdateSubmodulesOnCheckout = originalUpdateModules;
-            AppSettings.DefaultPullAction = originalPullAction;
-            AppSettings.DefaultCloneDestinationPath = originalCloneDestination;
+            AppSettings.MaxRevisionGraphCommits.Value = originalMaxCommits;
+            AppSettings.ShowGitStatusInBrowseToolbar.Value = originalToolbarStatus;
+            AppSettings.ShowGitStatusForArtificialCommits.Value = originalArtificialStatus;
+            AppSettings.ShowSubmoduleStatus.Value = originalSubmoduleStatus;
+            AppSettings.UpdateSubmodulesOnCheckout.Value = originalUpdateModules;
+            AppSettings.DefaultPullAction.Value = originalPullAction;
+            AppSettings.DefaultCloneDestinationPath.Value = originalCloneDestination;
         }
     }
 
@@ -438,15 +591,15 @@ public sealed class SettingsDialogTests
         try
         {
             ThemeId selectedTheme = ThemeId.DefaultDark;
-            AppSettings.MulticolorBranches = true;
-            AppSettings.RevisionGraphDrawAlternateBackColor = false;
-            AppSettings.RevisionGraphDrawNonRelativesGray = true;
-            AppSettings.RevisionGraphDrawNonRelativesTextGray = false;
-            AppSettings.HighlightAuthoredRevisions = true;
-            AppSettings.FillRefLabels = false;
+            AppSettings.MulticolorBranches.Value = true;
+            AppSettings.RevisionGraphDrawAlternateBackColor.Value = false;
+            AppSettings.RevisionGraphDrawNonRelativesGray.Value = true;
+            AppSettings.RevisionGraphDrawNonRelativesTextGray.Value = false;
+            AppSettings.HighlightAuthoredRevisions.Value = true;
+            AppSettings.FillRefLabels.Value = false;
             AppSettings.ThemeId = selectedTheme;
             AppSettings.ThemeVariations = [ThemeVariations.Colorblind];
-            AppSettings.UseSystemVisualStyle = false;
+            AppSettings.UseSystemVisualStyle.Value = false;
             AvaloniaThemeSettings.ApplyAppSettings();
 
             FormSettings form = new();
@@ -500,27 +653,27 @@ public sealed class SettingsDialogTests
             colorblind.IsChecked.Should().BeFalse();
             page.SaveSettings();
 
-            AppSettings.MulticolorBranches.Should().BeFalse();
-            AppSettings.RevisionGraphDrawAlternateBackColor.Should().BeTrue();
-            AppSettings.RevisionGraphDrawNonRelativesGray.Should().BeFalse();
-            AppSettings.RevisionGraphDrawNonRelativesTextGray.Should().BeTrue();
-            AppSettings.HighlightAuthoredRevisions.Should().BeFalse();
-            AppSettings.FillRefLabels.Should().BeTrue();
+            AppSettings.MulticolorBranches.Value.Should().BeFalse();
+            AppSettings.RevisionGraphDrawAlternateBackColor.Value.Should().BeTrue();
+            AppSettings.RevisionGraphDrawNonRelativesGray.Value.Should().BeFalse();
+            AppSettings.RevisionGraphDrawNonRelativesTextGray.Value.Should().BeTrue();
+            AppSettings.HighlightAuthoredRevisions.Value.Should().BeFalse();
+            AppSettings.FillRefLabels.Value.Should().BeTrue();
             AppSettings.ThemeId.Should().Be(ThemeId.DefaultLight);
             AppSettings.ThemeVariations.Should().BeEmpty();
-            AppSettings.UseSystemVisualStyle.Should().BeFalse();
+            AppSettings.UseSystemVisualStyle.Value.Should().BeFalse();
         }
         finally
         {
-            AppSettings.MulticolorBranches = originalMulticolorBranches;
-            AppSettings.RevisionGraphDrawAlternateBackColor = originalAlternateBackColor;
-            AppSettings.RevisionGraphDrawNonRelativesGray = originalNonRelativesGray;
-            AppSettings.RevisionGraphDrawNonRelativesTextGray = originalNonRelativesTextGray;
-            AppSettings.HighlightAuthoredRevisions = originalHighlightAuthored;
-            AppSettings.FillRefLabels = originalFillRefLabels;
+            AppSettings.MulticolorBranches.Value = originalMulticolorBranches;
+            AppSettings.RevisionGraphDrawAlternateBackColor.Value = originalAlternateBackColor;
+            AppSettings.RevisionGraphDrawNonRelativesGray.Value = originalNonRelativesGray;
+            AppSettings.RevisionGraphDrawNonRelativesTextGray.Value = originalNonRelativesTextGray;
+            AppSettings.HighlightAuthoredRevisions.Value = originalHighlightAuthored;
+            AppSettings.FillRefLabels.Value = originalFillRefLabels;
             AppSettings.ThemeId = originalThemeId;
             AppSettings.ThemeVariations = originalThemeVariations;
-            AppSettings.UseSystemVisualStyle = originalUseSystemVisualStyle;
+            AppSettings.UseSystemVisualStyle.Value = originalUseSystemVisualStyle;
             AvaloniaThemeSettings.ApplyAppSettings();
         }
     }
@@ -585,15 +738,21 @@ public sealed class SettingsDialogTests
     [TestCase(true)]
     public void Git_settings_should_load_save_and_hide_windows_only_tools_on_native_unix(bool overrideGlobalConfig)
     {
+        using AppSettingsTestScope settings = new();
         string originalGitCommand = AppSettings.GitCommandValue;
         string originalLinuxToolsDirectory = AppSettings.LinuxToolsDir;
         string? originalPath = Environment.GetEnvironmentVariable("PATH");
+        string? originalHome = Environment.GetEnvironmentVariable("HOME");
+        string? originalXdgConfig = Environment.GetEnvironmentVariable("XDG_CONFIG_HOME");
         string? originalGlobalConfig = Environment.GetEnvironmentVariable("GIT_CONFIG_GLOBAL");
         string temporaryDirectory = Path.Combine(Path.GetTempPath(), $"gitext-git-settings-{Guid.NewGuid():N}");
         Directory.CreateDirectory(temporaryDirectory);
         File.WriteAllText(Path.Join(temporaryDirectory, OperatingSystem.IsWindows() ? "sh.exe" : "sh"), string.Empty);
         try
         {
+            AppSettings.CustomHomeDir.Value = temporaryDirectory;
+            Environment.SetEnvironmentVariable("HOME", temporaryDirectory);
+            Environment.SetEnvironmentVariable("XDG_CONFIG_HOME", temporaryDirectory);
             Environment.SetEnvironmentVariable("GIT_CONFIG_GLOBAL", overrideGlobalConfig ? Path.Join(temporaryDirectory, "config") : null);
             string gitExecutableName = OperatingSystem.IsWindows() ? "git.exe" : "git";
             PathUtil.TryFindFullPath(gitExecutableName, out string? gitPath).Should().BeTrue();
@@ -640,6 +799,8 @@ public sealed class SettingsDialogTests
             AppSettings.LinuxToolsDir = originalLinuxToolsDirectory;
             Environment.SetEnvironmentVariable("PATH", originalPath);
             Environment.SetEnvironmentVariable("GIT_CONFIG_GLOBAL", originalGlobalConfig);
+            Environment.SetEnvironmentVariable("HOME", originalHome);
+            Environment.SetEnvironmentVariable("XDG_CONFIG_HOME", originalXdgConfig);
             Directory.Delete(temporaryDirectory, recursive: true);
         }
     }
@@ -662,15 +823,15 @@ public sealed class SettingsDialogTests
 
             accessor.ApplySettings().Should().BeTrue();
 
-            AppSettings.CustomHomeDir.Should().Be(temporaryDirectory);
-            AppSettings.UserProfileHomeDir.Should().BeFalse();
+            AppSettings.CustomHomeDir.Value.Should().Be(temporaryDirectory);
+            AppSettings.UserProfileHomeDir.Value.Should().BeFalse();
             EnvironmentConfiguration.GetHomeDir().Should().Be(temporaryDirectory);
             FormFixHome.TestAccessor.HasGlobalGitConfig(temporaryDirectory).Should().BeTrue();
         }
         finally
         {
-            AppSettings.CustomHomeDir = originalCustomHome;
-            AppSettings.UserProfileHomeDir = originalUserProfileHome;
+            AppSettings.CustomHomeDir.Value = originalCustomHome;
+            AppSettings.UserProfileHomeDir.Value = originalUserProfileHome;
             Environment.SetEnvironmentVariable("HOME", originalHome);
             Directory.Delete(temporaryDirectory, recursive: true);
         }
@@ -731,6 +892,45 @@ public sealed class SettingsDialogTests
         FormSettings form = new();
         Action initializePages = () => form.GetTestAccessor().InitializePages();
         initializePages.Should().NotThrow();
+    }
+
+    [AvaloniaTest]
+    [TestCase(true)]
+    [TestCase(false)]
+    public async Task Built_in_editor_command_should_preserve_its_launch_arguments_through_Git(bool managed)
+    {
+        using GitModuleTestHelper repository = new(nameof(SettingsDialogTests));
+        GitModule module = repository.Module;
+        string installDirectory = Path.Combine(module.WorkingDir, ".git", "editor with $special 'path'");
+        Directory.CreateDirectory(installDirectory);
+        string host = Path.Combine(installDirectory, managed ? "dotnet" : "GitExtensions.Avalonia");
+        string entryAssembly = Path.Combine(installDirectory, "GitExtensions.Avalonia.dll");
+        string command = EditorHelper.FormatBuiltInEditorCommand(host, entryAssembly);
+        string script = managed
+            ? "#!/bin/sh\n[ \"$#\" -eq 3 ] && [ \"$2\" = fileeditor ] && printf 'managed editor\\n\\n%s\\n' \"$1\" > \"$3\"\n"
+            : "#!/bin/sh\n[ \"$#\" -eq 2 ] && [ \"$1\" = fileeditor ] && printf 'apphost editor\\n' > \"$2\"\n";
+        File.WriteAllText(host, script);
+        if (!OperatingSystem.IsWindows())
+        {
+            File.SetUnixFileMode(host, UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute);
+        }
+
+        module.SetSetting("core.editor", command.ConvertPathToGitSetting()!);
+        module.SetSetting("commit.gpgsign", "false");
+        string? originalEditor = Environment.GetEnvironmentVariable("GIT_EDITOR");
+        try
+        {
+            Environment.SetEnvironmentVariable("GIT_EDITOR", null);
+            ExecutionResult result = await module.GitExecutable.ExecuteAsync("commit --allow-empty", throwOnErrorExit: false);
+
+            result.ExitedSuccessfully.Should().BeTrue(result.AllOutput);
+            module.GitExecutable.GetOutput("log -1 --format=%s").Trim().Should().Be(managed ? "managed editor" : "apphost editor");
+            module.GitExecutable.GetOutput("log -1 --format=%b").Trim().Should().Be(managed ? entryAssembly.ToPosixPath() : string.Empty);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("GIT_EDITOR", originalEditor);
+        }
     }
 
     [AvaloniaTest]
@@ -1019,6 +1219,53 @@ public sealed class SettingsDialogTests
         }
     }
 
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Available_encodings_should_keep_required_entries_and_only_persist_when_confirmed(bool accept)
+    {
+        Dictionary<string, Encoding> original = new(AppSettings.AvailableEncodings);
+        AppSettings.AvailableEncodings.Clear();
+        ASCIIEncoding required = new();
+        AppSettings.AvailableEncodings.Add(required.WebName, required);
+        try
+        {
+            using FormAvailableEncodings form = new();
+            form.Show();
+            Dispatcher.UIThread.RunJobs();
+            ListBox included = form.FindControl<ListBox>("ListIncludedEncodings")!;
+            ListBox available = form.FindControl<ListBox>("ListAvailableEncodings")!;
+            Button include = form.FindControl<Button>("ToLeft")!;
+            Button exclude = form.FindControl<Button>("ToRight")!;
+            included.SelectedItem = required;
+            exclude.IsEnabled.Should().BeFalse();
+
+            Encoding optional = available.Items.Cast<Encoding>().Single(encoding => encoding.WebName == Encoding.UTF32.WebName);
+            available.SelectedItem = optional;
+            form.ClickControl(include);
+            included.Items.Should().Contain(optional);
+            included.SelectedItem.Should().Be(optional);
+            form.ClickControl(exclude);
+            available.Items.Should().Contain(optional);
+
+            available.SelectedItem = optional;
+            form.ClickControl(include);
+            form.ClickControl(form.FindControl<Button>(accept ? "ButtonOk" : "ButtonCancel")!);
+
+            AppSettings.AvailableEncodings.Keys.Should().Contain(Encoding.ASCII.WebName);
+            AppSettings.AvailableEncodings.ContainsKey(optional.WebName).Should().Be(accept);
+            form.DialogResult.Should().Be(accept ? WinFormsShims.DialogResult.OK : WinFormsShims.DialogResult.Cancel);
+        }
+        finally
+        {
+            AppSettings.AvailableEncodings.Clear();
+            foreach ((string name, Encoding encoding) in original)
+            {
+                AppSettings.AvailableEncodings.Add(name, encoding);
+            }
+        }
+    }
+
     [Test]
     public void Git_config_controller_should_prefer_an_existing_supplied_location()
     {
@@ -1027,8 +1274,12 @@ public sealed class SettingsDialogTests
         string temporaryFile = Path.GetTempFileName();
         try
         {
-            controller.GetInitialDirectory(temporaryFile, string.Empty)
-                .Should().Be(temporaryDirectory);
+            string preferred = Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(temporaryDirectory))!.EnsureTrailingPathSeparator();
+            controller.GetInitialDirectory(temporaryFile, preferred).Should().Be(temporaryDirectory);
+            controller.GetInitialDirectory(Path.Combine(temporaryDirectory, Guid.NewGuid().ToString("N"), "missing"), preferred)
+                .Should().Be(preferred);
+            controller.GetInitialDirectory(string.Empty, string.Empty)
+                .Should().Be(Environment.GetFolderPath(Environment.SpecialFolder.ProgramFiles));
         }
         finally
         {
@@ -1128,18 +1379,18 @@ public sealed class SettingsDialogTests
         cacheCleaner.ClearCacheAsync().Returns(Task.CompletedTask);
         try
         {
-            AppSettings.RelativeDate = true;
-            AppSettings.ShowRepoCurrentBranch = false;
+            AppSettings.RelativeDate.Value = true;
+            AppSettings.ShowRepoCurrentBranch.Value = false;
             AppSettings.ShowCurrentBranchInVisualStudio = true;
-            AppSettings.EnableAutoScale = false;
-            AppSettings.TruncatePathMethod = TruncatePathMethod.TrimStart;
-            AppSettings.Translation = "English";
+            AppSettings.EnableAutoScale.Value = false;
+            AppSettings.TruncatePathMethod.Value = TruncatePathMethod.TrimStart;
+            AppSettings.Translation.Value = "English";
             AppSettings.Dictionary = "none";
-            AppSettings.ShowAuthorAvatarColumn = true;
-            AppSettings.ShowAuthorAvatarInCommitInfo = false;
-            AppSettings.AvatarImageCacheDays = 23;
-            AppSettings.AvatarProvider = AvatarProvider.Default;
-            AppSettings.AvatarFallbackType = AvatarFallbackType.AuthorInitials;
+            AppSettings.ShowAuthorAvatarColumn.Value = true;
+            AppSettings.ShowAuthorAvatarInCommitInfo.Value = false;
+            AppSettings.AvatarImageCacheDays.Value = 23;
+            AppSettings.AvatarProvider.Value = AvatarProvider.Default;
+            AppSettings.AvatarFallbackType.Value = AvatarFallbackType.AuthorInitials;
 
             IServiceProvider services = Substitute.For<IServiceProvider>();
             services.GetService(typeof(IAvatarCacheCleaner)).Returns(cacheCleaner);
@@ -1168,16 +1419,16 @@ public sealed class SettingsDialogTests
             accessor.AvatarFallback.SelectedIndex = Array.IndexOf(Enum.GetValues<AvatarFallbackType>(), AvatarFallbackType.Retro);
             page.SaveSettings();
 
-            AppSettings.RelativeDate.Should().BeFalse();
-            AppSettings.ShowRepoCurrentBranch.Should().BeTrue();
-            AppSettings.EnableAutoScale.Should().BeTrue();
-            AppSettings.TruncatePathMethod.Should().Be(TruncatePathMethod.FileNameOnly);
-            AppSettings.ShowAuthorAvatarColumn.Should().BeFalse();
-            AppSettings.ShowAuthorAvatarInCommitInfo.Should().BeTrue();
-            AppSettings.AvatarImageCacheDays.Should().Be(41);
-            AppSettings.AvatarProvider.Should().Be(AvatarProvider.None);
-            AppSettings.AvatarFallbackType.Should().Be(AvatarFallbackType.Retro);
-            AppSettings.CustomAvatarTemplate.Should().Be(originalAvatarTemplate);
+            AppSettings.RelativeDate.Value.Should().BeFalse();
+            AppSettings.ShowRepoCurrentBranch.Value.Should().BeTrue();
+            AppSettings.EnableAutoScale.Value.Should().BeTrue();
+            AppSettings.TruncatePathMethod.Value.Should().Be(TruncatePathMethod.FileNameOnly);
+            AppSettings.ShowAuthorAvatarColumn.Value.Should().BeFalse();
+            AppSettings.ShowAuthorAvatarInCommitInfo.Value.Should().BeTrue();
+            AppSettings.AvatarImageCacheDays.Value.Should().Be(41);
+            AppSettings.AvatarProvider.Value.Should().Be(AvatarProvider.None);
+            AppSettings.AvatarFallbackType.Value.Should().Be(AvatarFallbackType.Retro);
+            AppSettings.CustomAvatarTemplate.Value.Should().Be(originalAvatarTemplate);
         }
         finally
         {
@@ -1191,21 +1442,57 @@ public sealed class SettingsDialogTests
             }
             finally
             {
-                AppSettings.RelativeDate = originalRelativeDate;
-                AppSettings.ShowRepoCurrentBranch = originalRepositoryBranch;
+                AppSettings.RelativeDate.Value = originalRelativeDate;
+                AppSettings.ShowRepoCurrentBranch.Value = originalRepositoryBranch;
                 AppSettings.ShowCurrentBranchInVisualStudio = originalVisualStudioBranch;
-                AppSettings.EnableAutoScale = originalAutoScale;
-                AppSettings.TruncatePathMethod = originalTruncation;
-                AppSettings.Translation = originalTranslation;
+                AppSettings.EnableAutoScale.Value = originalAutoScale;
+                AppSettings.TruncatePathMethod.Value = originalTruncation;
+                AppSettings.Translation.Value = originalTranslation;
                 AppSettings.Dictionary = originalDictionary;
-                AppSettings.AvatarProvider = originalAvatarProvider;
-                AppSettings.AvatarFallbackType = originalFallback;
-                AppSettings.CustomAvatarTemplate = originalAvatarTemplate;
-                AppSettings.ShowAuthorAvatarColumn = originalShowAvatarColumn;
-                AppSettings.ShowAuthorAvatarInCommitInfo = originalShowAvatarInCommitInfo;
-                AppSettings.AvatarImageCacheDays = originalAvatarCacheDays;
+                AppSettings.AvatarProvider.Value = originalAvatarProvider;
+                AppSettings.AvatarFallbackType.Value = originalFallback;
+                AppSettings.CustomAvatarTemplate.Value = originalAvatarTemplate;
+                AppSettings.ShowAuthorAvatarColumn.Value = originalShowAvatarColumn;
+                AppSettings.ShowAuthorAvatarInCommitInfo.Value = originalShowAvatarInCommitInfo;
+                AppSettings.AvatarImageCacheDays.Value = originalAvatarCacheDays;
                 AvatarService.UpdateAvatarProvider();
             }
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase("GitExtensions.Avalonia")]
+    [TestCase("dotnet")]
+    public void Appearance_settings_should_load_and_list_dictionaries_under_the_native_launchers(string launcher)
+    {
+        if (OperatingSystem.IsWindows())
+        {
+            Assert.Ignore("The extensionless launchers are used on Unix.");
+        }
+
+        using AppSettingsTestScope settings = new();
+        AppSettings.Dictionary = "en-US";
+        AppSettings.TestAccessor settingsAccessor = AppSettings.GetTestAccessor();
+        string originalPath = settingsAccessor.ApplicationExecutablePath;
+        settingsAccessor.ApplicationExecutablePath = Path.Combine(Path.GetTempPath(), launcher);
+        AppearanceSettingsPage page = new();
+        using InitializedTestForm window = new() { Content = page };
+        try
+        {
+            window.Show();
+            page.LoadSettings();
+            ComboBox dictionary = page.FindControl<ComboBox>("Dictionary")!;
+            dictionary.SelectedItem.Should().Be("en-US");
+
+            dictionary.IsDropDownOpen = true;
+            Dispatcher.UIThread.RunJobs();
+            dictionary.Items.OfType<string>().Should().Contain("en-US");
+            dictionary.SelectedItem.Should().Be("en-US");
+            dictionary.IsDropDownOpen = false;
+        }
+        finally
+        {
+            settingsAccessor.ApplicationExecutablePath = originalPath;
         }
     }
 
@@ -1266,10 +1553,10 @@ public sealed class SettingsDialogTests
         try
         {
             AppSettings.RevisionSortOrder.Value = RevisionSortOrder.AuthorDate;
-            AppSettings.RefsSortBy = GitRefsSortBy.refname;
-            AppSettings.RefsSortOrder = GitRefsSortOrder.Ascending;
-            AppSettings.PrioritizedBranchNames = "main;release/.*";
-            AppSettings.PrioritizedRemoteNames = "upstream;origin";
+            AppSettings.RefsSortBy.Value = GitRefsSortBy.refname;
+            AppSettings.RefsSortOrder.Value = GitRefsSortOrder.Ascending;
+            AppSettings.PrioritizedBranchNames.Value = "main;release/.*";
+            AppSettings.PrioritizedRemoteNames.Value = "upstream;origin";
 
             SortingSettingsPage page = new();
             page.LoadSettings();
@@ -1304,19 +1591,19 @@ public sealed class SettingsDialogTests
             page.SaveSettings();
 
             AppSettings.RevisionSortOrder.Value.Should().Be(RevisionSortOrder.Topology);
-            AppSettings.RefsSortBy.Should().Be(GitRefsSortBy.upstream);
-            AppSettings.RefsSortOrder.Should().Be(GitRefsSortOrder.Descending);
-            AppSettings.PrioritizedBranchNames.Should().Be("develop;feature/.*");
-            AppSettings.PrioritizedRemoteNames.Should().Be("origin;company");
+            AppSettings.RefsSortBy.Value.Should().Be(GitRefsSortBy.upstream);
+            AppSettings.RefsSortOrder.Value.Should().Be(GitRefsSortOrder.Descending);
+            AppSettings.PrioritizedBranchNames.Value.Should().Be("develop;feature/.*");
+            AppSettings.PrioritizedRemoteNames.Value.Should().Be("origin;company");
         }
         finally
         {
             AppSettings.RevisionSortOrder.Value = originalRevisionSort;
             AppSettings.RevisionSortOrder.Save();
-            AppSettings.RefsSortBy = originalRefsSortBy;
-            AppSettings.RefsSortOrder = originalRefsSortOrder;
-            AppSettings.PrioritizedBranchNames = originalPrioritizedBranches;
-            AppSettings.PrioritizedRemoteNames = originalPrioritizedRemotes;
+            AppSettings.RefsSortBy.Value = originalRefsSortBy;
+            AppSettings.RefsSortOrder.Value = originalRefsSortOrder;
+            AppSettings.PrioritizedBranchNames.Value = originalPrioritizedBranches;
+            AppSettings.PrioritizedRemoteNames.Value = originalPrioritizedRemotes;
         }
     }
 
@@ -1353,6 +1640,79 @@ public sealed class SettingsDialogTests
             .Should().BeOfType<TextBlock>().Which.Text.Should().Contain("prioritize branch names");
         ToolTip.GetTip(prioRemoteNamesHelp)
             .Should().BeOfType<TextBlock>().Which.Text.Should().Contain("prioritize remote names");
+    }
+
+    [AvaloniaTest]
+    [TestCase("RevisionSortOrderHelp", "sorting-sort-author-date")]
+    [TestCase("PrioBranchNamesHelp", "sorting-sort-prioritized-branches")]
+    [TestCase("PrioRemoteNamesHelp", "sorting-sort-prioritized-remotes")]
+    public void Sorting_settings_should_open_the_original_help_section(string controlName, string section)
+    {
+        WinFormsShims.IOsShell originalShell = WinFormsShims.ShimHost.OsShell;
+        WinFormsShims.IOsShell shell = Substitute.For<WinFormsShims.IOsShell>();
+        string url = GitUI.UserManual.UserManual.UrlFor("settings", section);
+        shell.TryLaunch(url, WinFormsShims.OsShellLaunchKind.OpenUri).Returns(true);
+        WinFormsShims.ShimHost.OsShell = shell;
+        SortingSettingsPage page = new();
+        Window window = new() { Width = 740, Height = 410, Content = page };
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            window.ClickControl(page.FindControl<Control>(controlName)!);
+
+            shell.Received(1).TryLaunch(url, WinFormsShims.OsShellLaunchKind.OpenUri);
+        }
+        finally
+        {
+            window.Close();
+            WinFormsShims.ShimHost.OsShell = originalShell;
+        }
+    }
+
+    [AvaloniaTest]
+    public void Settings_link_should_keep_its_original_text_range_and_use_its_manual_anchor()
+    {
+        WinFormsShims.IOsShell originalShell = WinFormsShims.ShimHost.OsShell;
+        WinFormsShims.IOsShell shell = Substitute.For<WinFormsShims.IOsShell>();
+        string url = GitUI.UserManual.UserManual.UrlFor("settings", "sorting");
+        shell.TryLaunch(url, WinFormsShims.OsShellLaunchKind.OpenUri).Returns(true);
+        WinFormsShims.ShimHost.OsShell = shell;
+        SettingsLinkLabel control = new()
+        {
+            Text = "Open settings now",
+            LinkArea = (5, 8),
+            ManualSectionAnchorName = "sorting",
+        };
+        Window window = new() { Width = 400, Height = 130, Content = control };
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            Button link = control.FindControl<Button>("linkLabel")!;
+            Button info = control.FindControl<Button>("pictureBox")!;
+            int linkClicks = 0;
+            control.LinkClicked += (_, _) => linkClicks++;
+            control.FindControl<TextBlock>("linkLabelPrefix")!.Text.Should().Be("Open ");
+            link.Content.Should().Be("settings");
+            control.FindControl<TextBlock>("linkLabelSuffix")!.Text.Should().Be(" now");
+            info.IsVisible.Should().BeFalse();
+
+            window.ClickControl(link);
+            linkClicks.Should().Be(1);
+            shell.DidNotReceiveWithAnyArgs().TryLaunch(default!, default);
+
+            control.ToolTipText = "More information";
+            Dispatcher.UIThread.RunJobs();
+            info.IsVisible.Should().BeTrue();
+            window.ClickControl(info);
+            shell.Received(1).TryLaunch(url, WinFormsShims.OsShellLaunchKind.OpenUri);
+        }
+        finally
+        {
+            window.Close();
+            WinFormsShims.ShimHost.OsShell = originalShell;
+        }
     }
 
     [AvaloniaTest]
@@ -1400,7 +1760,7 @@ public sealed class SettingsDialogTests
             AppSettings.Font = new WinFormsShims.Font("Segoe UI", 9);
             AppSettings.CommitFont = new WinFormsShims.Font("Arial", 11, WinFormsShims.FontStyle.Italic);
             AppSettings.MonospaceFont = new WinFormsShims.Font("Courier New", 12);
-            AppSettings.ShowEolMarkerAsGlyph = true;
+            AppSettings.ShowEolMarkerAsGlyph.Value = true;
 
             AppearanceFontsSettingsPage page = new();
             page.LoadSettings();
@@ -1437,7 +1797,7 @@ public sealed class SettingsDialogTests
             AppSettings.MonospaceFont.Name.Should().Be(savedMonospace.Name);
             AppSettings.MonospaceFont.Size.Should().Be(savedMonospace.Size);
             AppSettings.MonospaceFont.Style.Should().Be(savedMonospace.Style);
-            AppSettings.ShowEolMarkerAsGlyph.Should().BeFalse();
+            AppSettings.ShowEolMarkerAsGlyph.Value.Should().BeFalse();
         }
         finally
         {
@@ -1445,7 +1805,7 @@ public sealed class SettingsDialogTests
             AppSettings.Font = originalApplicationFont;
             AppSettings.CommitFont = originalCommitFont;
             AppSettings.MonospaceFont = originalMonospaceFont;
-            AppSettings.ShowEolMarkerAsGlyph = originalShowEolMarkerAsGlyph;
+            AppSettings.ShowEolMarkerAsGlyph.Value = originalShowEolMarkerAsGlyph;
         }
     }
 
@@ -1654,6 +2014,77 @@ public sealed class SettingsDialogTests
     }
 
     [AvaloniaTest]
+    public async Task Build_server_settings_should_preserve_pending_scopes_and_unavailable_provider()
+    {
+        using AppSettingsTestScope settingsScope = new();
+        using GitModuleTestHelper repository = new(nameof(SettingsDialogTests));
+        using CommonLogic logic = new(repository.Module);
+        SettingsPageHostMock host = new(new CheckSettingsLogic(logic));
+        GitUI.GitUICommands commands = new(EmptyServiceProvider.Instance, repository.Module);
+        BuildServerIntegrationSettingsPage page = SettingsPageBase.Create<BuildServerIntegrationSettingsPage>(host, commands);
+        DistributedSettings local = logic.DistributedSettingsSet.LocalSettings;
+        DistributedSettings distributed = logic.DistributedSettingsSet.DistributedSettings;
+        const string unavailableProvider = "Unavailable test provider";
+        BuildServerSettings.ServerName[local] = unavailableProvider;
+        BuildServerSettings.IntegrationEnabled[local] = true;
+        BuildServerSettings.ShowBuildResultPage[local] = false;
+        BuildServerSettings.IntegrationEnabled[distributed] = false;
+        BuildServerSettings.ShowBuildResultPage[distributed] = true;
+
+        SettingsPageHeader header = (SettingsPageHeader)page.GuiControl;
+        RadioButton localScope = header.FindControl<RadioButton>("LocalRB")!;
+        RadioButton distributedScope = header.FindControl<RadioButton>("DistributedRB")!;
+        BuildServerIntegrationSettingsPage.TestAccessor accessor = page.GetTestAccessor();
+        ComboBox serverTypes = accessor.BuildServerType;
+        TaskCompletionSource loaded = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        serverTypes.PropertyChanged += (_, args) =>
+        {
+            if (args.Property == InputElement.IsEnabledProperty && serverTypes.IsEnabled)
+            {
+                loaded.TrySetResult();
+            }
+        };
+
+        Dictionary<Type, string> rememberedLayers = (Dictionary<Type, string>)typeof(SettingsPageHeader).GetField(
+            "_lastSelectedLayerByPageType", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!.GetValue(null)!;
+        Type pageType = typeof(BuildServerIntegrationSettingsPage);
+        rememberedLayers.TryGetValue(pageType, out string? previousLayer);
+        try
+        {
+            localScope.IsChecked = true;
+            page.SaveSettings();
+            distributedScope.IsChecked = true;
+            page.SaveSettings();
+            localScope.IsChecked = true;
+            await loaded.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            BuildServerSettings.ServerName[local].Should().Be(unavailableProvider);
+            BuildServerSettings.IntegrationEnabled[local].Should().BeTrue();
+            BuildServerSettings.ShowBuildResultPage[local].Should().BeFalse();
+            BuildServerSettings.IntegrationEnabled[distributed].Should().BeFalse();
+            BuildServerSettings.ShowBuildResultPage[distributed].Should().BeTrue();
+            accessor.checkBoxEnableBuildServerIntegration.IsChecked.Should().BeTrue();
+            accessor.checkBoxShowBuildResultPage.IsChecked.Should().BeFalse();
+            serverTypes.SelectedIndex.Should().Be(-1);
+            page.SaveSettings();
+            BuildServerSettings.ServerName[local].Should().Be(unavailableProvider);
+            serverTypes.SelectedIndex = 0;
+            page.SaveSettings();
+            BuildServerSettings.ServerName[local].Should().BeNull();
+        }
+        finally
+        {
+            if (previousLayer is null)
+            {
+                rememberedLayers.Remove(pageType);
+            }
+            else
+            {
+                rememberedLayers[pageType] = previousLayer;
+            }
+        }
+    }
+
+    [AvaloniaTest]
     public void Revision_links_settings_should_roundtrip_all_fields_and_editable_formats()
     {
         using AppSettingsTestScope settingsScope = new();
@@ -1823,6 +2254,123 @@ public sealed class SettingsDialogTests
     }
 
     [AvaloniaTest]
+    public async Task Revision_links_templates_should_leave_the_new_settings_scope_selected()
+    {
+        using AppSettingsTestScope settingsScope = new();
+        using GitModuleTestHelper repository = new(nameof(SettingsDialogTests));
+        using CommonLogic logic = new(repository.Module);
+        IGitModule module = Substitute.For<IGitModule>();
+        TaskCompletionSource<IReadOnlyList<Remote>> pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        module.GetRemotesAsync().Returns(pending.Task);
+        using RevisionLinksSettingsPage page = CreateEditableRevisionLinksPage(logic, module);
+        RevisionLinksSettingsTestSupport.Accessor accessor = page.GetTestAccessor();
+        MenuItem gitHub = accessor.TemplateItems.Single(item => item.Tag is GitHubExternalLinkDefinitionExtractor);
+        IconSplitButton add = page.FindControl<IconSplitButton>("Add")!;
+
+        gitHub.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+        try
+        {
+            add.IsEnabled.Should().BeFalse();
+            page.SetDistributedSettings();
+            add.IsEnabled.Should().BeTrue();
+            accessor.AddCategory();
+        }
+        finally
+        {
+            const string url = "https://github.com/upstream/project.git";
+            pending.TrySetResult([new Remote("upstream", url, url)]);
+        }
+
+        ExternalLinkDefinition? draft = accessor.SelectedDefinition;
+        draft.Should().NotBeNull();
+        await accessor.JoinTemplateOperationsAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        accessor.Categories.Items.Should().ContainSingle().Which.Should().BeSameAs(draft);
+        accessor.SelectedDefinition.Should().BeSameAs(draft);
+        add.IsEnabled.Should().BeTrue();
+    }
+
+    [AvaloniaTest]
+    public void Revision_links_settings_should_keep_edits_on_the_category_that_owned_the_fields()
+    {
+        using AppSettingsTestScope settingsScope = new();
+        using GitModuleTestHelper repository = new(nameof(SettingsDialogTests));
+        using CommonLogic logic = new(repository.Module);
+        DistributedSettings settings = logic.DistributedSettingsSet.LocalSettings;
+        new ExternalLinksStorage().Save(settings,
+        [
+            new ExternalLinkDefinition { Name = "First", SearchPattern = "first" },
+            new ExternalLinkDefinition { Name = "Second", SearchPattern = "second" },
+        ]);
+        using RevisionLinksSettingsPage page = CreateEditableRevisionLinksPage(logic, repository.Module);
+        RevisionLinksSettingsTestSupport.Accessor accessor = page.GetTestAccessor();
+        Window window = new() { Content = page.GuiControl, Width = 900, Height = 620 };
+        window.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            accessor.SelectedDefinition.Should().NotBeNull();
+            ExternalLinkDefinition first = accessor.SelectedDefinition!;
+            accessor.Name.Focus().Should().BeTrue();
+            accessor.Name.Text = "Renamed";
+            accessor.SearchPattern.Text = "  issue-(\\d+)  ";
+            accessor.NestedPattern.Text = "  capture  ";
+            accessor.RemotePattern.Text = "  github  ";
+            accessor.UseRemotes.Text = "  upstream  ";
+
+            accessor.Categories.SelectedIndex = 1;
+
+            accessor.SelectedDefinition!.Name.Should().Be("Second");
+            accessor.SearchPattern.Text.Should().Be("second");
+            accessor.Categories.ContainerFromItem(first).Should().BeOfType<ListBoxItem>().Subject
+                .Presenter!.Child.Should().BeOfType<TextBlock>().Subject.Text.Should().Be("Renamed");
+            page.SaveSettings();
+
+            ExternalLinkDefinition saved = new ExternalLinksStorage().Load(settings)!.Single(definition => definition.Name == "Renamed");
+            saved.SearchPattern.Should().Be("issue-(\\d+)");
+            saved.NestedSearchPattern.Should().Be("capture");
+            saved.RemoteSearchPattern.Should().Be("github");
+            saved.UseRemotesPattern.Should().Be("upstream");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Revision_links_templates_should_keep_pending_edits_and_select_the_installed_definition()
+    {
+        using AppSettingsTestScope settingsScope = new();
+        using GitModuleTestHelper repository = new(nameof(SettingsDialogTests));
+        using CommonLogic logic = new(repository.Module);
+        IGitModule module = Substitute.For<IGitModule>();
+        TaskCompletionSource<IReadOnlyList<Remote>> pending = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        module.GetRemotesAsync().Returns(pending.Task);
+        using RevisionLinksSettingsPage page = CreateEditableRevisionLinksPage(logic, module);
+        RevisionLinksSettingsTestSupport.Accessor accessor = page.GetTestAccessor();
+        accessor.AddCategory();
+        MenuItem gitHub = accessor.TemplateItems.Single(item => item.Tag is GitHubExternalLinkDefinitionExtractor);
+        gitHub.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+        accessor.Name.Text = "My issues";
+        accessor.SearchPattern.Text = "  ticket  ";
+
+        const string url = "https://github.com/upstream/project.git";
+        pending.SetResult([new Remote("upstream", url, url)]);
+        await accessor.JoinTemplateOperationsAsync().WaitAsync(TimeSpan.FromSeconds(10));
+        accessor.SelectedDefinition.Should().NotBeNull();
+        ExternalLinkDefinition installed = accessor.SelectedDefinition!;
+        installed.Name.Should().NotBe("My issues");
+        accessor.Categories.Items.OfType<ExternalLinkDefinition>().Single(definition => definition.Name == "My issues")
+            .SearchPattern.Should().Be("ticket");
+
+        gitHub.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+        await accessor.JoinTemplateOperationsAsync().WaitAsync(TimeSpan.FromSeconds(10));
+
+        accessor.SelectedDefinition.Should().BeSameAs(installed);
+        accessor.Categories.ItemCount.Should().Be(4);
+    }
+
+    [AvaloniaTest]
     public void Revision_links_settings_should_preserve_original_translation_identities()
     {
         ITranslation translation = Substitute.For<ITranslation>();
@@ -1895,21 +2443,71 @@ public sealed class SettingsDialogTests
         }
         finally
         {
-            AppSettings.OwnScripts = originalOwnScripts;
+            AppSettings.OwnScripts.Value = originalOwnScripts;
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Scripts_settings_should_preview_the_file_association_and_preserve_the_icon_path(bool associationAvailable)
+    {
+        using AppSettingsTestScope settings = new();
+        DirectoryInfo directory = Directory.CreateTempSubdirectory("ge-script-association-");
+        string path = Path.Combine(directory.FullName, "fixture.data");
+        File.WriteAllText(path, "This file can supply an associated icon, but is not an image.");
+        System.ComponentModel.BindingList<ScriptInfo> scripts = [new() { Name = "Custom icon", Icon = "Push" }];
+        IScriptsManager manager = Substitute.For<IScriptsManager>();
+        manager.GetScripts().Returns(scripts);
+        manager.SerializeIntoXml().Returns("<serialized-scripts />");
+        IServiceProvider services = Substitute.For<IServiceProvider>();
+        services.GetService(typeof(IScriptsManager)).Returns(manager);
+        WinFormsShims.IIconExtractor? previous = WinFormsShims.ShimHost.IconExtractor;
+        WinFormsShims.IIconExtractor extractor = Substitute.For<WinFormsShims.IIconExtractor>();
+        IImage associated = GitUI.Properties.Images.StatusBadgeSuccess;
+        extractor.Extract(path).Returns(associationAvailable ? new WinFormsShims.Icon { PlatformIcon = associated } : null);
+        ScriptsSettingsPage page = new(services);
+        Window owner = new() { Content = page, Width = 850, Height = 560 };
+        try
+        {
+            WinFormsShims.ShimHost.IconExtractor = extractor;
+            page.LoadSettings();
+            owner.Show();
+            Dispatcher.UIThread.RunJobs();
+            ListBox list = page.FindControl<ListBox>("lvScripts")!;
+            Grid initialRow = ((ListBoxItem)list.Items[0]!).Content.Should().BeOfType<Grid>().Which;
+            initialRow.Children.OfType<Image>().Single().Source.Should().BeSameAs(GitUI.Properties.Images.Push);
+            page.FindControl<TextBox>("txtIconFilePath")!.Text = path;
+            Dispatcher.UIThread.RunJobs();
+            Grid row = ((ListBoxItem)list.Items[0]!).Content.Should().BeOfType<Grid>().Which;
+            row.Children.OfType<Image>().Single().Source.Should()
+                .BeSameAs(associationAvailable ? associated : GitUI.Properties.Images.Push);
+            extractor.Received().Extract(path);
+
+            page.SaveSettings();
+            scripts.Single().IconFilePath.Should().Be(path);
+            scripts.Single().Icon.Should().Be("Push");
+        }
+        finally
+        {
+            owner.Close();
+            WinFormsShims.ShimHost.IconExtractor = previous;
+            TestDirectory.Delete(directory.FullName);
         }
     }
 
     [AvaloniaTest]
     [NonParallelizable]
     [TestCase(false, "same script")]
-    [TestCase(false, "selection changed")]
-    [TestCase(false, "path edited")]
+    [TestCase(false, "blocked selection")]
+    [TestCase(false, "blocked edit")]
     [TestCase(false, "page detached")]
     [TestCase(true, "same script")]
-    [TestCase(true, "selection changed")]
-    [TestCase(true, "path edited")]
+    [TestCase(true, "blocked selection")]
+    [TestCase(true, "blocked edit")]
     [TestCase(true, "page detached")]
-    public async Task Scripts_settings_picker_should_keep_the_original_editor_context(bool icon, string change)
+    public async Task Scripts_settings_picker_should_block_input_and_cancel_when_detached(bool icon, string change)
     {
         using AppSettingsTestScope settings = new();
         using JoinableTaskContextTestScope threading = new();
@@ -1930,12 +2528,6 @@ public sealed class SettingsDialogTests
 
         TaskCompletionSource pickerOpened = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource<IReadOnlyList<IStorageFile>> selection = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        TaskCompletionSource<XdgFileChooserResult> portalSelection = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        IXdgDesktopPortal portal = Substitute.For<IXdgDesktopPortal>();
-        portal.IsInterfaceAvailableAsync(XdgDesktopPortal.FileChooserInterface).Returns(true);
-        portal.ShowFileChooserAsync(Arg.Do<XdgFileChooserRequest>(_ => pickerOpened.SetResult()))
-            .Returns(portalSelection.Task);
-        services.GetService(typeof(IXdgDesktopPortal)).Returns(portal);
         IStorageProvider provider = Substitute.For<IStorageProvider>();
         provider.OpenFilePickerAsync(Arg.Do<FilePickerOpenOptions>(_ => pickerOpened.SetResult()))
             .Returns(selection.Task);
@@ -1953,6 +2545,8 @@ public sealed class SettingsDialogTests
         {
             window.Show();
             page.LoadSettings();
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
             ListBox list = page.FindControl<ListBox>("lvScripts")!;
             TextBox pathEditor = page.FindControl<TextBox>(icon ? "txtIconFilePath" : "txtCommand")!;
             Button browse = page.FindControl<Button>(icon ? "btnBrowseIcon" : "btnBrowseCommand")!;
@@ -1961,14 +2555,15 @@ public sealed class SettingsDialogTests
 
             browse.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
             await pickerOpened.Task.WaitAsync(TimeSpan.FromSeconds(10));
-            if (change == "selection changed")
+            if (change == "blocked selection")
             {
-                list.SelectedIndex = 1;
+                window.ClickControl((ListBoxItem)list.Items[1]!);
+                list.SelectedIndex.Should().Be(0);
             }
-            else if (change == "path edited")
+            else if (change == "blocked edit")
             {
-                pathEditor.Text = editedPath;
-                Dispatcher.UIThread.RunJobs();
+                window.TypeText(pathEditor, editedPath);
+                pathEditor.Text.Should().Be(originalPath);
             }
             else if (change == "page detached")
             {
@@ -1976,25 +2571,18 @@ public sealed class SettingsDialogTests
             }
 
             selection.SetResult([file]);
-            portalSelection.SetResult(new XdgFileChooserResult(0, [pickedUri]));
             using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
             await ThreadHelper.JoinPendingOperationsAsync(deadline.Token);
             Dispatcher.UIThread.RunJobs();
             page.SaveSettings();
 
-            string expectedFirstPath = change switch
-            {
-                "same script" => pickedPath,
-                "path edited" => editedPath,
-                _ => originalPath,
-            };
+            string expectedFirstPath = change == "page detached" ? originalPath : pickedPath;
             (icon ? scripts[0].IconFilePath : scripts[0].Command).Should().Be(expectedFirstPath);
             (icon ? scripts[1].IconFilePath : scripts[1].Command).Should().Be(otherPath);
         }
         finally
         {
             selection.TrySetResult([]);
-            portalSelection.TrySetResult(new XdgFileChooserResult(1, []));
             window.Close();
         }
     }
@@ -2002,13 +2590,13 @@ public sealed class SettingsDialogTests
     [AvaloniaTest]
     [NonParallelizable]
     [TestCase(true, "unchanged")]
-    [TestCase(true, "edited")]
+    [TestCase(true, "blocked edit")]
     [TestCase(true, "detached")]
     [TestCase(false, "unchanged")]
-    [TestCase(false, "edited")]
+    [TestCase(false, "blocked edit")]
     [TestCase(false, "detached")]
-    [TestCase(false, "disabled")]
-    public async Task Executable_settings_picker_should_keep_the_current_editor_context(bool git, string change)
+    [TestCase(false, "blocked SSH mode")]
+    public async Task Executable_settings_picker_should_block_input_and_cancel_when_detached(bool git, string change)
     {
         using AppSettingsTestScope settings = new();
         using JoinableTaskContextTestScope threading = new();
@@ -2018,12 +2606,7 @@ public sealed class SettingsDialogTests
         string editedPath = Path.Combine(pickerDirectory, "edited");
         TaskCompletionSource opened = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource<IReadOnlyList<IStorageFile>> selection = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        TaskCompletionSource<XdgFileChooserResult> portalSelection = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        IXdgDesktopPortal portal = Substitute.For<IXdgDesktopPortal>();
-        portal.IsInterfaceAvailableAsync(XdgDesktopPortal.FileChooserInterface).Returns(true);
-        portal.ShowFileChooserAsync(Arg.Do<XdgFileChooserRequest>(_ => opened.SetResult())).Returns(portalSelection.Task);
         IServiceProvider services = Substitute.For<IServiceProvider>();
-        services.GetService(typeof(IXdgDesktopPortal)).Returns(portal);
         IStorageProvider provider = Substitute.For<IStorageProvider>();
         provider.OpenFilePickerAsync(Arg.Do<FilePickerOpenOptions>(_ => opened.SetResult())).Returns(selection.Task);
         IStorageFile file = Substitute.For<IStorageFile>();
@@ -2053,35 +2636,29 @@ public sealed class SettingsDialogTests
             await opened.Task.WaitAsync(TimeSpan.FromSeconds(10));
             switch (change)
             {
-                case "edited":
-                    target.Text = editedPath;
+                case "blocked edit":
+                    owner.TypeText(target, editedPath);
+                    target.Text.Should().Be(originalPath);
                     break;
                 case "detached":
                     owner.Content = null;
                     break;
-                case "disabled":
-                    page.FindControl<RadioButton>("OpenSSH")!.IsChecked = true;
-                    target.IsEnabled.Should().BeFalse();
+                case "blocked SSH mode":
+                    owner.ClickControl(page.FindControl<RadioButton>("OpenSSH")!);
+                    page.FindControl<RadioButton>("Other")!.IsChecked.Should().BeTrue();
                     break;
             }
 
             selection.SetResult([file]);
-            portalSelection.SetResult(new XdgFileChooserResult(0, [pickedUri]));
             using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
             await ThreadHelper.JoinPendingOperationsAsync(deadline.Token);
             Dispatcher.UIThread.RunJobs();
-            string expected = change switch
-            {
-                "unchanged" => pickedPath,
-                "edited" => editedPath,
-                _ => originalPath,
-            };
+            string expected = change == "detached" ? originalPath : pickedPath;
             target.Text.Should().Be(expected);
         }
         finally
         {
             selection.TrySetResult([]);
-            portalSelection.TrySetResult(new XdgFileChooserResult(1, []));
             owner.Close();
         }
     }
@@ -2117,12 +2694,7 @@ public sealed class SettingsDialogTests
         SettingsPageHostMock host = new(new CheckSettingsLogic(logic));
         TaskCompletionSource opened = new(TaskCreationOptions.RunContinuationsAsynchronously);
         TaskCompletionSource<IReadOnlyList<IStorageFile>> selection = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        TaskCompletionSource<XdgFileChooserResult> portalSelection = new(TaskCreationOptions.RunContinuationsAsynchronously);
-        IXdgDesktopPortal portal = Substitute.For<IXdgDesktopPortal>();
-        portal.IsInterfaceAvailableAsync(XdgDesktopPortal.FileChooserInterface).Returns(true);
-        portal.ShowFileChooserAsync(Arg.Do<XdgFileChooserRequest>(_ => opened.SetResult())).Returns(portalSelection.Task);
         IServiceProvider services = Substitute.For<IServiceProvider>();
-        services.GetService(typeof(IXdgDesktopPortal)).Returns(portal);
         GitUICommands commands = new(services, repository.Module);
         IStorageProvider provider = Substitute.For<IStorageProvider>();
         provider.OpenFilePickerAsync(Arg.Do<FilePickerOpenOptions>(_ => opened.SetResult())).Returns(selection.Task);
@@ -2182,7 +2754,6 @@ public sealed class SettingsDialogTests
             string? expected = change == "unchanged" ? acceptedPath : target.Text;
             string? expectedCommand = command.Text;
             selection.SetResult(change == "cancel" ? [] : [file]);
-            portalSelection.SetResult(change == "cancel" ? new XdgFileChooserResult(1, []) : new XdgFileChooserResult(0, [pickedUri]));
             using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
             await ThreadHelper.JoinPendingOperationsAsync(deadline.Token);
             Dispatcher.UIThread.RunJobs();
@@ -2195,7 +2766,6 @@ public sealed class SettingsDialogTests
         finally
         {
             selection.TrySetResult([]);
-            portalSelection.TrySetResult(new XdgFileChooserResult(1, []));
             owner.Close();
         }
     }
@@ -2255,8 +2825,19 @@ public sealed class SettingsDialogTests
             window.Show();
             page.LoadSettings();
             ListBox list = page.FindControl<ListBox>("lvScripts")!;
-            list.SelectedIndex = 1;
             Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+            ListBoxItem secondRow = (ListBoxItem)list.Items[1]!;
+            CheckBox enabledGlyph = ((Grid)secondRow.Content!).Children.OfType<CheckBox>().Single();
+            Point glyphPoint = enabledGlyph.TranslatePoint(new Point(enabledGlyph.Bounds.Width / 2, enabledGlyph.Bounds.Height / 2), window)!.Value;
+            window.MouseDown(glyphPoint, MouseButton.Left);
+            window.MouseUp(glyphPoint, MouseButton.Left);
+            list.SelectedItem.Should().BeSameAs(secondRow);
+            enabledGlyph.IsChecked.Should().BeTrue();
+            page.FindControl<CheckBox>("chkEnabled")!.IsChecked.Should().BeTrue();
+
+            Grid propertyLayout = (Grid)page.FindControl<TextBox>("txtName")!.Parent!;
+            propertyLayout.ColumnDefinitions[0].ActualWidth.Should().Be(240);
 
             ListBoxItem[] initialRows = [.. list.Items.OfType<ListBoxItem>()];
             ListBoxItem selectedRow = (ListBoxItem)list.SelectedItem!;
@@ -2289,7 +2870,7 @@ public sealed class SettingsDialogTests
         finally
         {
             window.Close();
-            AppSettings.OwnScripts = originalOwnScripts;
+            AppSettings.OwnScripts.Value = originalOwnScripts;
         }
     }
 
@@ -2364,11 +2945,11 @@ public sealed class SettingsDialogTests
             saved.RunInBackground.Should().BeTrue();
             saved.Icon.Should().Be("Push");
             saved.IconFilePath.Should().Be("new-icon.png");
-            AppSettings.OwnScripts.Should().Be("<serialized-scripts />");
+            AppSettings.OwnScripts.Value.Should().Be("<serialized-scripts />");
         }
         finally
         {
-            AppSettings.OwnScripts = originalOwnScripts;
+            AppSettings.OwnScripts.Value = originalOwnScripts;
         }
     }
 
@@ -2413,7 +2994,7 @@ public sealed class SettingsDialogTests
         }
         finally
         {
-            AppSettings.OwnScripts = originalOwnScripts;
+            AppSettings.OwnScripts.Value = originalOwnScripts;
         }
     }
 
@@ -2470,7 +3051,7 @@ public sealed class SettingsDialogTests
     public void Hotkeys_settings_should_capture_apply_clear_reset_and_save()
     {
         string? serializedHotkeys = AppSettings.SerializedHotkeys;
-        AppSettings.SerializedHotkeys = string.Empty;
+        AppSettings.SerializedHotkeys.Value = string.Empty;
         try
         {
             IHotkeySettingsManager manager = HotkeySettingsTestSupport.CreateManagerWithoutUserScripts();
@@ -2525,6 +3106,19 @@ public sealed class SettingsDialogTests
                     .Should()
                     .Contain(textBlock => textBlock.Text == "Ctrl+F6");
 
+                TextBlock key = mappings.GetVisualDescendants().OfType<TextBlock>().First(textBlock => textBlock.Text == "Ctrl+F6");
+                Grid mappingRow = (Grid)key.Parent!;
+                Border keyHeader = (Border)control.FindControl<TextBlock>("columnKey")!.Parent!;
+                double commandWidth = mappingRow.ColumnDefinitions[0].ActualWidth;
+                double keyWidth = mappingRow.ColumnDefinitions[1].ActualWidth;
+                double headerWidth = keyHeader.Bounds.Width;
+                window.Width += 110;
+                Dispatcher.UIThread.RunJobs();
+                window.UpdateLayout();
+                mappingRow.ColumnDefinitions[0].ActualWidth.Should().Be(commandWidth);
+                mappingRow.ColumnDefinitions[1].ActualWidth.Should().BeApproximately(keyWidth + 110, 1);
+                keyHeader.Bounds.Width.Should().BeApproximately(headerWidth + 110, 1);
+
                 mappings.SelectedIndex = commitIndex;
                 clear.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
                 settings.Items.Cast<HotkeySettings>().ElementAt(browseIndex).Commands![commitIndex].KeyData.Should()
@@ -2552,7 +3146,7 @@ public sealed class SettingsDialogTests
         }
         finally
         {
-            AppSettings.SerializedHotkeys = serializedHotkeys!;
+            AppSettings.SerializedHotkeys.Value = serializedHotkeys!;
         }
     }
 
@@ -2629,16 +3223,16 @@ public sealed class SettingsDialogTests
         bool originalForcedPush = AppSettings.CommitAndPushForcedWhenAmend;
         try
         {
-            AppSettings.AlwaysShowCheckoutBranchDlg = true;
-            AppSettings.UseDefaultCheckoutBranchAction = false;
-            AppSettings.DontShowHelpImages = true;
-            AppSettings.AlwaysShowAdvOpt = false;
-            AppSettings.CheckForUpdates = true;
-            AppSettings.CheckForReleaseCandidates = false;
+            AppSettings.AlwaysShowCheckoutBranchDlg.Value = true;
+            AppSettings.UseDefaultCheckoutBranchAction.Value = false;
+            AppSettings.DontShowHelpImages.Value = true;
+            AppSettings.AlwaysShowAdvOpt.Value = false;
+            AppSettings.CheckForUpdates.Value = true;
+            AppSettings.CheckForReleaseCandidates.Value = false;
             AppSettings.UseConsoleEmulatorForCommands.Value = true;
             AppSettings.AutoNormaliseBranchName.Value = false;
             AppSettings.AutoNormaliseSymbol = "-";
-            AppSettings.CommitAndPushForcedWhenAmend = false;
+            AppSettings.CommitAndPushForcedWhenAmend.Value = false;
 
             AdvancedSettingsPage page = new();
             page.LoadSettings();
@@ -2682,29 +3276,29 @@ public sealed class SettingsDialogTests
             commitAndPushForcedWhenAmend.IsChecked = true;
             page.SaveSettings();
 
-            AppSettings.AlwaysShowCheckoutBranchDlg.Should().BeFalse();
-            AppSettings.UseDefaultCheckoutBranchAction.Should().BeTrue();
-            AppSettings.DontShowHelpImages.Should().BeFalse();
-            AppSettings.AlwaysShowAdvOpt.Should().BeTrue();
+            AppSettings.AlwaysShowCheckoutBranchDlg.Value.Should().BeFalse();
+            AppSettings.UseDefaultCheckoutBranchAction.Value.Should().BeTrue();
+            AppSettings.DontShowHelpImages.Value.Should().BeFalse();
+            AppSettings.AlwaysShowAdvOpt.Value.Should().BeTrue();
             AppSettings.AutoNormaliseBranchName.Value.Should().BeTrue();
             AppSettings.AutoNormaliseSymbol.Should().BeEmpty();
-            AppSettings.CommitAndPushForcedWhenAmend.Should().BeTrue();
-            AppSettings.CheckForUpdates.Should().BeTrue();
-            AppSettings.CheckForReleaseCandidates.Should().BeFalse();
+            AppSettings.CommitAndPushForcedWhenAmend.Value.Should().BeTrue();
+            AppSettings.CheckForUpdates.Value.Should().BeTrue();
+            AppSettings.CheckForReleaseCandidates.Value.Should().BeFalse();
             AppSettings.UseConsoleEmulatorForCommands.Value.Should().BeFalse();
         }
         finally
         {
-            AppSettings.AlwaysShowCheckoutBranchDlg = originalAlwaysShowCheckout;
-            AppSettings.UseDefaultCheckoutBranchAction = originalUseLocalChanges;
-            AppSettings.DontShowHelpImages = originalDontShowHelpImages;
-            AppSettings.AlwaysShowAdvOpt = originalAlwaysShowAdvanced;
-            AppSettings.CheckForUpdates = originalCheckForUpdates;
-            AppSettings.CheckForReleaseCandidates = originalCheckForReleaseCandidates;
+            AppSettings.AlwaysShowCheckoutBranchDlg.Value = originalAlwaysShowCheckout;
+            AppSettings.UseDefaultCheckoutBranchAction.Value = originalUseLocalChanges;
+            AppSettings.DontShowHelpImages.Value = originalDontShowHelpImages;
+            AppSettings.AlwaysShowAdvOpt.Value = originalAlwaysShowAdvanced;
+            AppSettings.CheckForUpdates.Value = originalCheckForUpdates;
+            AppSettings.CheckForReleaseCandidates.Value = originalCheckForReleaseCandidates;
             AppSettings.UseConsoleEmulatorForCommands.Value = originalConsoleEmulator;
             AppSettings.AutoNormaliseBranchName.Value = originalAutoNormalise;
             AppSettings.AutoNormaliseSymbol = originalAutoNormaliseSymbol;
-            AppSettings.CommitAndPushForcedWhenAmend = originalForcedPush;
+            AppSettings.CommitAndPushForcedWhenAmend.Value = originalForcedPush;
         }
     }
 
@@ -2739,8 +3333,8 @@ public sealed class SettingsDialogTests
             AppSettings.DontConfirmAddTrackingRef.Value = false;
             AppSettings.DontConfirmDeleteUnmergedBranch.Value = true;
             AppSettings.ConfirmBranchCheckout.Value = true;
-            AppSettings.AutoPopStashAfterPull = null;
-            AppSettings.AutoPopStashAfterCheckoutBranch = true;
+            AppSettings.AutoPopStashAfterPull.Value = null;
+            AppSettings.AutoPopStashAfterCheckoutBranch.Value = true;
             AppSettings.DontConfirmStashDrop.Value = false;
             AppSettings.DontConfirmResolveConflicts.Value = true;
             AppSettings.DontConfirmCommitAfterConflictsResolved.Value = false;
@@ -2814,8 +3408,8 @@ public sealed class SettingsDialogTests
             AppSettings.DontConfirmAddTrackingRef.Value.Should().BeTrue();
             AppSettings.DontConfirmDeleteUnmergedBranch.Value.Should().BeFalse();
             AppSettings.ConfirmBranchCheckout.Value.Should().BeFalse();
-            AppSettings.AutoPopStashAfterPull.Should().BeFalse();
-            AppSettings.AutoPopStashAfterCheckoutBranch.Should().BeNull();
+            AppSettings.AutoPopStashAfterPull.Value.Should().BeFalse();
+            AppSettings.AutoPopStashAfterCheckoutBranch.Value.Should().BeNull();
             AppSettings.DontConfirmStashDrop.Value.Should().BeTrue();
             AppSettings.DontConfirmResolveConflicts.Value.Should().BeFalse();
             AppSettings.DontConfirmCommitAfterConflictsResolved.Value.Should().BeTrue();
@@ -2834,8 +3428,8 @@ public sealed class SettingsDialogTests
             AppSettings.DontConfirmAddTrackingRef.Value = originalAddTrackingRef;
             AppSettings.DontConfirmDeleteUnmergedBranch.Value = originalDeleteUnmerged;
             AppSettings.ConfirmBranchCheckout.Value = originalBranchCheckout;
-            AppSettings.AutoPopStashAfterPull = originalAutoPopAfterPull;
-            AppSettings.AutoPopStashAfterCheckoutBranch = originalAutoPopAfterCheckout;
+            AppSettings.AutoPopStashAfterPull.Value = originalAutoPopAfterPull;
+            AppSettings.AutoPopStashAfterCheckoutBranch.Value = originalAutoPopAfterCheckout;
             AppSettings.DontConfirmStashDrop.Value = originalStashDrop;
             AppSettings.DontConfirmResolveConflicts.Value = originalResolveConflicts;
             AppSettings.DontConfirmCommitAfterConflictsResolved.Value = originalCommitAfterConflicts;
@@ -2943,13 +3537,13 @@ public sealed class SettingsDialogTests
             KeyEventArgs enterDown = new() { RoutedEvent = InputElement.KeyDownEvent, Key = Key.Enter };
             search.RaiseEvent(enterDown);
             enterDown.Handled.Should().BeTrue();
-            pages.SelectedItem.Should().BeOfType<TreeViewItem>().Which.Tag.Should().BeSameAs(first);
+            pages.SelectedItem.Should().BeAssignableTo<TreeViewItem>().Which.Tag.Should().BeSameAs(first);
 
             search.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyUpEvent, Key = Key.Enter });
-            pages.SelectedItem.Should().BeOfType<TreeViewItem>().Which.Tag.Should().BeSameAs(second);
+            pages.SelectedItem.Should().BeAssignableTo<TreeViewItem>().Which.Tag.Should().BeSameAs(second);
 
             search.RaiseEvent(new KeyEventArgs { RoutedEvent = InputElement.KeyUpEvent, Key = Key.Enter });
-            pages.SelectedItem.Should().BeOfType<TreeViewItem>().Which.Tag.Should().BeSameAs(first);
+            pages.SelectedItem.Should().BeAssignableTo<TreeViewItem>().Which.Tag.Should().BeSameAs(first);
         }
         finally
         {
@@ -3004,6 +3598,48 @@ public sealed class SettingsDialogTests
             search.Text = string.Empty;
             Dispatcher.UIThread.RunJobs();
             childNode.Classes.Should().NotContain("settings-search-match");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Settings_tree_should_publish_the_first_page_inside_nested_groups_once(bool goToPage)
+    {
+        SettingsTreeViewUserControl control = new();
+        RootGroup root = new();
+        InnerGroup inner = new();
+        TestPage leaf = new("Leaf settings");
+        control.AddSettingsPage(root, parentPageReference: null, icon: null);
+        control.AddSettingsPage(inner, root.PageReference, icon: null);
+        control.AddSettingsPage(leaf, inner.PageReference, icon: null);
+        List<SettingsPageSelectedEventArgs> selections = [];
+        control.SettingsPageSelected += (_, args) => selections.Add(args);
+        Window window = new() { Content = control, Width = 320, Height = 300 };
+        try
+        {
+            window.Show();
+            TreeView tree = control.FindControl<TreeView>("treeView1")!;
+            TreeViewItem rootNode = (TreeViewItem)tree.Items[0]!;
+            TreeViewItem innerNode = (TreeViewItem)rootNode.Items[0]!;
+            TreeViewItem leafNode = (TreeViewItem)innerNode.Items[0]!;
+            if (goToPage)
+            {
+                control.GotoPage(root.PageReference);
+            }
+            else
+            {
+                tree.SelectedItem = rootNode;
+            }
+
+            SettingsPageSelectedEventArgs selected = selections.Should().ContainSingle().Which;
+            selected.SettingsPage.Should().BeSameAs(leaf);
+            selected.IsTriggeredByGoto.Should().Be(goToPage);
+            tree.SelectedItem.Should().BeSameAs(leafNode);
         }
         finally
         {
@@ -3089,11 +3725,21 @@ public sealed class SettingsDialogTests
         }
     }
 
+    private sealed class InnerGroup : GroupSettingsPage
+    {
+        public InnerGroup()
+            : base("Inner group")
+        {
+        }
+    }
+
     private sealed class TestPage(string title, params string[] keywords) : ISettingsPage
     {
         public Control GuiControl { get; } = new Border();
 
-        public bool IsInstantSavePage => false;
+        public bool IsInstantSavePage { get; init; }
+
+        public Action? WhenShown { get; init; }
 
         public SettingsPageReference PageReference { get; } = new TestPageReference(Guid.NewGuid());
 
@@ -3109,6 +3755,7 @@ public sealed class SettingsDialogTests
 
         public void OnPageShown()
         {
+            WhenShown?.Invoke();
         }
 
         public void LoadSettings()

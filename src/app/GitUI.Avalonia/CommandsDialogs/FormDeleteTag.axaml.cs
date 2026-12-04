@@ -56,14 +56,22 @@ public sealed partial class FormDeleteTag : GitModuleForm
 
     private void OkClick(object? sender, EventArgs e)
     {
+        if (!IsVisible)
+        {
+            return;
+        }
+
         try
         {
             string tagName = Tags.Text ?? string.Empty;
-            Module.DeleteTag(tagName);
+            string? remote = deleteTag.IsChecked == true ? remotesComboboxControl1.SelectedRemote : null;
+            IGitModule module = Module;
+            module.DeleteTag(tagName);
 
-            if (deleteTag.IsChecked == true && !string.IsNullOrEmpty(tagName))
+            // The Git wait can yield to Close all before the optional remote command.
+            if (remote is not null && tagName.Length != 0 && !HasClosed)
             {
-                RemoveRemoteTag(tagName);
+                RemoveRemoteTag(tagName, remote, module);
             }
 
             DialogResult = WinFormsShims.DialogResult.OK;
@@ -74,13 +82,16 @@ public sealed partial class FormDeleteTag : GitModuleForm
             Trace.WriteLine(ex.Message);
 
             // Use the same modal error presentation as the native Create Tag dialog.
-            MessageBoxes.Show(this, ex.Message, TranslatedStrings.Error, WinFormsShims.MessageBoxButtons.OK, WinFormsShims.MessageBoxIcon.Error);
+            if (IsVisible)
+            {
+                MessageBoxes.Show(this, ex.Message, TranslatedStrings.Error, WinFormsShims.MessageBoxButtons.OK, WinFormsShims.MessageBoxIcon.Error);
+            }
         }
     }
 
-    private void RemoveRemoteTag(string tagName)
+    // A before-push script can close this window or change the repository.
+    private void RemoveRemoteTag(string tagName, string remote, IGitModule module)
     {
-        string remote = remotesComboboxControl1.SelectedRemote;
         ArgumentString pushCommand = new GitArgumentBuilder("push")
         {
             remote.Quote(),
@@ -88,7 +99,7 @@ public sealed partial class FormDeleteTag : GitModuleForm
         };
 
         bool success = ScriptsRunner.RunEventScripts(ScriptEvent.BeforePush, this);
-        if (!success)
+        if (!success || HasClosed || !ReferenceEquals(Module, module))
         {
             return;
         }
@@ -109,7 +120,8 @@ public sealed partial class FormDeleteTag : GitModuleForm
         ////Text = string.Format(_deleteFromCaption.Text, currentRemote),
         form.ShowDialog(this);
 
-        if (remotePushSucceeded && !Module.InTheMiddleOfAction() && !form.ErrorOccurred())
+        // Close all can arrive while the remote process runs.
+        if (remotePushSucceeded && !HasClosed && !module.InTheMiddleOfAction() && !form.ErrorOccurred())
         {
             ScriptsRunner.RunEventScripts(ScriptEvent.AfterPush, this);
         }

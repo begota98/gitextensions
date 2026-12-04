@@ -17,11 +17,14 @@ internal static class SourceInventoryReader
     {
         string fullRoot = Path.GetFullPath(root);
         string className = typeName[(typeName.LastIndexOf('.') + 1)..];
+        string[] codeFiles = Directory.GetFiles(fullRoot, "*.cs", SearchOption.AllDirectories);
+        IReadOnlyDictionary<string, HashSet<string>>? applicationProperties = isTwin
+            ? null
+            : DesignerPropertyInventory.ReadApplicationProperties(codeFiles);
         List<MutablePart> parts = [];
-        foreach (string file in Directory.EnumerateFiles(fullRoot, "*.cs", SearchOption.AllDirectories)
-                     .OrderBy(path => path, StringComparer.Ordinal))
+        foreach (string file in codeFiles.OrderBy(path => path, StringComparer.Ordinal))
         {
-            ReadCSharp(fullRoot, file, typeName, className, isTwin, parts);
+            ReadCSharp(fullRoot, file, typeName, className, isTwin, parts, applicationProperties);
         }
 
         if (isTwin)
@@ -46,7 +49,9 @@ internal static class SourceInventoryReader
         string typeName,
         IReadOnlySet<string> englishKeys,
         bool isTwin,
-        IEnumerable<string> files)
+        IEnumerable<string> files,
+        IReadOnlyDictionary<string, string>? mappedDesigners = null,
+        IReadOnlyDictionary<string, HashSet<string>>? applicationProperties = null)
     {
         string fullRoot = Path.GetFullPath(root);
         string className = typeName[(typeName.LastIndexOf('.') + 1)..];
@@ -58,12 +63,12 @@ internal static class SourceInventoryReader
             {
                 if (isTwin)
                 {
-                    ReadAxaml(fullRoot, file, typeName, englishKeys, parts);
+                    ReadAxaml(fullRoot, file, typeName, englishKeys, parts, mappedDesigners?.GetValueOrDefault(file));
                 }
             }
             else if (file.EndsWith(".cs", StringComparison.OrdinalIgnoreCase))
             {
-                ReadCSharp(fullRoot, file, typeName, className, isTwin, parts);
+                ReadCSharp(fullRoot, file, typeName, className, isTwin, parts, applicationProperties);
             }
         }
 
@@ -119,6 +124,7 @@ internal static class SourceInventoryReader
             "*.cs",
             SearchOption.AllDirectories);
         string className = typeName[(typeName.LastIndexOf('.') + 1)..];
+        string? designerCategory = null;
         foreach (string file in sourceFiles.Select(Path.GetFullPath).Distinct(StringComparer.Ordinal)
                      .OrderBy(path => path, StringComparer.Ordinal))
         {
@@ -143,9 +149,22 @@ internal static class SourceInventoryReader
             {
                 return literal.Token.ValueText;
             }
+
+            if (Path.GetFileName(file) == $"{className}.Designer.cs")
+            {
+                designerCategory = declaration?.Members.OfType<MethodDeclarationSyntax>()
+                    .FirstOrDefault(method => method.Identifier.ValueText == "InitializeComponent")?.Body?.Statements
+                    .OfType<ExpressionStatementSyntax>()
+                    .Select(statement => statement.Expression)
+                    .OfType<AssignmentExpressionSyntax>()
+                    .Where(assignment => assignment.Left is IdentifierNameSyntax { Identifier.ValueText: "Name" }
+                        or MemberAccessExpressionSyntax { Expression: ThisExpressionSyntax, Name.Identifier.ValueText: "Name" })
+                    .Select(assignment => GetStaticTranslationName(assignment.Right))
+                    .FirstOrDefault(name => !string.IsNullOrEmpty(name)) ?? designerCategory;
+            }
         }
 
-        return null;
+        return designerCategory;
     }
 
     private static SourceInventory CreateInventory(
@@ -160,7 +179,14 @@ internal static class SourceInventoryReader
                 Path.GetFileName(part.Path),
                 $"{className}.Designer.cs",
                 StringComparison.Ordinal));
-        List<TranslationKeyEntry> keys = parts.SelectMany(part => part.TranslationKeys)
+        bool projectControlTranslations = !parts.Any(part => part.SuppressControlTranslations);
+        HashSet<string> potentiallyVisibleColumns = parts.SelectMany(part => part.PotentiallyVisibleColumns).ToHashSet(StringComparer.Ordinal);
+        HashSet<string> runtimeTranslatedCaptions = parts.SelectMany(part => part.RuntimeTranslatedCaptions).ToHashSet(StringComparer.Ordinal);
+        List<TranslationKeyEntry> keys = parts.SelectMany(part => part.TranslationKeys.Concat(
+                part.ControlTranslationKeys.Where(key => (projectControlTranslations
+                    && (!part.HiddenColumnCaptionKeys.Contains(key.Key) || potentiallyVisibleColumns.Contains(key.Key))
+                    && (isTwin || !runtimeTranslatedCaptions.Contains(key.Key) || !englishKeys.Contains($"_{key.Key}")))
+                    || (!isTwin && englishKeys.Contains(key.Key)))))
             .GroupBy(entry => (entry.Key, entry.Origin))
             .Select(group => group.First() with { InEnglishCatalog = englishKeys.Contains(group.Key.Key) })
             .OrderBy(entry => entry.Key, StringComparer.Ordinal)
@@ -174,7 +200,8 @@ internal static class SourceInventoryReader
                 .Select(part => new SourcePart
                 {
                     Path = part.Path,
-                    ExpectedTwinPath = !isTwin ? GetExpectedTwinPath(part.Path, className, hasDesignerPart) : null
+                    ExpectedTwinPath = !isTwin ? GetExpectedTwinPath(part.Path, className, hasDesignerPart) : null,
+                    IsAbstractDesignerMarker = part.IsAbstractDesignerMarker
                 })
                 .ToArray(),
             Members = parts.SelectMany(part => part.Members)
@@ -207,6 +234,10 @@ internal static class SourceInventoryReader
                 .ThenBy(entry => entry.Part, StringComparer.Ordinal)
                 .ToArray(),
             TranslationKeys = keys,
+            DesignerProperties = parts.SelectMany(part => part.DesignerProperties)
+                .OrderBy(entry => entry.Part, StringComparer.Ordinal)
+                .ThenBy(entry => entry.Line)
+                .ToArray(),
             Comments = parts.SelectMany(part => part.Comments)
                 .OrderBy(entry => entry.Part, StringComparer.Ordinal)
                 .ThenBy(entry => entry.Line)
@@ -223,7 +254,8 @@ internal static class SourceInventoryReader
         string typeName,
         string className,
         bool isTwin,
-        List<MutablePart> parts)
+        List<MutablePart> parts,
+        IReadOnlyDictionary<string, HashSet<string>>? applicationProperties)
     {
         string text = File.ReadAllText(file);
         SyntaxTree tree = CSharpSyntaxTree.ParseText(text, new CSharpParseOptions(LanguageVersion.Preview));
@@ -237,7 +269,10 @@ internal static class SourceInventoryReader
             }
 
             string relativePath = NormalizePath(Path.GetRelativePath(root, file));
-            MutablePart part = new(relativePath);
+            MutablePart part = new(relativePath)
+            {
+                SuppressControlTranslations = SuppressesControlTranslations(declaration)
+            };
             ExtractMembers(declaration, part, classifyWinFormsOnly: !isTwin);
             ExtractEventWiring(declaration, part);
             ExtractMenus(declaration, part);
@@ -246,9 +281,25 @@ internal static class SourceInventoryReader
             ExtractTranslationStrings(declaration, className, part);
             ExtractExplicitTranslationKeys(declaration, className, part);
             ExtractDesignerTranslationKeys(declaration, className, part);
+            part.DesignerProperties.AddRange(DesignerPropertyInventory.FromCode(declaration, relativePath, isTwin, applicationProperties));
             ExtractComments(declaration, tree, part);
             parts.Add(part);
         }
+    }
+
+    private static bool SuppressesControlTranslations(TypeDeclarationSyntax declaration)
+    {
+        if (declaration.AttributeLists.SelectMany(list => list.Attributes)
+            .Any(attribute => attribute.Name.ToString() is "Untranslated" or "UntranslatedAttribute"))
+        {
+            return true;
+        }
+
+        return declaration.BaseList is { Types.Count: > 0 } baseList
+            && baseList.Types[0].Type.ToString() is "Form" or "UserControl"
+                or "System.Windows.Forms.Form" or "System.Windows.Forms.UserControl"
+                or "Avalonia.Controls.UserControl"
+            && !baseList.Types.Skip(1).Any(type => type.Type.ToString().Split('.')[^1] == "ITranslate");
     }
 
     private static void ExtractComments(
@@ -819,9 +870,35 @@ internal static class SourceInventoryReader
 
             foreach (ArgumentSyntax argument in invocation.ArgumentList.Arguments)
             {
-                part.HotkeyCommandIds.Add(Normalize(argument.Expression));
+                if (!IsSelectedHotkeyCommand(argument.Expression))
+                {
+                    part.HotkeyCommandIds.Add(Normalize(argument.Expression));
+                }
             }
         }
+    }
+
+    private static bool IsSelectedHotkeyCommand(ExpressionSyntax expression)
+    {
+        if (expression is not MemberAccessExpressionSyntax access
+            || access.Expression is not IdentifierNameSyntax selection
+            || access.Name.Identifier.ValueText != "CommandCode"
+            || access.FirstAncestorOrSelf<MethodDeclarationSyntax>()?.Body is not { } body)
+        {
+            return false;
+        }
+
+        // A configured HotkeyCommand supplies its ID at runtime, after key dispatch.
+        return body.DescendantNodes().OfType<LocalDeclarationStatementSyntax>().Any(declaration =>
+            declaration.SpanStart < access.SpanStart
+            && declaration.Parent is BlockSyntax scope && scope.Span.Contains(access.Span)
+            && IsHotkeyCommandType(declaration.Declaration.Type)
+            && declaration.Declaration.Variables.Any(variable => variable.Identifier.ValueText == selection.Identifier.ValueText));
+
+        static bool IsHotkeyCommandType(TypeSyntax type)
+            => (type is NullableTypeSyntax nullable ? nullable.ElementType : type) is
+                IdentifierNameSyntax { Identifier.ValueText: "HotkeyCommand" }
+                or QualifiedNameSyntax { Right.Identifier.ValueText: "HotkeyCommand" };
     }
 
     private static void ExtractSettings(TypeDeclarationSyntax declaration, MutablePart part)
@@ -1046,6 +1123,11 @@ internal static class SourceInventoryReader
             return true;
         }
 
+        return IsStringEmpty(expression);
+    }
+
+    private static bool IsStringEmpty(ExpressionSyntax expression)
+    {
         return expression is MemberAccessExpressionSyntax { Name.Identifier.ValueText: "Empty" } member
             && (member.Expression is PredefinedTypeSyntax { Keyword.ValueText: "string" }
                 || member.Expression is IdentifierNameSyntax { Identifier.ValueText: "String" });
@@ -1056,31 +1138,96 @@ internal static class SourceInventoryReader
         string className,
         MutablePart part)
     {
+        AssignmentExpressionSyntax[] assignments = declaration.DescendantNodes().OfType<AssignmentExpressionSyntax>().ToArray();
+        foreach (AssignmentExpressionSyntax assignment in assignments)
+        {
+            if (assignment.Left is not MemberAccessExpressionSyntax access
+                || GetControlName(access.Expression) is not { Length: > 0 } control)
+            {
+                continue;
+            }
+
+            if (access.Name.Identifier.ValueText == "Visible" && !assignment.Right.IsKind(SyntaxKind.FalseLiteralExpression))
+            {
+                part.PotentiallyVisibleColumns.Add($"{control}.Text");
+            }
+
+            if (access.Name.Identifier.ValueText == "Text"
+                && assignment.FirstAncestorOrSelf<ConstructorDeclarationSyntax>() is not null
+                && assignment.Right.DescendantNodesAndSelf().OfType<IdentifierNameSyntax>()
+                    .Any(name => name.Identifier.ValueText == $"_{control}"))
+            {
+                // A constructor can compose a caption from its catalog-backed TranslationString.
+                part.RuntimeTranslatedCaptions.Add($"{control}.Text");
+            }
+        }
+
         if (!part.Path.EndsWith(".Designer.cs", StringComparison.Ordinal))
         {
             return;
         }
 
-        foreach (AssignmentExpressionSyntax assignment in declaration.DescendantNodes().OfType<AssignmentExpressionSyntax>())
+        // GenerateMember=false controls are constructor locals. The runtime extractor enumerates fields.
+        MethodDeclarationSyntax? initialize = declaration.Members.OfType<MethodDeclarationSyntax>()
+            .FirstOrDefault(method => method.Identifier.ValueText == "InitializeComponent");
+        HashSet<string> localNames = initialize?.Body?.Statements.OfType<LocalDeclarationStatementSyntax>()
+            .SelectMany(statement => statement.Declaration.Variables)
+            .Select(variable => variable.Identifier.ValueText)
+            .ToHashSet(StringComparer.Ordinal) ?? [];
+
+        HashSet<string> gridColumns = declaration.Members.OfType<FieldDeclarationSyntax>()
+            .Where(field => IsDataGridColumn(field.Declaration.Type))
+            .SelectMany(field => field.Declaration.Variables)
+            .Select(variable => variable.Identifier.ValueText)
+            .ToHashSet(StringComparer.Ordinal);
+
+        foreach (AssignmentExpressionSyntax assignment in assignments)
         {
-            if (assignment.Left is not MemberAccessExpressionSyntax { Name.Identifier.ValueText: var property } access
-                || property is not ("Text" or "HeaderText" or "Watermark"))
+            if (assignment.Left is not MemberAccessExpressionSyntax { Name.Identifier.ValueText: var property } access)
             {
                 continue;
             }
 
-            string control = access.Expression switch
+            string control = GetControlName(access.Expression);
+            if (property == "Visible" && assignment.Right.IsKind(SyntaxKind.FalseLiteralExpression) && gridColumns.Contains(control))
             {
-                IdentifierNameSyntax identifier => identifier.Identifier.ValueText,
-                MemberAccessExpressionSyntax member => member.Name.Identifier.ValueText,
-                _ => string.Empty
-            };
-            if (!string.IsNullOrEmpty(control))
+                // The WinForms translation service projects HeaderText only for a visible DataGridView column.
+                part.HiddenColumnCaptionKeys.Add($"{control}.Text");
+            }
+
+            if (property is not ("Text" or "HeaderText" or "Watermark")
+                || assignment.Right.IsKind(SyntaxKind.NullLiteralExpression)
+                || (GetStaticTranslationName(assignment.Right) is { } text && !text.Any(char.IsLetter))
+                || IsStringEmpty(assignment.Right))
             {
-                part.TranslationKeys.Add(NewTranslationKey(
+                continue;
+            }
+
+            if (access.Expression is IdentifierNameSyntax local && localNames.Contains(local.Identifier.ValueText)
+                && assignment.FirstAncestorOrSelf<MethodDeclarationSyntax>()?.Span == initialize?.Span)
+            {
+                continue;
+            }
+
+            if (!string.IsNullOrEmpty(control) && !control.StartsWith("_NO_TRANSLATE_", StringComparison.Ordinal))
+            {
+                part.ControlTranslationKeys.Add(NewTranslationKey(
                     $"{control}.{(property == "Watermark" ? property : "Text")}",
                     $"{part.Path}:{className}.{control}"));
             }
+        }
+
+        static string GetControlName(ExpressionSyntax expression) => expression switch
+        {
+            IdentifierNameSyntax identifier => identifier.Identifier.ValueText,
+            MemberAccessExpressionSyntax member => member.Name.Identifier.ValueText,
+            _ => string.Empty
+        };
+
+        static bool IsDataGridColumn(TypeSyntax type)
+        {
+            string name = type is QualifiedNameSyntax qualified ? qualified.Right.Identifier.ValueText : type.ToString();
+            return name.StartsWith("DataGridView", StringComparison.Ordinal) && name.EndsWith("Column", StringComparison.Ordinal);
         }
     }
 
@@ -1089,7 +1236,8 @@ internal static class SourceInventoryReader
         string file,
         string typeName,
         IReadOnlySet<string> englishKeys,
-        List<MutablePart> parts)
+        List<MutablePart> parts,
+        string? originalCodeFile = null)
     {
         XDocument document;
         try
@@ -1103,14 +1251,26 @@ internal static class SourceInventoryReader
 
         XElement? rootElement = document.Root;
         XNamespace x = "http://schemas.microsoft.com/winfx/2006/xaml";
-        if (rootElement is null
-            || !string.Equals((string?)rootElement.Attribute(x + "Class"), typeName, StringComparison.Ordinal))
+        if (rootElement is null)
         {
             return;
         }
 
         string relativePath = NormalizePath(Path.GetRelativePath(root, file));
+        XAttribute? declaredClass = rootElement.Attribute(x + "Class");
+        if (declaredClass?.Value != typeName)
+        {
+            if (declaredClass is null && originalCodeFile is not null
+                && IsAbstractDesignerMarker(root, relativePath, typeName, rootElement, originalCodeFile))
+            {
+                parts.Add(new MutablePart(relativePath) { IsAbstractDesignerMarker = true });
+            }
+
+            return;
+        }
+
         MutablePart part = new(relativePath);
+        part.DesignerProperties.AddRange(DesignerPropertyInventory.FromMarkup(rootElement, relativePath));
         Dictionary<XElement, string> menuNames = [];
         foreach (XElement element in rootElement.DescendantsAndSelf())
         {
@@ -1126,26 +1286,24 @@ internal static class SourceInventoryReader
             // AXAML x:Name generates the field that the WinForms Designer declares explicitly.
             part.Members.Add(NewMember(part.Path, part.Members.Count, "field", name, accessibility, $"{kind} {name}"));
             XElement[] contentChildren = element.Elements().Take(2).ToArray();
-            bool hasNestedTextContent = kind != "Panel"
+            string? nestedText = kind != "Panel"
                 && contentChildren.Length == 1
                 && (contentChildren[0].Name.LocalName == "TextBlock"
                     || (contentChildren[0].Name.LocalName == "AccessText"
                         && kind is "RadioButton" or "CheckBox" or "Button" or "ToggleButton" or "Label" or "ContentControl"))
-                && contentChildren[0].Attribute("Text") is not null;
+                ? (string?)contentChildren[0].Attribute("Text")
+                : null;
             bool translateText = !element.Attributes().Any(attribute =>
                 (attribute.Name.LocalName == "TranslateText"
                     || attribute.Name.LocalName.EndsWith(".TranslateText", StringComparison.Ordinal))
                 && string.Equals(attribute.Value, "False", StringComparison.OrdinalIgnoreCase));
-            string? translatedProperty = translateText
-                && (element.Attribute("Header") is not null
-                    || element.Attribute("Content") is not null
-                    || element.Attribute("Text") is not null
-                    || hasNestedTextContent)
-                    ? "Text"
-                    : element.Attribute("Watermark") is not null ? "Watermark" : null;
-            if (translatedProperty is not null)
+            string? text = (string?)element.Attribute("Header") ?? (string?)element.Attribute("Content")
+                ?? (string?)element.Attribute("Text") ?? nestedText;
+            string? translatedProperty = translateText && text?.Any(char.IsLetter) is true ? "Text"
+                : ((string?)element.Attribute("Watermark"))?.Any(char.IsLetter) is true ? "Watermark" : null;
+            if (translatedProperty is not null && !name.StartsWith("_NO_TRANSLATE_", StringComparison.Ordinal))
             {
-                part.TranslationKeys.Add(new TranslationKeyEntry
+                part.ControlTranslationKeys.Add(new TranslationKeyEntry
                 {
                     Key = $"{name}.{translatedProperty}",
                     Origin = $"{part.Path}:{kind}",
@@ -1196,6 +1354,52 @@ internal static class SourceInventoryReader
     private static bool IsMenuSeparatorElement(string localName) =>
         localName is "Separator" or "ToolStripSeparator";
 
+    // parity-scaffolding: Verifies an uncompiled placeholder for the corresponding abstract Designer part.
+    private static bool IsAbstractDesignerMarker(string root, string relativePath, string typeName, XElement marker, string originalCodeFile)
+    {
+        XNamespace avalonia = "https://github.com/avaloniaui";
+        string className = typeName[(typeName.LastIndexOf('.') + 1)..];
+        if (marker.Name != avalonia + "UserControl"
+            || marker.HasElements
+            || !string.IsNullOrWhiteSpace(marker.Value)
+            || marker.Attributes().Any(attribute => !attribute.IsNamespaceDeclaration)
+            || Path.GetFileName(relativePath) != $"{className}.axaml")
+        {
+            return false;
+        }
+
+        string codeFile = Path.Combine(root, relativePath + ".cs");
+        string projectFile = Path.Combine(root, Path.GetFileName(Path.TrimEndingDirectorySeparator(root)) + ".csproj");
+        if (!File.Exists(projectFile) || !IsAbstractPartial(originalCodeFile, typeName) || !IsAbstractPartial(codeFile, typeName))
+        {
+            return false;
+        }
+
+        XElement[] xamlItems = [.. XDocument.Load(projectFile).Descendants("AvaloniaXaml")];
+        int removalIndex = Array.FindLastIndex(xamlItems, item =>
+            item.Attribute("Remove") is XAttribute remove
+            && NormalizePath(remove.Value) == relativePath
+            && item.AncestorsAndSelf().All(element => element.Attribute("Condition") is null));
+
+        // A later Include could make the marker an active XAML item again.
+        return removalIndex >= 0 && xamlItems.Skip(removalIndex + 1).All(item => item.Attribute("Include") is null);
+    }
+
+    // parity-scaffolding: Checks the matched code-behind declaration before accepting a classless marker.
+    private static bool IsAbstractPartial(string file, string typeName)
+    {
+        if (!File.Exists(file))
+        {
+            return false;
+        }
+
+        CompilationUnitSyntax code = CSharpSyntaxTree.ParseText(File.ReadAllText(file)).GetCompilationUnitRoot();
+        return code.DescendantNodes().OfType<ClassDeclarationSyntax>().Any(declaration =>
+            GetTypeName(declaration) == typeName
+            && declaration.Modifiers.Any(SyntaxKind.AbstractKeyword)
+            && declaration.Modifiers.Any(SyntaxKind.PartialKeyword));
+    }
+
     private static TranslationKeyEntry NewTranslationKey(string key, string origin) =>
         new()
         {
@@ -1242,6 +1446,10 @@ internal static class SourceInventoryReader
     {
         public string Path { get; } = path;
 
+        public bool IsAbstractDesignerMarker { get; init; }
+
+        public bool SuppressControlTranslations { get; init; }
+
         public List<MemberEntry> Members { get; } = [];
 
         public List<EventWireEntry> EventWiring { get; } = [];
@@ -1258,6 +1466,16 @@ internal static class SourceInventoryReader
 
         public List<TranslationKeyEntry> TranslationKeys { get; } = [];
 
+        public List<TranslationKeyEntry> ControlTranslationKeys { get; } = [];
+
+        public HashSet<string> PotentiallyVisibleColumns { get; } = new(StringComparer.Ordinal);
+
+        public HashSet<string> HiddenColumnCaptionKeys { get; } = new(StringComparer.Ordinal);
+
+        public HashSet<string> RuntimeTranslatedCaptions { get; } = new(StringComparer.Ordinal);
+
         public List<CommentEntry> Comments { get; } = [];
+
+        public List<DesignerPropertyEntry> DesignerProperties { get; } = [];
     }
 }

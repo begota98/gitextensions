@@ -1,4 +1,4 @@
-﻿using System.Diagnostics;
+using System.Diagnostics;
 using System.Diagnostics.CodeAnalysis;
 using Avalonia;
 using Avalonia.Automation;
@@ -216,9 +216,15 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
     private readonly IAppTitleGenerator? _appTitleGenerator;
     private readonly CancellationTokenSource _loadOperationsCancellationTokenSource = new();
 
+    // The native toolbar may have multiple asynchronous stash counts in flight.
+    private long _stashCountRequestVersion;
+
     private readonly IAheadBehindDataProvider? _aheadBehindDataProvider;
     private readonly IWindowsJumpListManager? _windowsJumpListManager;
     private readonly ISubmoduleStatusProvider? _submoduleStatusProvider;
+
+    // Native submodule windows share the process, with separate status and cancellation state.
+    private readonly bool _ownsSubmoduleStatusProvider;
     private readonly IScriptsManager? _scriptsManager;
 
     // The source adds SystemInformation.VerticalScrollBarWidth (17 pixels at 96 DPI) to its
@@ -305,7 +311,11 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
         _appTitleGenerator = commands.GetRequiredService<IAppTitleGenerator>();
         _windowsJumpListManager = commands.GetService(typeof(IWindowsJumpListManager)) as IWindowsJumpListManager;
         _scriptsManager = UICommands.GetService(typeof(IScriptsManager)) as IScriptsManager;
-        _submoduleStatusProvider = UICommands.GetService(typeof(ISubmoduleStatusProvider)) as ISubmoduleStatusProvider;
+        Func<ISubmoduleStatusProvider>? createSubmoduleStatusProvider =
+            UICommands.GetService(typeof(Func<ISubmoduleStatusProvider>)) as Func<ISubmoduleStatusProvider>;
+        _ownsSubmoduleStatusProvider = createSubmoduleStatusProvider is not null;
+        _submoduleStatusProvider = createSubmoduleStatusProvider?.Invoke()
+            ?? UICommands.GetService(typeof(ISubmoduleStatusProvider)) as ISubmoduleStatusProvider;
         if (_submoduleStatusProvider is not null)
         {
             _submoduleStatusProvider.StatusUpdating += SubmoduleStatusProvider_StatusUpdating;
@@ -331,6 +341,7 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
         _controller = new GpgInfoProvider(new GitGpgController(() => Module));
         _aheadBehindDataProvider = new AheadBehindDataProvider(() => Module.GitExecutable);
         RevisionGrid.SetAheadBehindDataProvider(_aheadBehindDataProvider);
+        repoObjectsTree.BindSubmoduleStatusProvider(_submoduleStatusProvider);
         repoObjectsTree.Initialize(_aheadBehindDataProvider, RevisionGrid.SetAndApplyBranchFilter, RevisionGrid, RevisionGrid);
         RevisionGrid.SuspendRefreshRevisions();
 
@@ -698,6 +709,7 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
         }
 
         _loadOperationsCancellationTokenSource.Cancel();
+        _buildReportTabPageExtension?.FillBuildReport(null);
         if (_submoduleStatusProvider is not null)
         {
             _submoduleStatusProvider.StatusUpdating -= SubmoduleStatusProvider_StatusUpdating;
@@ -712,6 +724,11 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
         revisionDiff.CancelBackgroundTasks();
         fileTree.CancelBackgroundTasks();
         _loadOperations.JoinPendingOperations();
+
+        if (_ownsSubmoduleStatusProvider)
+        {
+            _submoduleStatusProvider?.Dispose();
+        }
 
         // Avalonia does not dispose the child controls when the owner closes.
         ((IDisposable)revisionDiff).Dispose();
@@ -758,7 +775,7 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
             // Application close is requested, e.g. using the Taskbar context menu.
             // This request is directed to the main form also if a modal form like FormCommit is on top.
             // So forward the request and try to close the modal form.
-            GitExtensionsFormBase? modalForm = WindowsCloseRequests.FindModalForm();
+            Window? modalForm = WindowsCloseRequests.FindModalForm();
             modalForm?.Close();
 
             Close();
@@ -900,12 +917,23 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
             ThreadHelper.JoinableTaskFactory.Run(async () =>
                 {
                     await this.SwitchToMainThreadAsync();
-                    RefreshRevisions(e.GetRefs);
+                    RefreshCurrentRepository();
                 });
             return;
         }
 
-        RefreshRevisions(e.GetRefs);
+        RefreshCurrentRepository();
+
+        return;
+
+        void RefreshCurrentRepository()
+        {
+            // A previously queued notification may arrive after Browse replaces its commands.
+            if (TryGetUICommands(out IGitUICommands? current) && ReferenceEquals(current, e.GitUICommands))
+            {
+                RefreshRevisions(e.GetRefs);
+            }
+        }
     }
 
     /// <summary>
@@ -1262,7 +1290,6 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
         pluginsToolStripMenuItem.IsVisible = isValidWorkingDir;
         UpdateRepositoryHostsMenu();
         UpdatePluginMenu(isValidWorkingDir);
-        UpdateFetchAllVisibility();
         RefreshDefaultPullAction();
         toolsToolStripMenuItem.RefreshState(module.IsBareRepository());
 
@@ -1350,6 +1377,12 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
 
     private void OnActivate()
     {
+        // The native activation can be queued until after the window closes.
+        if (_loadOperationsCancellationTokenSource.IsCancellationRequested)
+        {
+            return;
+        }
+
         // check if we are in the middle of bisect
         notificationBarBisectInProgress.RefreshBisect();
 
@@ -1360,7 +1393,10 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
 
     private void UpdateStashCount()
     {
-        if (!AppSettings.ShowStashCount || !Module.IsValidGitWorkingDir() || Module.IsBareRepository())
+        // Only the latest native toolbar request owns the count, including requests that hide it.
+        long version = ++_stashCountRequestVersion;
+        IGitModule module = Module;
+        if (!AppSettings.ShowStashCount || !module.IsValidGitWorkingDir() || module.IsBareRepository())
         {
             toolStripSplitStash.Content = string.Empty;
             toolStripSplitStash.Classes.Set("gitextensions-icon-only", true);
@@ -1372,10 +1408,13 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
         {
             // Add a delay to not interfere with GUI updates when switching repository
             await Task.Delay(500, cancellationToken);
-            int result = Module.GetStashes(noLocks: true).Count;
+            int result = module.GetStashes(noLocks: true).Count;
             await _loadOperations.JoinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);
-            toolStripSplitStash.Content = $"({result})";
-            toolStripSplitStash.Classes.Set("gitextensions-icon-only", false);
+            if (version == _stashCountRequestVersion && ReferenceEquals(module, Module))
+            {
+                toolStripSplitStash.Content = $"({result})";
+                toolStripSplitStash.Classes.Set("gitextensions-icon-only", false);
+            }
         });
     }
 
@@ -1450,12 +1489,12 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
             return;
         }
 
-        _selectedRevisionUpdatedTargets |= UpdateTargets.CommitInfo;
-
         if (revision is null)
         {
             return;
         }
+
+        _selectedRevisionUpdatedTargets |= UpdateTargets.CommitInfo;
 
         IReadOnlyList<ObjectId> children = RevisionGrid.GetRevisionChildren(revision.ObjectId);
         RevisionInfo.SetRevisionWithChildren(revision, children);
@@ -1769,11 +1808,14 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
 
     private void QueueBranchCheckout(string branch = "")
     {
-        BranchSelectFlyout.Hide();
-
-        // MenuFlyout raises Click before it finishes dismissing its popup. The checkout flow
-        // may synchronously show a modal dialog, so let the popup complete first.
-        Dispatcher.UIThread.Post(() => UICommands.StartCheckoutBranch(this, branch));
+        IGitUICommands commands = UICommands;
+        MenuPopup.InvokeAfterClose(BranchSelectFlyout.Hide, () =>
+        {
+            if (!_loadOperationsCancellationTokenSource.IsCancellationRequested && ReferenceEquals(commands, UICommands))
+            {
+                commands.StartCheckoutBranch(this, branch);
+            }
+        });
     }
 
     private MenuFlyout BranchSelectFlyout => (MenuFlyout)branchSelect.Flyout!;
@@ -2337,15 +2379,12 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
             if (isValidGitWorkingDir)
             {
                 string path = Module.WorkingDir;
-                AppSettings.RecentWorkingDir = path;
+                AppSettings.RecentWorkingDir.Value = path;
 
                 HideDashboard();
             }
 
-            StringComparison pathComparison = OperatingSystem.IsWindows()
-                ? StringComparison.OrdinalIgnoreCase
-                : StringComparison.Ordinal;
-            if (!string.Equals(originalWorkingDir, Module.WorkingDir, pathComparison))
+            if (!string.Equals(originalWorkingDir, Module.WorkingDir, FileSystemPath.Comparison))
             {
                 ChangeTerminalActiveFolder(Module.WorkingDir);
 
@@ -3281,7 +3320,8 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
         }
 
         ToolTip.SetTip(toolStripButtonLevelUp, string.Empty);
-        string workingDirectory = Module.WorkingDir;
+        IGitUICommands commands = UICommands;
+        string workingDirectory = commands.Module.WorkingDir;
         CancellationToken cancellationToken = _loadOperationsCancellationTokenSource.Token;
         _loadOperations.FileAndForget(async () =>
         {
@@ -3293,10 +3333,23 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
                     updateStatus: AppSettings.ShowSubmoduleStatus);
                 if (AppSettings.ShowSubmoduleStatus)
                 {
+                    await _loadOperations.JoinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);
+                    if (!ReferenceEquals(commands, UICommands))
+                    {
+                        return;
+                    }
+
+                    await TaskScheduler.Default;
                     cancellationToken.ThrowIfCancellationRequested();
                     IReadOnlyList<GitItemStatus> status = new GitModule(
-                        UICommands.GetRequiredService<IGitExecutorProvider>(),
+                        commands.GetRequiredService<IGitExecutorProvider>(),
                         workingDirectory).GetAllChangedFilesWithSubmodulesStatus(cancellationToken);
+                    await _loadOperations.JoinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);
+                    if (!ReferenceEquals(commands, UICommands))
+                    {
+                        return;
+                    }
+
                     await _submoduleStatusProvider.UpdateSubmodulesStatusAsync(workingDirectory, status, forceUpdate: true);
                 }
             }
@@ -3306,7 +3359,10 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
             catch (GitCommands.Config.GitConfigurationException exception)
             {
                 await _loadOperations.JoinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);
-                MessageBoxes.ShowGitConfigurationExceptionMessage(this, exception);
+                if (ReferenceEquals(commands, UICommands))
+                {
+                    MessageBoxes.ShowGitConfigurationExceptionMessage(this, exception);
+                }
             }
         });
     }
@@ -3316,8 +3372,15 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
 
     private void SubmoduleStatusProvider_StatusUpdating(object? sender, EventArgs e)
     {
+        IGitUICommands commands = UICommands;
         Dispatcher.UIThread.Post(() =>
         {
+            // A native provider notification can already be queued when the window closes.
+            if (_loadOperationsCancellationTokenSource.IsCancellationRequested || !ReferenceEquals(commands, UICommands))
+            {
+                return;
+            }
+
             RemoveSubmoduleButtons();
             SubmoduleFlyout.Items.Add(new MenuItem { Header = _loading.Text });
         });
@@ -3327,7 +3390,8 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
     {
         Dispatcher.UIThread.Post(() =>
         {
-            if (e.Token.IsCancellationRequested)
+            if (_loadOperationsCancellationTokenSource.IsCancellationRequested || e.Token.IsCancellationRequested
+                || !SubmoduleTree.IsForCurrentModule(e.Info, Module))
             {
                 return;
             }
@@ -3818,7 +3882,7 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
     {
         ((IDisposable)fileToolStripMenuItem).Dispose();
         ToolStripMain.Dispose();
-        ToolStripFilters.Strip.Dispose();
+        ((IDisposable)ToolStripFilters).Dispose();
         ToolStripScripts.Dispose();
         base.OnClosed(e);
     }
@@ -3833,16 +3897,13 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
         WorktreeFlyout.Items.Clear();
         IReadOnlyList<GitWorktree> worktrees = Module.GetWorktrees();
         string currentWorkingDirectory = Module.WorkingDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
-        StringComparison comparison = OperatingSystem.IsWindows()
-            ? StringComparison.OrdinalIgnoreCase
-            : StringComparison.Ordinal;
 
         foreach (GitWorktree worktree in worktrees)
         {
             bool isCurrent = string.Equals(
                 worktree.Path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar),
                 currentWorkingDirectory,
-                comparison);
+                FileSystemPath.Comparison);
             string displayName = worktree.GetDisplayName(
                 Path.GetFileName(worktree.Path.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar)));
             MenuItem item = new()

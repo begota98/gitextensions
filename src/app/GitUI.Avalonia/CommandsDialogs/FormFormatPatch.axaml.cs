@@ -59,13 +59,14 @@ public partial class FormFormatPatch : GitModuleForm
     {
         if (Directory.Exists(OutputPath.Text))
         {
-            AppSettings.LastFormatPatchDir = OutputPath.Text;
+            AppSettings.LastFormatPatchDir.Value = OutputPath.Text;
         }
     }
 
     private void FormatPatch_Click(object sender, EventArgs e)
     {
-        if (string.IsNullOrEmpty(OutputPath.Text))
+        string? outputPath = OutputPath.Text;
+        if (string.IsNullOrEmpty(outputPath))
         {
             MessageBoxes.Show(this, _noOutputPathEnteredText.Text, TranslatedStrings.Error, MessageBoxButtons.OK, MessageBoxIcon.Error);
             return;
@@ -82,6 +83,7 @@ public partial class FormFormatPatch : GitModuleForm
             return;
         }
 
+        IGitModule module = Module;
         try
         {
             if (revisions.Count == 1)
@@ -89,14 +91,14 @@ public partial class FormFormatPatch : GitModuleForm
                 IReadOnlyList<ObjectId>? parents = revisions[0].ParentIds;
                 rev1 = parents?.Count > 0 ? parents[0].ToString() : "";
                 rev2 = revisions[0].Guid;
-                result = Module.FormatPatch(rev1, rev2, OutputPath.Text);
+                result = module.FormatPatch(rev1, rev2, outputPath);
             }
             else if (revisions.Count == 2)
             {
                 IReadOnlyList<ObjectId>? parents = revisions[0].ParentIds;
                 rev1 = parents?.Count > 0 ? parents[0].ToString() : "";
                 rev2 = revisions[1].Guid;
-                result = Module.FormatPatch(rev1, rev2, OutputPath.Text);
+                result = module.FormatPatch(rev1, rev2, outputPath);
             }
             else
             {
@@ -107,7 +109,7 @@ public partial class FormFormatPatch : GitModuleForm
                     IReadOnlyList<ObjectId>? parents = revision.ParentIds;
                     rev1 = parents?.Count > 0 ? parents[0].ToString() : "";
                     rev2 = revision.Guid;
-                    result += Module.FormatPatch(rev1, rev2, OutputPath.Text, n);
+                    result += module.FormatPatch(rev1, rev2, outputPath, n);
                 }
             }
         }

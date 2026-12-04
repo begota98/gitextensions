@@ -32,7 +32,7 @@ internal sealed class DateColumnProvider : ColumnProvider
             FontStyle = AppSettings.Font.Italic ? FontStyle.Italic : FontStyle.Normal,
             FontWeight = AppSettings.Font.Bold ? FontWeight.Bold : FontWeight.Normal,
         };
-        return WinFormsTextMeasurer.MeasureTextRenderer(text, DateTime.Now.ToString("G")).Width;
+        return WinFormsTextMeasurer.MeasureTextRendererLayoutWidth(text, DateTime.Now.ToString("G"));
     }
 
     public override void ApplySettings()
@@ -56,9 +56,7 @@ internal sealed class DateColumnProvider : ColumnProvider
     public override void OnCellFormatting(Control control, GitRevision revision)
     {
         DateTime dateTime = GetDate(revision, AppSettings.ShowAuthorDate);
-        ((TextBlock)control).Text = revision.IsArtificial
-            ? string.Empty
-            : FormatDate(dateTime, DateTime.Now, AppSettings.RelativeDate);
+        ((TextBlock)control).Text = FormatDate(dateTime, DateTime.Now, AppSettings.RelativeDate);
     }
 
     public override bool TryGetToolTip(double? x, GitRevision revision, [NotNullWhen(returnValue: true)] out string? toolTip)

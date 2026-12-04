@@ -15,6 +15,7 @@ using GitExtensions.Extensibility.Translations;
 using GitExtUtils;
 using GitUI;
 using GitUI.CommandsDialogs;
+using GitUI.HelperDialogs;
 using Microsoft.VisualStudio.Threading;
 using NSubstitute;
 using ResourceManager;
@@ -38,7 +39,7 @@ public sealed class RenameBranchTests
 
         _closeProcessDialog = AppSettings.CloseProcessDialog;
         _revisionGraphShowArtificialCommits = AppSettings.RevisionGraphShowArtificialCommits;
-        AppSettings.RevisionGraphShowArtificialCommits = false;
+        AppSettings.RevisionGraphShowArtificialCommits.Value = false;
 
         _serviceContainer = new ServiceContainer();
         GitExtUtils.ServiceContainerRegistry.RegisterServices(_serviceContainer);
@@ -61,8 +62,8 @@ public sealed class RenameBranchTests
     [TearDown]
     public void TearDown()
     {
-        AppSettings.CloseProcessDialog = _closeProcessDialog;
-        AppSettings.RevisionGraphShowArtificialCommits = _revisionGraphShowArtificialCommits;
+        AppSettings.CloseProcessDialog.Value = _closeProcessDialog;
+        AppSettings.RevisionGraphShowArtificialCommits.Value = _revisionGraphShowArtificialCommits;
         _serviceContainer.Dispose();
         TestDirectory.Delete(_workingDirectory);
     }
@@ -163,9 +164,49 @@ public sealed class RenameBranchTests
     }
 
     [AvaloniaTest]
+    public void Rename_click_should_block_a_second_click_while_Git_runs()
+    {
+        AppSettings.CloseProcessDialog.Value = true;
+        GitModule module = CreateRepositoryWithInitialCommit(branchName: "old-name");
+        GitUICommands commands = new(_serviceContainer, module);
+        using FormRenameBranch form = new(commands, "old-name");
+        form.Show();
+        TextBox branchName = form.FindControl<TextBox>("BranchNameTextBox")!;
+        Button rename = form.FindControl<Button>("Ok")!;
+        branchName.Text = "approved-name";
+        List<FormProcess> processes = [];
+        using IDisposable opened = Window.WindowOpenedEvent.AddClassHandler<FormProcess>((process, _) =>
+        {
+            processes.Add(process);
+            if (processes.Count == 1)
+            {
+                form.ClickControl(rename);
+            }
+        });
+        DateTime deadline = DateTime.UtcNow.AddSeconds(15);
+        using IDisposable closeProcess = DispatcherTimer.Run(() =>
+        {
+            if (processes.LastOrDefault() is { IsVisible: true } process
+                && (process.FindControl<Button>("Ok")!.IsEnabled || DateTime.UtcNow >= deadline))
+            {
+                process.Close();
+            }
+
+            return true;
+        }, TimeSpan.FromMilliseconds(20));
+
+        Dispatcher.UIThread.RunJobs();
+        form.ClickControl(rename);
+
+        processes.Should().ContainSingle().Which.ErrorOccurred().Should().BeFalse();
+        module.GetRefs(RefsFilter.Heads).Select(branch => branch.LocalName).Should().Equal("approved-name");
+        form.DialogResult.Should().Be(WinFormsShims.DialogResult.OK);
+    }
+
+    [AvaloniaTest]
     public void Rename_click_should_rename_a_branch_in_a_real_repository()
     {
-        AppSettings.CloseProcessDialog = true;
+        AppSettings.CloseProcessDialog.Value = true;
 
         GitModule module = CreateRepositoryWithInitialCommit(branchName: "old-name");
         GitUICommands commands = new(_serviceContainer, module);

@@ -80,6 +80,7 @@ partial class FileStatusList
     private readonly IFindFilePredicateProvider _findFilePredicateProvider = new FindFilePredicateProvider();
     private readonly IFileStatusListContextMenuController _itemContextMenuController = new FileStatusListContextMenuController();
     private readonly CancellationTokenSequence _interactiveAddResetChunkSequence = new();
+
     private readonly RememberFileContextMenuController _rememberFileContextMenuController = RememberFileContextMenuController.Default;
     private readonly TranslationString _aiCaption = new("AI prompt");
     private readonly TranslationString _aiNoChanges = new("No changes found for the selected files.");
@@ -929,9 +930,7 @@ partial class FileStatusList
     {
         if (GetSelectedAbsolutePath() is string path && File.Exists(path))
         {
-            // Framework constraint: finish closing the popup before opening the modal application chooser.
-            ItemContextMenu.Close();
-            Dispatcher.Post(() => OsShellUtil.OpenAs(path));
+            MenuPopup.InvokeAfterClose(ItemContextMenu.Close, () => OsShellUtil.OpenAs(path));
         }
     }
 
@@ -1065,6 +1064,7 @@ partial class FileStatusList
         }
 
         IGitModule module = Module;
+        TopLevel? topLevel = TopLevel.GetTopLevel(this);
         FullPathResolver fullPathResolver = new(() => module.WorkingDir);
 
         // The "new" state could change when resetting, allow user to tick the checkbox.
@@ -1079,7 +1079,7 @@ partial class FileStatusList
             hasExistingFiles,
             hasNewFiles,
             string.Format(_resetSelectedChangesText.Text, description));
-        if (resetType == FormResetChanges.ActionEnum.Cancel)
+        if (resetType == FormResetChanges.ActionEnum.Cancel || !OwnsReset(topLevel, module))
         {
             return;
         }
@@ -1093,11 +1093,17 @@ partial class FileStatusList
 
         void ResetSelectedItemsTo(bool resetToParent, bool resetAndDelete)
         {
-            // The native modal can dispatch a repository or selection refresh while the user reads it.
+            // A background refresh can replace the displayed group while Reset is open.
             try
             {
                 foreach (ObjectId id in resetToParent ? items.FirstIds() : items.SecondIds())
                 {
+                    // An error for a preceding group can leave time for a repository refresh or Close all.
+                    if (!OwnsReset(topLevel, module))
+                    {
+                        return;
+                    }
+
                     FileStatusItem[] group = [.. items.Where(item =>
                         (resetToParent ? item.FirstRevision?.ObjectId : item.SecondRevision.ObjectId) == id)];
                     if (resetToParent ? !CanResetToFirst(id, group) : !CanResetToSecond(id))
@@ -1117,7 +1123,7 @@ partial class FileStatusList
                         fullPathResolver,
                         out System.Text.StringBuilder output,
                         progressAction: null);
-                    if (output.Length > 0)
+                    if (output.Length > 0 && OwnsReset(topLevel, module))
                     {
                         MessageBoxes.Show(
                             GetOwner(),
@@ -1130,27 +1136,39 @@ partial class FileStatusList
             }
             finally
             {
-                RequestRefresh();
+                if (OwnsReset(topLevel, module))
+                {
+                    RequestRefresh();
+                }
             }
         }
     }
 
     private void ResetSubmoduleChanges_Click(object sender, EventArgs e)
     {
+        // A background submodule refresh can replace the list while Reset is open.
+        string[] submodules = [.. SelectedItems.Where(item => item.Item.IsSubmodule).Select(item => item.Item.Name).Distinct()];
+        IGitModule module = Module;
+        TopLevel? topLevel = TopLevel.GetTopLevel(this);
+
         // Show a form asking the user if they want to reset the changes.
         FormResetChanges.ActionEnum resetType = FormResetChanges.ShowResetDialog(GetOwner(), true, true);
-        if (resetType == FormResetChanges.ActionEnum.Cancel)
+        if (resetType == FormResetChanges.ActionEnum.Cancel || !OwnsReset(topLevel, module))
         {
             return;
         }
 
-        foreach (string name in SelectedItems.Where(item => item.Item.IsSubmodule).Select(item => item.Item.Name).Distinct())
+        foreach (string name in submodules)
         {
-            Module.GetSubmodule(name).ResetAllChanges(clean: resetType == FormResetChanges.ActionEnum.ResetAndDelete);
+            module.GetSubmodule(name).ResetAllChanges(clean: resetType == FormResetChanges.ActionEnum.ResetAndDelete);
         }
 
         RequestRefresh();
     }
+
+    // A background refresh can rebind the list before the confirmed operation resumes.
+    private bool OwnsReset(TopLevel? topLevel, IGitModule module)
+        => ReferenceEquals(TopLevel.GetTopLevel(this), topLevel) && ReferenceEquals(Module, module);
 
     private void SaveAs_Click(object sender, EventArgs e)
     {
@@ -1391,7 +1409,7 @@ partial class FileStatusList
         tsmiOpenWorkingDirectoryFileWith.IsVisible = canOpenFile;
 
         bool canIgnoreFiles = selectionInfo.IsAnyItemWorkTree && !isSubmodule;
-        bool canStopTracking = isSingleFile && selectionInfo.IsAnyTracked;
+        bool canStopTracking = _revisionDiffController.ShouldShowMenuStopTracking(selectionInfo);
 
         sepIgnore.IsVisible = canIgnoreFiles || canStopTracking;
 
@@ -1496,7 +1514,7 @@ partial class FileStatusList
     }
 
     private WinFormsShims.IWin32Window? GetOwner()
-        => TopLevel.GetTopLevel(this) as WinFormsShims.IWin32Window;
+        => ApplicationForms.FindTopLevel(this) as WinFormsShims.IWin32Window;
 
     private static string? GetCustomTool(object? sender)
         => (sender as MenuItem)?.Tag as string;
@@ -1504,8 +1522,7 @@ partial class FileStatusList
     private async Task SaveAsAsync()
     {
         FileStatusItem[] selected = [.. SelectedItems];
-        TopLevel? topLevel = TopLevel.GetTopLevel(this);
-        if (selected.Length == 0 || topLevel is null)
+        if (selected.Length == 0)
         {
             return;
         }
@@ -1513,26 +1530,13 @@ partial class FileStatusList
         IGitModule module = Module;
         string commonDirectory = StatusSorter.GetCommonDirectory(selected.Select(item => item.Item.Path)).Value;
         string? sourceDirectory = _fullPathResolver.Resolve(commonDirectory.Length == 0 ? "." : commonDirectory);
-        IXdgDesktopPortal portal = UICommands.GetService(typeof(IXdgDesktopPortal)) as IXdgDesktopPortal ?? new XdgDesktopPortal();
-        if (!await PortalPickerGuard.IsAvailableAsync(portal) || !IsPickerOwnerCurrent())
-        {
-            return;
-        }
-
-        IStorageProvider storageProvider = topLevel.StorageProvider;
-        IStorageFolder? startLocation = sourceDirectory is null ? null : await storageProvider.TryGetFolderFromPathAsync(sourceDirectory);
-        if (!IsPickerOwnerCurrent())
-        {
-            return;
-        }
 
         if (selected.Length == 1)
         {
             FileStatusItem item = selected[0];
             string extension = Path.GetExtension(item.Item.Name);
-            string? target = await PortalPickerGuard.SaveFilePathAsync(storageProvider, new FilePickerSaveOptions
+            string? target = await NativePicker.PickPathAsync(this, new FilePickerSaveOptions
             {
-                SuggestedStartLocation = startLocation,
                 SuggestedFileName = Path.GetFileName(item.Item.Name),
                 DefaultExtension = extension.Length == 0 ? null : extension[1..],
                 FileTypeChoices =
@@ -1546,8 +1550,8 @@ partial class FileStatusList
                         Patterns = ["*"]
                     }
                 ]
-            }, portal, OperatingSystem.IsLinux);
-            if (target is not null && IsPickerOwnerCurrent())
+            }, sourceDirectory);
+            if (target is not null && IsPickerRepositoryCurrent())
             {
                 await SaveFileAsync(item, target, createDirectory: false);
             }
@@ -1555,12 +1559,8 @@ partial class FileStatusList
             return;
         }
 
-        IReadOnlyList<IStorageFolder> folders = await PortalPickerGuard.OpenFolderPickerAsync(storageProvider, new FolderPickerOpenOptions
-        {
-            AllowMultiple = false,
-            SuggestedStartLocation = startLocation,
-        }, portal, OperatingSystem.IsLinux);
-        if (folders is not [IStorageFolder folder] || !IsPickerOwnerCurrent())
+        IReadOnlyList<string> folders = await NativePicker.PickPathsAsync(this, new FolderPickerOpenOptions(), sourceDirectory);
+        if (folders is not [string folder] || !IsPickerRepositoryCurrent())
         {
             return;
         }
@@ -1569,14 +1569,13 @@ partial class FileStatusList
         int relativeStart = commonDirectory.Length == 0 ? 0 : commonDirectory.Length + 1;
         foreach (FileStatusItem item in selected)
         {
-            string target = Path.Combine(folder.Path.LocalPath, item.Item.Name[relativeStart..].ToNativePath());
+            string target = Path.Combine(folder, item.Item.Name[relativeStart..].ToNativePath());
             await SaveFileAsync(item, target, createDirectory: true);
         }
 
-        // A native picker can reply after this control detaches or its repository changes.
-        bool IsPickerOwnerCurrent()
-            => topLevel is { IsVisible: true } && ReferenceEquals(topLevel, TopLevel.GetTopLevel(this))
-                && TryGetUICommandsDirect(out IGitUICommands? commands) && ReferenceEquals(module, commands.Module);
+        // A repository switch can replace the command source while this view stays attached.
+        bool IsPickerRepositoryCurrent()
+            => TryGetUICommandsDirect(out IGitUICommands? commands) && ReferenceEquals(module, commands.Module);
 
         async Task SaveFileAsync(FileStatusItem item, string target, bool createDirectory)
         {

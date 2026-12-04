@@ -88,7 +88,7 @@ public sealed partial class SettingsTreeViewUserControl : UserControl
                 new TextBlock { Text = page.GetTitle(), VerticalAlignment = Avalonia.Layout.VerticalAlignment.Center },
             },
         };
-        TreeViewItem node = new() { Header = header };
+        TreeViewItem node = new NativeTreeViewItem { Header = header };
         treeNodeCollection.Add(node);
         _parents.Add(node, parent);
         return node;
@@ -117,8 +117,14 @@ public sealed partial class SettingsTreeViewUserControl : UserControl
                 TreeViewItem? firstSubNode = node.Items.OfType<TreeViewItem>().FirstOrDefault();
                 if (firstSubNode is not null)
                 {
-                    firstSubNode.IsSelected = true;
+                    node.IsExpanded = true;
                     treeView1.SelectedItem = firstSubNode;
+                    if (_isSelectionChangeTriggeredByGoto)
+                    {
+                        // An explicit native navigation suppresses SelectionChanged until the selected page is published.
+                        FireSettingsPageSelectedEvent(firstSubNode);
+                    }
+
                     return;
                 }
             }
@@ -139,7 +145,7 @@ public sealed partial class SettingsTreeViewUserControl : UserControl
 
         string searchFor = textBoxFind.Text.ToLowerInvariant();
         string[] andKeywords = searchFor.Split(' ', StringSplitOptions.RemoveEmptyEntries);
-        foreach (TreeViewItem node in _pages2NodeMap.Values.Distinct())
+        foreach (TreeViewItem node in treeView1.AllNodes())
         {
             if (node.Tag is not ISettingsPage settingsPage)
             {
@@ -194,7 +200,7 @@ public sealed partial class SettingsTreeViewUserControl : UserControl
 
     private void ResetAllNodeHighlighting()
     {
-        foreach (TreeViewItem node in _pages2NodeMap.Values.Distinct())
+        foreach (TreeViewItem node in treeView1.AllNodes())
         {
             HighlightNode(node, false);
         }
@@ -219,18 +225,18 @@ public sealed partial class SettingsTreeViewUserControl : UserControl
                 parent.IsExpanded = true;
             }
 
+            bool wasNavigating = _isSelectionChangeTriggeredByGoto;
             _isSelectionChangeTriggeredByGoto = true;
             try
             {
-                node.IsSelected = true;
                 treeView1.SelectedItem = node;
                 node.IsExpanded = true;
                 FireSettingsPageSelectedEvent(node);
-                node.BringIntoView();
+                (treeView1.SelectedItem as TreeViewItem)?.BringIntoView();
             }
             finally
             {
-                _isSelectionChangeTriggeredByGoto = false;
+                _isSelectionChangeTriggeredByGoto = wasNavigating;
             }
         }
     }

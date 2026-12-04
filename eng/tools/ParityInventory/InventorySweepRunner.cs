@@ -38,6 +38,10 @@ internal static class InventorySweepRunner
         AddDiscoveredParts(options.OriginalRoot, "*.cs", workByType, isTwin: false);
         AddDiscoveredParts(options.TwinRoot, "*.cs", workByType, isTwin: true);
         AddDiscoveredParts(options.TwinRoot, "*.axaml", workByType, isTwin: true);
+        IReadOnlyDictionary<string, HashSet<string>> applicationProperties = DesignerPropertyInventory.ReadApplicationProperties(
+            Directory.EnumerateFiles(options.OriginalRoot, "*.cs", SearchOption.AllDirectories)
+                .Concat(workByType.Values.SelectMany(work => work.OriginalFiles))
+                .Distinct(StringComparer.Ordinal));
 
         string outputFile = Path.GetFullPath(options.OutputFile);
         string outputDirectory = Path.GetDirectoryName(outputFile)
@@ -65,14 +69,24 @@ internal static class InventorySweepRunner
                     work.TypeName,
                     englishKeys,
                     isTwin: false,
-                    work.OriginalFiles);
+                    work.OriginalFiles,
+                    applicationProperties: applicationProperties);
                 original = ApplyMappedTwinPaths(original, work.Mappings, options.TwinRoot);
+                Dictionary<string, string> mappedDesigners = work.Mappings
+                    .Where(mapping => Path.GetFileName(mapping.Source) == $"{className}.Designer.cs")
+                    .GroupBy(mapping => Path.GetFullPath(mapping.Twin), StringComparer.Ordinal)
+                    .Where(group => group.Count() == 1)
+                    .ToDictionary(
+                        group => group.Key,
+                        group => group.Single().Source[..^".Designer.cs".Length] + ".cs",
+                        StringComparer.Ordinal);
                 SourceInventory twin = SourceInventoryReader.ReadFiles(
                     options.TwinRoot,
                     work.TypeName,
                     englishKeys,
                     isTwin: true,
-                    work.TwinFiles);
+                    work.TwinFiles,
+                    mappedDesigners);
                 InventoryComparison comparison = InventoryComparer.Compare(original, twin);
                 comparison = manifest.Apply(work.TypeName, original, twin, comparison, appliedManifestEntries);
                 comparison = DependentFindingClassifier.Classify(original, comparison);

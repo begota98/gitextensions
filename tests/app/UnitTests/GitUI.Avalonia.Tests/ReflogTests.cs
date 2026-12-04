@@ -1,6 +1,7 @@
 using System.ComponentModel.Design;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
 using Avalonia.Input;
@@ -15,6 +16,7 @@ using GitExtensions.Extensibility.Translations;
 using GitExtUtils;
 using GitUI;
 using GitUI.CommandsDialogs;
+using GitUI.Compat;
 using GitUI.HelperDialogs;
 using GitUI.UserControls;
 using GitUIPluginInterfaces;
@@ -93,7 +95,7 @@ public sealed class ReflogTests
     public async Task FormReflog_should_create_a_branch_at_the_selected_entry_without_checking_it_out()
     {
         using AppSettingsTestScope settings = new();
-        AppSettings.CloseProcessDialog = true;
+        AppSettings.CloseProcessDialog.Value = true;
         _serviceContainer.AddService<IRepositoryDescriptionProvider>(
             new RepositoryDescriptionProvider(_serviceContainer.GetRequiredService<IGitDirectoryResolver>()));
         GitUI.ServiceContainerRegistry.RegisterServices(_serviceContainer);
@@ -211,6 +213,61 @@ public sealed class ReflogTests
         messageBoxes.Messages.Should().ContainSingle().Which.Should().Be(
             "You have changes in your working directory that could be lost.\n\nDo you want to continue?");
         commands.DidNotReceive().DoActionOnRepo(Arg.Any<Func<bool>>());
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase("switch")]
+    [TestCase("close")]
+    public async Task FormReflog_should_open_only_the_reset_approved_for_the_current_checkout(string action)
+    {
+        GitModule module = CreateRepositoryWithTwoCommits();
+        string originalBranch = module.GetSelectedBranch();
+        module.GitExecutable.RunCommand("branch other").Should().BeTrue();
+        ObjectId head = module.GetCurrentCheckout();
+        string path = Path.Combine(_workingDirectory, "tracked.txt");
+        File.AppendAllText(path, "unsaved");
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        WinFormsShims.IMessageBoxHost? previousHost = GetMessageBoxHost();
+        WinFormsShims.ShimHost.MessageBoxHost = new AvaloniaMessageBoxHost(new ClassicDesktopStyleApplicationLifetime());
+        using FormReflog form = new(commands);
+        try
+        {
+            form.Show();
+            FormReflogTestSupport.Accessor controls = form.GetTestAccessor();
+            await WaitUntilAsync(() => controls.RefLines.Count >= 2);
+            controls.Reflog.SelectedItem = controls.RefLines[1];
+            int confirmations = 0;
+            using IDisposable observer = DialogTestSupport.OnMessageBoxOpened(dialog =>
+            {
+                confirmations++;
+                if (action == "switch")
+                {
+                    module.GitExecutable.RunCommand("checkout --quiet other").Should().BeTrue();
+                }
+
+                dialog.AnswerMessageBox(accept: true);
+                if (action == "close")
+                {
+                    form.Close();
+                }
+            });
+
+            controls.Reset.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+
+            confirmations.Should().Be(1);
+            form.IsVisible.Should().Be(action != "close");
+            commands.DidNotReceive().DoActionOnRepo(Arg.Any<Func<bool>>());
+            module.GetSelectedBranch().Should().Be(action == "switch" ? "other" : originalBranch);
+            module.GetCurrentCheckout().Should().Be(head);
+            File.ReadAllText(path).Should().Be("firstsecondunsaved");
+        }
+        finally
+        {
+            WinFormsShims.ShimHost.MessageBoxHost = previousHost!;
+            form.Close();
+        }
     }
 
     [AvaloniaTest]
@@ -583,6 +640,7 @@ public sealed class ReflogTests
     {
         public List<string> Messages { get; } = [];
         public WinFormsShims.DialogResult Result { get; set; }
+        public Func<WinFormsShims.DialogResult>? Respond { get; set; }
 
         public WinFormsShims.DialogResult Show(
             WinFormsShims.IWin32Window? owner,
@@ -593,7 +651,7 @@ public sealed class ReflogTests
             WinFormsShims.MessageBoxDefaultButton defaultButton)
         {
             Messages.Add(text ?? string.Empty);
-            return Result;
+            return Respond?.Invoke() ?? Result;
         }
     }
 }

@@ -1,6 +1,7 @@
 using System.ComponentModel.Design;
 using System.Text;
 using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
 using Avalonia.Input;
@@ -15,6 +16,8 @@ using GitExtensions.Extensibility.Translations;
 using GitExtUtils;
 using GitUI;
 using GitUI.CommandsDialogs;
+using GitUI.CommandsDialogs.SettingsDialog;
+using GitUI.Compat;
 using GitUIPluginInterfaces;
 using Microsoft.VisualStudio.Threading;
 using NSubstitute;
@@ -96,6 +99,40 @@ public sealed class FormEditorTests
         accessor.HasChanges.Should().BeFalse();
         accessor.IsSaveEnabled.Should().BeFalse();
         File.ReadAllBytes(filePath).Should().Equal([.. encoding.GetPreamble(), .. encoding.GetBytes(initialText + "edited")]);
+    }
+
+    [AvaloniaTest]
+    [TestCase(".txt")]
+    [TestCase(" %25.txt ")]
+    public async Task FormEditor_should_save_the_repository_relative_file_it_opened(string suffix)
+    {
+        if (OperatingSystem.IsWindows() && suffix.EndsWith(' '))
+        {
+            Assert.Ignore("Windows does not preserve trailing spaces in ordinary file paths.");
+        }
+
+        string relativePath = $"message-{Guid.NewGuid():N}{suffix}";
+        string filePath = Path.Combine(_workingDirectory, relativePath);
+        File.WriteAllText(filePath, "original", _commands.Module.FilesEncoding);
+
+        using FormEditor form = new(_commands, relativePath, showWarning: false);
+        WorkflowViewTestSupport.EditorAccessor accessor = form.GetEditorTestAccessor();
+        await WaitUntilAsync(() => accessor.FileViewer.GetText() == "original");
+
+        string processRelativePath = Path.GetFullPath(relativePath);
+        try
+        {
+            accessor.FileViewer.TextEditor.Text = "edited";
+            form.ProcessHotkey(WinFormsShims.Keys.Control | WinFormsShims.Keys.S).Should().BeTrue();
+
+            File.ReadAllText(filePath, _commands.Module.FilesEncoding).Should().Be("edited");
+            File.Exists(processRelativePath).Should().BeFalse();
+            accessor.HasChanges.Should().BeFalse();
+        }
+        finally
+        {
+            File.Delete(processRelativePath);
+        }
     }
 
     [AvaloniaTest]
@@ -246,6 +283,68 @@ public sealed class FormEditorTests
     }
 
     [AvaloniaTest]
+    [TestCase(WinFormsShims.DialogResult.Yes)]
+    [TestCase(WinFormsShims.DialogResult.No)]
+    [TestCase(WinFormsShims.DialogResult.Cancel)]
+    public async Task FormEditor_should_follow_the_close_answer_while_a_save_shortcut_is_queued(WinFormsShims.DialogResult answer)
+    {
+        string path = Path.Combine(_workingDirectory, "draft.txt");
+        const string original = "original text";
+        const string draft = "edited text";
+        File.WriteAllText(path, original, _commands.Module.FilesEncoding);
+        using FormEditor form = new(_commands, path, showWarning: false);
+        WorkflowViewTestSupport.EditorAccessor controls = form.GetEditorTestAccessor();
+        form.Show();
+        await WaitUntilAsync(() => controls.FileViewer.GetText() == original);
+
+        controls.FileViewer.TextEditor.Text = draft;
+        int prompts = 0;
+        WinFormsShims.ShimHost.MessageBoxHost = new AvaloniaMessageBoxHost(Substitute.For<IClassicDesktopStyleApplicationLifetime>());
+        using IDisposable modal = DialogTestSupport.OnMessageBoxOpened(dialog =>
+        {
+            prompts++;
+            if (prompts > 1)
+            {
+                dialog.AnswerMessageBox(accept: false);
+                return;
+            }
+
+            form.KeyPress(Key.S, RawInputModifiers.Control, PhysicalKey.S, keySymbol: null);
+            form.Close();
+            if (answer == WinFormsShims.DialogResult.Cancel)
+            {
+                dialog.Close();
+            }
+            else
+            {
+                dialog.AnswerMessageBox(answer == WinFormsShims.DialogResult.Yes);
+            }
+        });
+
+        try
+        {
+            form.Close();
+
+            prompts.Should().Be(1);
+            form.IsVisible.Should().Be(answer == WinFormsShims.DialogResult.Cancel);
+            form.DialogResult.Should().Be(answer switch
+            {
+                WinFormsShims.DialogResult.Yes => WinFormsShims.DialogResult.OK,
+                WinFormsShims.DialogResult.No => WinFormsShims.DialogResult.Cancel,
+                _ => WinFormsShims.DialogResult.None,
+            });
+            controls.FileViewer.GetText().Should().Be(draft);
+            File.ReadAllText(path, _commands.Module.FilesEncoding).Should().Be(answer == WinFormsShims.DialogResult.Yes ? draft : original);
+        }
+        finally
+        {
+            WinFormsShims.ShimHost.MessageBoxHost = _stubMessageBoxHost;
+            _stubMessageBoxHost.Result = WinFormsShims.DialogResult.No;
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
     public void FormEditor_should_emit_only_the_existing_translation_keys()
     {
         using FormEditor form = new();
@@ -279,6 +378,42 @@ public sealed class FormEditorTests
 
         _stubMessageBoxHost.Messages.Should().ContainSingle()
             .Which.Should().Be("Cannot open file editor, there is no file selected.");
+    }
+
+    [AvaloniaTest]
+    [TestCase("avalonia", true)]
+    [TestCase("winforms", false)]
+    [TestCase("custom", false)]
+    public void GitUICommands_should_uninstall_only_its_own_configured_editor(string editorKind, bool remove)
+    {
+        const string globalConfigVariable = "GIT_CONFIG_GLOBAL";
+        string? previousGlobalConfig = Environment.GetEnvironmentVariable(globalConfigVariable);
+        string configPath = Path.Combine(_workingDirectory, "isolated.gitconfig");
+        File.WriteAllText(configPath, "[test]\n\tisolatedconfig = yes\n");
+        Environment.SetEnvironmentVariable(globalConfigVariable, configPath);
+        try
+        {
+            IExecutable git = _commands.Module.GitExecutable;
+            git.GetOutput("config --global --get test.isolatedconfig").Trim().Should().Be("yes");
+            string appDirectory = AppContext.BaseDirectory.Replace('\\', '/');
+            string editor = editorKind switch
+            {
+                "avalonia" => EditorHelper.GetBuiltInEditorCommand(),
+                "winforms" => $"\"{appDirectory}GitExtensions.exe\" fileeditor",
+                _ => $"\"{appDirectory}editor\" --wait",
+            };
+            GitConfigSettings settings = new(git, GitSettingLevel.Global);
+            settings.SetValue("core.editor", editor);
+            settings.Save();
+
+            _commands.RunCommand(["GitExtensions.Avalonia", "uninstall"]).Should().BeTrue();
+
+            new GitConfigSettings(git, GitSettingLevel.Global).GetValue("core.editor").Should().Be(remove ? null : editor);
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable(globalConfigVariable, previousGlobalConfig);
+        }
     }
 
     [AvaloniaTest]
@@ -318,6 +453,7 @@ public sealed class FormEditorTests
         public List<string> Messages { get; } = [];
 
         public WinFormsShims.DialogResult Result { get; set; }
+        public Func<WinFormsShims.DialogResult>? Respond { get; set; }
 
         public WinFormsShims.DialogResult Show(
             WinFormsShims.IWin32Window? owner,
@@ -328,7 +464,7 @@ public sealed class FormEditorTests
             WinFormsShims.MessageBoxDefaultButton defaultButton)
         {
             Messages.Add(text ?? string.Empty);
-            return Result;
+            return Respond?.Invoke() ?? Result;
         }
     }
 }

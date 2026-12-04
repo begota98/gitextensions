@@ -175,86 +175,23 @@ public partial class GourceStart : ResourceManager.GitExtensionsFormBase
 
     private void GourceBrowseClick(object? sender, EventArgs e)
     {
-        string? selectedPath = DispatcherPump.Wait(PickGourceAsync);
-        ApplyGourceSelection(selectedPath);
-
-        async Task<string?> PickGourceAsync()
-        {
-            FilePickerOpenOptions options = await CreateGourcePickerOptionsAsync(StorageProvider);
-
-            if (!await PortalPickerGuard.IsAvailableAsync())
-            {
-                return null;
-            }
-
-            IReadOnlyList<IStorageFile> files = await PortalPickerGuard.OpenFilePickerAsync(StorageProvider, options);
-            return files.Count > 0 ? files[0].TryGetLocalPath() : null;
-        }
-    }
-
-    private void WorkingDirBrowseClick(object? sender, EventArgs e)
-    {
-        string? selectedPath = DispatcherPump.Wait(PickWorkingDirectoryAsync);
-        ApplyWorkingDirectorySelection(selectedPath);
-
-        async Task<string?> PickWorkingDirectoryAsync()
-        {
-            FolderPickerOpenOptions options = await CreateWorkingDirectoryPickerOptionsAsync(StorageProvider);
-
-            if (!await PortalPickerGuard.IsAvailableAsync())
-            {
-                return null;
-            }
-
-            IReadOnlyList<IStorageFolder> folders = await PortalPickerGuard.OpenFolderPickerAsync(StorageProvider, options);
-            return folders.Count > 0 ? folders[0].TryGetLocalPath() : null;
-        }
-    }
-
-    private async Task<FilePickerOpenOptions> CreateGourcePickerOptionsAsync(IStorageProvider storageProvider)
-    {
         FilePickerOpenOptions options = new()
         {
-            AllowMultiple = false,
             FileTypeFilter =
             [
-                new FilePickerFileType("Gource")
-                {
-                    Patterns = OperatingSystem.IsWindows() ? ["gource.exe"] : ["gource"],
-                },
+                new FilePickerFileType("Gource") { Patterns = OperatingSystem.IsWindows() ? ["gource.exe"] : ["gource"] },
             ],
         };
-
-        if (!string.IsNullOrWhiteSpace(GourcePath.Text))
-        {
-            options.SuggestedStartLocation = await storageProvider.TryGetFolderFromPathAsync(
-                Path.GetDirectoryName(GourcePath.Text) ?? string.Empty);
-        }
-
-        return options;
-    }
-
-    private async Task<FolderPickerOpenOptions> CreateWorkingDirectoryPickerOptionsAsync(IStorageProvider storageProvider)
-    {
-        FolderPickerOpenOptions options = new() { AllowMultiple = false };
-        if (!string.IsNullOrWhiteSpace(WorkingDir.Text))
-        {
-            options.SuggestedStartLocation = await storageProvider.TryGetFolderFromPathAsync(WorkingDir.Text);
-        }
-
-        return options;
-    }
-
-    private void ApplyGourceSelection(string? selectedPath)
-    {
+        string? selectedPath = NativePicker.PickPath(this, options, Path.GetDirectoryName(GourcePath.Text));
         if (!string.IsNullOrEmpty(selectedPath))
         {
             GourcePath.Text = selectedPath;
         }
     }
 
-    private void ApplyWorkingDirectorySelection(string? selectedPath)
+    private void WorkingDirBrowseClick(object? sender, EventArgs e)
     {
+        string? selectedPath = NativePicker.PickPath(this, new FolderPickerOpenOptions(), WorkingDir.Text);
         if (!string.IsNullOrEmpty(selectedPath))
         {
             WorkingDir.Text = selectedPath;

@@ -150,6 +150,8 @@ public sealed class PlainTextConsoleCommandRunner : UserControl, IPlainTextConso
 
     public void StartCommand(string command, string arguments, string workDir, Dictionary<string, string> envVariables)
     {
+        ObjectDisposedException.ThrowIf(_isDisposed, this);
+
         ProcessOperation operation = CommandLog.LogProcessStart(command, arguments, workDir);
 
         WriteOutputText($"{command.Quote()} {arguments}{Environment.NewLine}");
@@ -309,14 +311,18 @@ public sealed class PlainTextConsoleCommandRunner : UserControl, IPlainTextConso
 
     public void Dispose()
     {
-        KillCommandProcess();
+        if (_isDisposed)
+        {
+            return;
+        }
+
+        // AvaloniaEdit's routed link handler and dispatcher timer belong to this runner's lifetime.
+        Dispatcher.UIThread.VerifyAccess();
         _isDisposed = true;
         _outputThrottle?.Dispose();
         _outputThrottle = null;
-        _process?.Dispose();
-        _process = null;
-        _input?.Dispose();
-        _input = null;
+        _editbox.TextArea.TextView.RemoveHandler(VisualLineLinkText.OpenUriEvent, editbox_LinkClicked);
+        KillCommandProcess();
     }
 
     private void editbox_LinkClicked(object? sender, OpenUriRoutedEventArgs e)
@@ -328,7 +334,7 @@ public sealed class PlainTextConsoleCommandRunner : UserControl, IPlainTextConso
         }
         catch (Exception ex)
         {
-            MessageBoxes.ShowError(TopLevel.GetTopLevel(this) as WinFormsShims.IWin32Window, ex.Message);
+            MessageBoxes.ShowError(ApplicationForms.FindTopLevel(this) as WinFormsShims.IWin32Window, ex.Message);
         }
     }
 

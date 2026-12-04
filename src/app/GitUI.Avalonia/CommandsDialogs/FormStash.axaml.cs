@@ -35,6 +35,9 @@ public sealed partial class FormStash : GitModuleForm
     private int _lastSelectedStashIndex = -1;
     private ObjectId _initialStashId;
 
+    // Keep an explicitly requested ordinal separate from the selection left by a drop.
+    private int? _initialStashIndex;
+
     public bool ManageStashes { get; set; }
     private GitStash? _currentWorkingDirStashItem;
 
@@ -74,9 +77,9 @@ public sealed partial class FormStash : GitModuleForm
         if (initialStash is not null && !ObjectId.TryParse(initialStash, out _initialStashId))
         {
             string initialIndex = initialStash.SubstringAfter('{').SubstringUntil('}');
-            if (int.TryParse(initialIndex, out int result))
+            if (int.TryParse(initialIndex, out int result) && result >= 0)
             {
-                _lastSelectedStashIndex = result + 1;
+                _initialStashIndex = result;
             }
         }
 
@@ -168,6 +171,8 @@ public sealed partial class FormStash : GitModuleForm
     /// </summary>
     protected override void OnClosed(EventArgs e)
     {
+        // Detaching the native selector can raise a selection change during close.
+        Stashes.SelectionChanged -= StashesSelectedIndexChanged;
         _asyncLoader.Dispose();
         _viewChangesSequence.Dispose();
 
@@ -176,8 +181,8 @@ public sealed partial class FormStash : GitModuleForm
 
     private void FormStashFormClosing(object sender, WindowClosingEventArgs e)
     {
-        AppSettings.StashKeepIndex = StashKeepIndex.IsChecked == true;
-        AppSettings.IncludeUntrackedFilesInManualStash = chkIncludeUntrackedFiles.IsChecked == true;
+        AppSettings.StashKeepIndex.Value = StashKeepIndex.IsChecked == true;
+        AppSettings.IncludeUntrackedFilesInManualStash.Value = chkIncludeUntrackedFiles.IsChecked == true;
     }
 
     protected override void OnRuntimeLoad(EventArgs e)
@@ -214,17 +219,20 @@ public sealed partial class FormStash : GitModuleForm
             // The tree supplies the Git object because its displayed reflog ordinal can move.
             int index = stashes.FindIndex(item => item.Id == _initialStashId) + 1;
             _initialStashId = default;
+            ManageStashes = false;
             Stashes.SelectedIndex = index;
+        }
+        else if (_initialStashIndex is int initialIndex)
+        {
+            // An ordinal that no longer exists leaves the worktree selected.
+            _initialStashIndex = null;
+            ManageStashes = false;
+            Stashes.SelectedIndex = stashes.FindIndex(item => item.Stash.Index == initialIndex) + 1;
         }
         else if (_lastSelectedStashIndex > 0)
         {
             // Last operation was a drop, select next index
-            if (_lastSelectedStashIndex >= stashedItems.Count)
-            {
-                _lastSelectedStashIndex--;
-            }
-
-            Stashes.SelectedIndex = _lastSelectedStashIndex;
+            Stashes.SelectedIndex = Math.Min(_lastSelectedStashIndex, stashedItems.Count - 1);
             _lastSelectedStashIndex = -1;
         }
         else if (ManageStashes && stashedItems.Count > 1)
@@ -252,7 +260,7 @@ public sealed partial class FormStash : GitModuleForm
         Loading.IsVisible = true;
         Stashes.IsEnabled = false;
         StashMessage.IsReadOnly = true;
-        if (gitStash == _currentWorkingDirStashItem)
+        if (gitStash is not null && gitStash == _currentWorkingDirStashItem)
         {
             StashMessage.IsReadOnly = false;
             _ = _asyncLoader.LoadAsync(() => Module.GetAllChangedFiles(), LoadGitItemStatuses);
@@ -272,6 +280,15 @@ public sealed partial class FormStash : GitModuleForm
 
             // allow Apply
             Apply.IsEnabled = true;
+        }
+        else
+        {
+            // Native collection replacement can leave the selector empty while a load is in flight.
+            _asyncLoader.Cancel();
+            Loading.IsVisible = false;
+            Stashes.IsEnabled = true;
+            Clear.IsEnabled = false;
+            Apply.IsEnabled = false;
         }
     }
 
@@ -441,17 +458,27 @@ public sealed partial class FormStash : GitModuleForm
 
         string stashName = GetStashName();
         int selectedIndex = Stashes.SelectedIndex;
+        IGitUICommands commands = UICommands;
+        IGitModule module = commands.Module;
         using (WaitCursorScope.Enter())
         {
             if (MessageBoxes.ConfirmSuppressible(this, TranslatedStrings.AreYouSure, TranslatedStrings.StashDropConfirmTitle, AppSettings.DontConfirmStashDrop, heading: TranslatedStrings.CannotBeUndone, icon: TaskDialogIcon.Information))
             {
-                if (StashSelection.IsCurrent(Module, stashName, stashId))
+                if (!IsVisible || !HasRepositoryContext(commands, module))
                 {
-                    _lastSelectedStashIndex = selectedIndex;
-                    UICommands.StashDrop(this, stashName);
+                    return;
                 }
 
-                Initialize();
+                if (StashSelection.IsCurrent(module, stashName, stashId))
+                {
+                    _lastSelectedStashIndex = selectedIndex;
+                    commands.StashDrop(this, stashName);
+                }
+
+                if (IsVisible && HasRepositoryContext(commands, module))
+                {
+                    Initialize();
+                }
             }
         }
     }

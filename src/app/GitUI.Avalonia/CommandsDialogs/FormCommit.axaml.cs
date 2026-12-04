@@ -154,6 +154,7 @@ public sealed partial class FormCommit : GitModuleForm
     private bool _currentItemStaged;
     private readonly ICommitMessageManager _commitMessageManager = null!;
     private bool _assigningInitialMessage;
+    private long _amendChangeVersion;
     private string? _commitTemplate;
     private bool _messageEditedByUser;
     private bool _messageConsumed;
@@ -514,6 +515,7 @@ public sealed partial class FormCommit : GitModuleForm
 
     private async Task InitializeCommitMessageAsync()
     {
+        long amendVersion = _amendChangeVersion;
         string message;
         bool amend = false;
         switch (_commitKind)
@@ -562,7 +564,12 @@ public sealed partial class FormCommit : GitModuleForm
             _assigningInitialMessage = false;
         }
 
-        Amend.IsChecked = amend;
+        // Restoring the draft can finish after the user selects a different native Amend state.
+        if (_amendChangeVersion == amendVersion)
+        {
+            Amend.IsChecked = amend;
+        }
+
         ApplyCommitKind();
         UpdateStageButtons();
 
@@ -761,7 +768,7 @@ public sealed partial class FormCommit : GitModuleForm
 
     private void ShowOnlyMyMessagesToolStripMenuItem_CheckedChanged(object? sender, EventArgs e)
     {
-        AppSettings.CommitDialogShowOnlyMyMessages = ShowOnlyMyMessagesToolStripMenuItem.IsChecked == true;
+        AppSettings.CommitDialogShowOnlyMyMessages.Value = ShowOnlyMyMessagesToolStripMenuItem.IsChecked == true;
     }
 
     protected override bool ExecuteCommand(int cmd)
@@ -1118,6 +1125,8 @@ public sealed partial class FormCommit : GitModuleForm
         _currentItemStaged = staged;
         if (item is null)
         {
+            // A background diff can still be preparing its viewer request.
+            _viewChangesSequence.CancelCurrent();
             SelectedDiff.Clear();
             return;
         }
@@ -1175,9 +1184,7 @@ public sealed partial class FormCommit : GitModuleForm
     }
 
     private void CheckForStagedAndCommit(bool push)
-    {
-        this.InvokeAndForget(() => CheckForStagedAndCommitAsync(push));
-    }
+        => this.InvokeAndForget(() => CheckForStagedAndCommitAsync(push));
 
     /// <summary>
     /// replace the Message.Text in an undo-able way.
@@ -1955,6 +1962,8 @@ public sealed partial class FormCommit : GitModuleForm
             return;
         }
 
+        IGitUICommands commands = UICommands;
+        IGitModule module = commands.Module;
         bool createAmendCommit = Amend.IsChecked == true;
         bool allowEmpty = createAmendCommit;
         bool pushForced = PushForced;
@@ -2024,7 +2033,7 @@ public sealed partial class FormCommit : GitModuleForm
                     {
                         (success, output) = await Task.Run(() =>
                         {
-                            bool staged = GitIndexPaths.StageFiles(Module, files, out string stageOutput);
+                            bool staged = GitIndexPaths.StageFiles(module, files, out string stageOutput);
                             return (staged, stageOutput);
                         });
                         await this.SwitchToMainThreadAsync();
@@ -2038,7 +2047,8 @@ public sealed partial class FormCommit : GitModuleForm
                         }
                     }
 
-                    if (!IsVisible)
+                    // The owner can close while Git stages the approved files.
+                    if (!OwnsCommitRequest())
                     {
                         return;
                     }
@@ -2059,7 +2069,7 @@ public sealed partial class FormCommit : GitModuleForm
             }
         }
 
-        if (Module.InTheMiddleOfConflictedMerge())
+        if (module.InTheMiddleOfConflictedMerge())
         {
             MessageBoxes.Show(this, _mergeConflicts.Text, _mergeConflictsCaption.Text, WinFormsShims.MessageBoxButtons.OK, WinFormsShims.MessageBoxIcon.Error);
             return;
@@ -2090,7 +2100,7 @@ public sealed partial class FormCommit : GitModuleForm
             if (AppSettings.UseFormCommitMessage)
             {
                 // Save last commit message in settings. This way it can be used in multiple repositories.
-                AppSettings.LastCommitMessage = message;
+                AppSettings.LastCommitMessage.Value = message;
                 await _commitMessageManager.WriteCommitMessageToFileAsync(
                     message,
                     CommitMessageType.Normal,
@@ -2099,8 +2109,15 @@ public sealed partial class FormCommit : GitModuleForm
                     cancellationToken);
             }
 
+            // Writing the draft can yield to a close or repository change.
+            if (!OwnsCommitRequest())
+            {
+                return;
+            }
+
+            // A before-commit script can close the form or change its repository.
             bool success = ScriptsRunner.RunEventScripts(ScriptEvent.BeforeCommit, this);
-            if (!success)
+            if (!success || !OwnsCommitRequest())
             {
                 return;
             }
@@ -2108,13 +2125,13 @@ public sealed partial class FormCommit : GitModuleForm
             ArgumentString commitArguments = CreateCommitArguments(createAmendCommit, allowEmpty);
             success = FormProcess.ShowDialog(
                 this,
-                UICommands,
+                commands,
                 arguments: commitArguments,
-                Module.WorkingDir,
+                module.WorkingDir,
                 input: null,
                 useDialogSettings: true);
 
-            UICommands.RepoChangedNotifier.Notify();
+            commands.RepoChangedNotifier.Notify();
             if (!success)
             {
                 return;
@@ -2143,11 +2160,17 @@ public sealed partial class FormCommit : GitModuleForm
             }
 
             if (pushCompleted
-                && Module.SuperprojectModule is not null
+                && Module.SuperprojectModule is IGitModule superproject
                 && StageInSuperproject.IsChecked == true
-                && !string.IsNullOrWhiteSpace(Module.SubmodulePath))
+                && Module.SubmodulePath is string submodulePath
+                && !string.IsNullOrWhiteSpace(submodulePath))
             {
-                Module.SuperprojectModule.StageFile(Module.SubmodulePath);
+                // Send the gitlink as a literal index entry, including paths starting with a dash.
+                if (!GitIndexPaths.StageFiles(superproject, [new GitItemStatus(submodulePath)], out string output)
+                    && AppSettings.ShowErrorsWhenStagingFiles)
+                {
+                    MessageBoxes.Show(this, $"{submodulePath}{Environment.NewLine}{output}", _stageDetails.Text, WinFormsShims.MessageBoxButtons.OK, WinFormsShims.MessageBoxIcon.Error);
+                }
             }
 
             if (AppSettings.CloseCommitDialogAfterCommit)
@@ -2180,6 +2203,8 @@ public sealed partial class FormCommit : GitModuleForm
                 UpdateStageButtons();
             }
         }
+
+        bool OwnsCommitRequest() => HasRepositoryContext(commands, module);
     }
 
     private ArgumentString CreateCommitArguments(bool amend, bool allowEmpty)
@@ -2512,7 +2537,7 @@ public sealed partial class FormCommit : GitModuleForm
             return;
         }
 
-        AppSettings.CloseCommitDialogAfterCommit = closeDialogAfterEachCommitToolStripMenuItem.IsChecked == true;
+        AppSettings.CloseCommitDialogAfterCommit.Value = closeDialogAfterEachCommitToolStripMenuItem.IsChecked == true;
     }
 
     private void closeDialogAfterAllFilesCommittedToolStripMenuItem_Click(object? sender, EventArgs e)
@@ -2522,7 +2547,7 @@ public sealed partial class FormCommit : GitModuleForm
             return;
         }
 
-        AppSettings.CloseCommitDialogAfterLastCommit = closeDialogAfterAllFilesCommittedToolStripMenuItem.IsChecked == true;
+        AppSettings.CloseCommitDialogAfterLastCommit.Value = closeDialogAfterAllFilesCommittedToolStripMenuItem.IsChecked == true;
     }
 
     private void refreshDialogOnFormFocusToolStripMenuItem_Click(object? sender, EventArgs e)
@@ -2532,7 +2557,7 @@ public sealed partial class FormCommit : GitModuleForm
             return;
         }
 
-        AppSettings.RefreshArtificialCommitOnApplicationActivated = refreshDialogOnFormFocusToolStripMenuItem.IsChecked == true;
+        AppSettings.RefreshArtificialCommitOnApplicationActivated.Value = refreshDialogOnFormFocusToolStripMenuItem.IsChecked == true;
     }
 
     private void signOffToolStripMenuItem_Click(object? sender, EventArgs e)
@@ -2791,6 +2816,7 @@ public sealed partial class FormCommit : GitModuleForm
 
     private void Amend_CheckedChanged(object? sender, EventArgs e)
     {
+        _amendChangeVersion++;
         bool amend = Amend.IsChecked == true;
         AmendPanel.IsVisible = amend;
         if (!amend)
@@ -2816,7 +2842,7 @@ public sealed partial class FormCommit : GitModuleForm
     {
         if (StageInSuperproject.IsVisible)
         {
-            AppSettings.StageInSuperprojectAfterCommit = StageInSuperproject.IsChecked == true;
+            AppSettings.StageInSuperprojectAfterCommit.Value = StageInSuperproject.IsChecked == true;
         }
     }
 

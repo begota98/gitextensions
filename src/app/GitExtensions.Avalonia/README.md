@@ -40,8 +40,15 @@ confirmation, then opens the fork's issue form. Fatal exceptions are handed to a
 reporter process using the same Avalonia executable. Its dedicated reporter role starts without
 normal application services, plugins or settings-saving callbacks. Recoverable errors retain
 the in-application report flow.
-On Windows, Browse forwards registered close-all and taskbar close requests to an open modal
-before closing itself. Its taskbar thumbnail toolbar offers Commit, Push, Pull and Close all
+If the startup settings XML is damaged, an installed copy offers to delete its settings
+directory after confirmation and then offers to restart. A portable copy shows the damaged
+file and repair guidance.
+Modal dialogs and file choosers block input to the Git Extensions windows that were visible
+when they opened. Closing an owner cancels its pending confirmation and dismisses follow-up
+prompts addressed to it. A modeless window opened during a modal remains usable and participates
+in the next modal's input block. On Windows, Browse forwards registered close-all and taskbar
+close requests to the active modal, then requests its own close. Its taskbar thumbnail toolbar
+offers Commit, Push, Pull and Close all
 windows, and opened repositories are added to the Recent category of the jump list. The Avalonia
 application uses its own taskbar identity, so it does not share a taskbar group or jump list with
 the WinForms application. The taskbar button shows the progress of running commands, and a
@@ -56,9 +63,15 @@ repository in the current application launch mode, including framework-dependent
 Flatpak. Repository shortcuts preserve directory names with trailing spaces where the filesystem supports them.
 Stock GNOME Shell and COSMIC show neither yet. The desktop entry also offers Commit, Push, Pull and Close all windows: the first
 three act in the most recently used Browse window (or start Git Extensions when none is running),
-and Close all windows closes every running instance.
+and Close all windows asks every running instance to close. Each instance closes its active dialog first
+and respects a canceled close.
 Dialogs that originally expose context help provide a Help icon in their footer and the F1 key.
 Both open the same manual section; an invalid section disables the help action.
+On Windows and macOS, an installed single-page manual at `help/index.html` next to the application provides offline Help and F1.
+On an installed Windows copy, the app also checks the registered Git Extensions directory for a shared manual.
+Automatic setup preserves the registered directory of an existing WinForms installation.
+Windows portable mode uses its own directory and leaves the shared registration untouched.
+Linux opens the matching online section through its desktop portal, which accepts local files by descriptor without a section anchor.
 Splitter settings retain the container size, logical DPI, font size and collapsed states as
 well as the distance. Restoring a layout follows its ratio or fixed pane; distances rejected
 during opening are retried after layout. Earlier native handle-sized records are converted
@@ -128,7 +141,8 @@ on the host** to run host Git through the existing Git command setting. The host
 Git 2.43.0 or later. If Git is missing, too old, or host-command permission is unavailable,
 the launcher uses bundled Git and reports the fallback. Clear the option to select bundled Git.
 
-On Linux, file and folder dialogs use the XDG FileChooser portal. Opening a file or URI and
+On Linux, file and folder dialogs use the XDG FileChooser portal and pass their owning window
+when the desktop supports it. Opening a file or URI and
 showing a path in the file manager use the XDG OpenURI portal. If the desktop portal or its
 backend is unavailable, Git Extensions reports the failure and does not fall back to an
 unconfined toolkit dialog or invoke `xdg-open` directly.
@@ -233,7 +247,8 @@ dotnet run --project src/app/GitExtensions.Avalonia -- browse /path/to/repositor
 ```
 
 On Linux and macOS, spellcheck uses the existing Dictionaries folder from a configured installation
-directory when available. The bundled dictionaries beside the application are the fallback.
+directory when available. The bundled dictionaries beside the application are the fallback. Bundled
+plugins also resolve from the application directory when launching the managed DLL with `dotnet`.
 
 The command-line `reset` and `revert` commands accept file and directory paths.
 A file argument matches its literal Git path.
@@ -259,8 +274,9 @@ terminal descriptor. Bare `tty` can fail to find its pathname from the host.
 
 Process dialogs use the configured terminal when **Use Console Emulator for console output in
 command dialogs** is enabled under **Advanced** settings. Choose Plain text in Console style or
-turn the option off to use redirected output. Redirected output also takes over if a terminal
-cannot start. Flatpak keeps the configured Git executable selection. Other command-dialog
+turn the option off to use redirected output. With the option off, the output uses the application's
+monospace font setting. Redirected output also takes over if a terminal cannot start.
+Flatpak keeps the configured Git executable selection. Other command-dialog
 executables can use the host terminal when the host-shell option is enabled.
 
 
@@ -343,18 +359,25 @@ dotnet artifacts/Debug/bin/GitExtensions.Avalonia/net10.0/GitExtensions.Avalonia
 
 Script commands using `{gitextensions}` or `{gitex}` follow the current launch mode. When the
 application runs from a DLL, the script passes that DLL to `dotnet` before its own arguments.
+The built-in Git editor command also follows the current launch mode when Git opens a message file.
 
 On Linux, a session with `WAYLAND_DISPLAY` set uses Avalonia's native Wayland backend.
 An X11-only session, or an explicit launch with `WAYLAND_DISPLAY` unset, uses the X11
 backend. Both paths are exercised by the development runtime harness under `eng/avalonia`.
 The Flatpak release candidate is Wayland-only; it does not expose an X11 socket to the application.
-The portal backend must provide `org.freedesktop.portal.FileChooser` and
-`org.freedesktop.portal.OpenURI`. Contributors can exercise both the available and unavailable
-paths on Linux after a Debug build:
+Avalonia uses the desktop file chooser portal when it can attach the chooser to its owner. On
+Wayland compositors without the xdg-foreign export protocol, Avalonia opens its own file picker.
+Opening files, folders and URLs through the desktop uses `org.freedesktop.portal.OpenURI`.
+Contributors can exercise portal routing on Linux after a Debug build:
 
 ```console
 bash eng/avalonia/portal-conformance.sh eng/avalonia/parity-evidence/portal
 ```
+
+For a local Exit gate from Windows, `-PrivateRuntime` runs the Windows smoke on its own
+Win32 desktop and the Linux smokes in private Xvfb and Weston sessions. If Xvfb is outside
+the WSL PATH, specify its Linux path with `-PrivateLinuxXvfb`. Add `-IncludeFlatpak` to
+include the confined smoke in the same receipt.
 
 The harness uses a temporary XDG profile and throwaway repository outside the working tree.
 The release-shaped Flatpak manifest and repeatable smoke/action commands are documented in

@@ -7,6 +7,7 @@ using GitExtensions.Extensibility.Translations;
 using GitUI.CommandsDialogs;
 using GitUI.CommandsDialogs.SettingsDialog;
 using GitUI.CommandsDialogs.SettingsDialog.Pages;
+using GitUI.UserControls.Settings;
 using Microsoft.VisualStudio.Threading;
 using NSubstitute;
 using ResourceManager;
@@ -52,6 +53,26 @@ public sealed class DiffViewerSettingsPageTests
 
     [AvaloniaTest]
     [NonParallelizable]
+    public void MaxDiffFileSize_should_load_and_save_the_original_setting_with_its_label()
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.MaxDiffFileSizeMb.Value = 23;
+        DiffViewerSettingsPage page = new();
+        page.LoadSettings();
+
+        page.FindControl<TextBlock>("label2")!.Text.Should().Be("Max file size for diff view [MB]");
+        NumericUpDown size = page.FindControl<NumericUpDown>("MaxDiffFileSize")!;
+        size.Minimum.Should().Be(0);
+        size.Maximum.Should().Be(100);
+        size.Value.Should().Be(23);
+
+        size.Value = 0;
+        page.SaveSettings();
+        AppSettings.MaxDiffFileSizeMb.Value.Should().Be(0);
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
     public void Diff_viewer_settings_should_roundtrip_all_values()
     {
         bool originalRememberWhitespace = AppSettings.RememberIgnoreWhiteSpacePreference;
@@ -70,18 +91,18 @@ public sealed class DiffViewerSettingsPageTests
         bool originalReverseColoring = AppSettings.ReverseGitColoring.Value;
         try
         {
-            AppSettings.RememberIgnoreWhiteSpacePreference = true;
-            AppSettings.OmitUninterestingDiff = false;
-            AppSettings.RememberShowEntireFilePreference = true;
+            AppSettings.RememberIgnoreWhiteSpacePreference.Value = true;
+            AppSettings.OmitUninterestingDiff.Value = false;
+            AppSettings.RememberShowEntireFilePreference.Value = true;
             AppSettings.RememberDiffDisplayAppearance.Value = false;
-            AppSettings.RememberShowNonPrintingCharsPreference = true;
-            AppSettings.RememberNumberOfContextLines = false;
-            AppSettings.RememberShowSyntaxHighlightingInDiff = true;
-            AppSettings.OpenSubmoduleDiffInSeparateWindow = false;
-            AppSettings.AutomaticContinuousScroll = true;
-            AppSettings.ShowDiffForAllParents = false;
-            AppSettings.ShowAvailableDiffTools = true;
-            AppSettings.DiffVerticalRulerPosition = 91;
+            AppSettings.RememberShowNonPrintingCharsPreference.Value = true;
+            AppSettings.RememberNumberOfContextLines.Value = false;
+            AppSettings.RememberShowSyntaxHighlightingInDiff.Value = true;
+            AppSettings.OpenSubmoduleDiffInSeparateWindow.Value = false;
+            AppSettings.AutomaticContinuousScroll.Value = true;
+            AppSettings.ShowDiffForAllParents.Value = false;
+            AppSettings.ShowAvailableDiffTools.Value = true;
+            AppSettings.DiffVerticalRulerPosition.Value = 91;
             AppSettings.UseGitColoring.Value = true;
             AppSettings.ReverseGitColoring.Value = false;
 
@@ -90,78 +111,78 @@ public sealed class DiffViewerSettingsPageTests
             CheckBox rememberIgnoreWhitespace = page.FindControl<CheckBox>("chkRememberIgnoreWhiteSpacePreference")!;
             CheckBox omitUninterestingDiff = page.FindControl<CheckBox>("chkOmitUninterestingDiff")!;
             CheckBox rememberEntireFile = page.FindControl<CheckBox>("chkRememberShowEntireFilePreference")!;
-            CheckBox rememberDiffAppearance = page.FindControl<CheckBox>("chkRememberDiffAppearancePreference")!;
+            SettingsCheckBox rememberDiffAppearance = page.FindControl<SettingsCheckBox>("chkRememberDiffAppearancePreference")!;
             CheckBox rememberNonPrinting = page.FindControl<CheckBox>("chkRememberShowNonPrintingCharsPreference")!;
             CheckBox rememberContextLines = page.FindControl<CheckBox>("chkRememberNumberOfContextLines")!;
             CheckBox rememberSyntaxHighlighting = page.FindControl<CheckBox>("chkRememberShowSyntaxHighlightingInDiff")!;
             CheckBox openSubmoduleSeparately = page.FindControl<CheckBox>("chkOpenSubmoduleDiffInSeparateWindow")!;
             CheckBox automaticContinuousScroll = page.FindControl<CheckBox>("chkContScrollToNextFileOnlyWithAlt")!;
-            CheckBox showAllParents = page.FindControl<CheckBox>("chkShowDiffForAllParents")!;
-            CheckBox showAllDiffTools = page.FindControl<CheckBox>("chkShowAllCustomDiffTools")!;
+            SettingsCheckBox showAllParents = page.FindControl<SettingsCheckBox>("chkShowDiffForAllParents")!;
+            SettingsCheckBox showAllDiffTools = page.FindControl<SettingsCheckBox>("chkShowAllCustomDiffTools")!;
             NumericUpDown verticalRulerPosition = page.FindControl<NumericUpDown>("VerticalRulerPosition")!;
-            CheckBox useGitColoring = page.FindControl<CheckBox>("chkUseGitColoring")!;
-            CheckBox reverseGitColoring = page.FindControl<CheckBox>("chkUseGEThemeGitColoring")!;
+            SettingsCheckBox useGitColoring = page.FindControl<SettingsCheckBox>("chkUseGitColoring")!;
+            SettingsCheckBox reverseGitColoring = page.FindControl<SettingsCheckBox>("chkUseGEThemeGitColoring")!;
             rememberIgnoreWhitespace.IsChecked.Should().BeTrue();
             omitUninterestingDiff.IsChecked.Should().BeFalse();
             rememberEntireFile.IsChecked.Should().BeTrue();
-            rememberDiffAppearance.IsChecked.Should().BeFalse();
+            rememberDiffAppearance.Checked.Should().BeFalse();
             rememberNonPrinting.IsChecked.Should().BeTrue();
             rememberContextLines.IsChecked.Should().BeFalse();
             rememberSyntaxHighlighting.IsChecked.Should().BeTrue();
             openSubmoduleSeparately.IsChecked.Should().BeFalse();
             automaticContinuousScroll.IsChecked.Should().BeTrue();
-            showAllParents.IsChecked.Should().BeFalse();
-            showAllDiffTools.IsChecked.Should().BeTrue();
+            showAllParents.Checked.Should().BeFalse();
+            showAllDiffTools.Checked.Should().BeTrue();
             verticalRulerPosition.Value.Should().Be(91);
-            useGitColoring.IsChecked.Should().BeTrue();
-            reverseGitColoring.IsChecked.Should().BeFalse();
+            useGitColoring.Checked.Should().BeTrue();
+            reverseGitColoring.Checked.Should().BeFalse();
             reverseGitColoring.IsEnabled.Should().BeTrue();
 
             rememberIgnoreWhitespace.IsChecked = false;
             omitUninterestingDiff.IsChecked = true;
             rememberEntireFile.IsChecked = false;
-            rememberDiffAppearance.IsChecked = true;
+            rememberDiffAppearance.Checked = true;
             rememberNonPrinting.IsChecked = false;
             rememberContextLines.IsChecked = true;
             rememberSyntaxHighlighting.IsChecked = false;
             openSubmoduleSeparately.IsChecked = true;
             automaticContinuousScroll.IsChecked = false;
-            showAllParents.IsChecked = true;
-            showAllDiffTools.IsChecked = false;
+            showAllParents.Checked = true;
+            showAllDiffTools.Checked = false;
             verticalRulerPosition.Value = 73;
-            useGitColoring.IsChecked = false;
-            reverseGitColoring.IsChecked = true;
+            useGitColoring.Checked = false;
+            reverseGitColoring.Checked = true;
             page.SaveSettings();
 
-            AppSettings.RememberIgnoreWhiteSpacePreference.Should().BeFalse();
-            AppSettings.OmitUninterestingDiff.Should().BeTrue();
-            AppSettings.RememberShowEntireFilePreference.Should().BeFalse();
+            AppSettings.RememberIgnoreWhiteSpacePreference.Value.Should().BeFalse();
+            AppSettings.OmitUninterestingDiff.Value.Should().BeTrue();
+            AppSettings.RememberShowEntireFilePreference.Value.Should().BeFalse();
             AppSettings.RememberDiffDisplayAppearance.Value.Should().BeTrue();
-            AppSettings.RememberShowNonPrintingCharsPreference.Should().BeFalse();
-            AppSettings.RememberNumberOfContextLines.Should().BeTrue();
-            AppSettings.RememberShowSyntaxHighlightingInDiff.Should().BeFalse();
-            AppSettings.OpenSubmoduleDiffInSeparateWindow.Should().BeTrue();
-            AppSettings.AutomaticContinuousScroll.Should().BeFalse();
-            AppSettings.ShowDiffForAllParents.Should().BeTrue();
-            AppSettings.ShowAvailableDiffTools.Should().BeFalse();
-            AppSettings.DiffVerticalRulerPosition.Should().Be(73);
+            AppSettings.RememberShowNonPrintingCharsPreference.Value.Should().BeFalse();
+            AppSettings.RememberNumberOfContextLines.Value.Should().BeTrue();
+            AppSettings.RememberShowSyntaxHighlightingInDiff.Value.Should().BeFalse();
+            AppSettings.OpenSubmoduleDiffInSeparateWindow.Value.Should().BeTrue();
+            AppSettings.AutomaticContinuousScroll.Value.Should().BeFalse();
+            AppSettings.ShowDiffForAllParents.Value.Should().BeTrue();
+            AppSettings.ShowAvailableDiffTools.Value.Should().BeFalse();
+            AppSettings.DiffVerticalRulerPosition.Value.Should().Be(73);
             AppSettings.UseGitColoring.Value.Should().BeFalse();
             AppSettings.ReverseGitColoring.Value.Should().BeTrue();
         }
         finally
         {
-            AppSettings.RememberIgnoreWhiteSpacePreference = originalRememberWhitespace;
-            AppSettings.OmitUninterestingDiff = originalOmitUninteresting;
-            AppSettings.RememberShowEntireFilePreference = originalRememberEntireFile;
+            AppSettings.RememberIgnoreWhiteSpacePreference.Value = originalRememberWhitespace;
+            AppSettings.OmitUninterestingDiff.Value = originalOmitUninteresting;
+            AppSettings.RememberShowEntireFilePreference.Value = originalRememberEntireFile;
             AppSettings.RememberDiffDisplayAppearance.Value = originalRememberAppearance;
-            AppSettings.RememberShowNonPrintingCharsPreference = originalRememberNonPrinting;
-            AppSettings.RememberNumberOfContextLines = originalRememberContext;
-            AppSettings.RememberShowSyntaxHighlightingInDiff = originalRememberSyntax;
-            AppSettings.OpenSubmoduleDiffInSeparateWindow = originalOpenSubmodule;
-            AppSettings.AutomaticContinuousScroll = originalContinuousScroll;
-            AppSettings.ShowDiffForAllParents = originalShowAllParents;
-            AppSettings.ShowAvailableDiffTools = originalShowDiffTools;
-            AppSettings.DiffVerticalRulerPosition = originalRuler;
+            AppSettings.RememberShowNonPrintingCharsPreference.Value = originalRememberNonPrinting;
+            AppSettings.RememberNumberOfContextLines.Value = originalRememberContext;
+            AppSettings.RememberShowSyntaxHighlightingInDiff.Value = originalRememberSyntax;
+            AppSettings.OpenSubmoduleDiffInSeparateWindow.Value = originalOpenSubmodule;
+            AppSettings.AutomaticContinuousScroll.Value = originalContinuousScroll;
+            AppSettings.ShowDiffForAllParents.Value = originalShowAllParents;
+            AppSettings.ShowAvailableDiffTools.Value = originalShowDiffTools;
+            AppSettings.DiffVerticalRulerPosition.Value = originalRuler;
             AppSettings.UseGitColoring.Value = originalGitColoring;
             AppSettings.ReverseGitColoring.Value = originalReverseColoring;
         }

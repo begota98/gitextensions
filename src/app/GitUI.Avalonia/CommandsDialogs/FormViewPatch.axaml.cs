@@ -30,6 +30,7 @@ public partial class FormViewPatch : GitModuleForm
     private IReadOnlyList<Patch> _patches = [];
     private string? _sortColumn;
     private bool _sortAscending = true;
+    private readonly CancellationTokenSequence _patchLoads = new();
 
     public FormViewPatch()
     {
@@ -78,6 +79,7 @@ public partial class FormViewPatch : GitModuleForm
 
     public void LoadPatch(string patch)
     {
+        _patchLoads.CancelCurrent();
         PatchFileNameEdit.Text = patch;
         LoadPatchFile();
     }
@@ -99,39 +101,35 @@ public partial class FormViewPatch : GitModuleForm
 
     private async Task BrowsePatchAsync()
     {
-        TopLevel? topLevel = TopLevel.GetTopLevel(this);
-        if (topLevel is null)
+        CancellationToken request = _patchLoads.Next();
+        string? path = await NativePicker.PickPathAsync(this, new FilePickerOpenOptions
+        {
+            AllowMultiple = false,
+            Title = _patchFileFilterTitle.Text,
+            FileTypeFilter =
+            [
+                new FilePickerFileType(_patchFileFilterString.Text) { Patterns = ["*.patch"] },
+            ],
+        }, Environment.CurrentDirectory);
+
+        // A caller can load a different patch programmatically while a native chooser is open.
+        if (request.IsCancellationRequested)
         {
             return;
         }
 
-        if (!await PortalPickerGuard.IsAvailableAsync())
-        {
-            return;
-        }
-
-        IStorageProvider storageProvider = topLevel.StorageProvider;
-        IReadOnlyList<IStorageFile> files = await PortalPickerGuard.OpenFilePickerAsync(storageProvider,
-            new FilePickerOpenOptions
-            {
-                AllowMultiple = false,
-                SuggestedStartLocation = await storageProvider.TryGetFolderFromPathAsync(Environment.CurrentDirectory),
-                Title = _patchFileFilterTitle.Text,
-                FileTypeFilter =
-                [
-                    new FilePickerFileType(_patchFileFilterString.Text)
-                    {
-                        Patterns = ["*.patch"],
-                    },
-                ],
-            });
-        string? path = files.FirstOrDefault()?.TryGetLocalPath();
         if (!string.IsNullOrEmpty(path))
         {
             PatchFileNameEdit.Text = path;
         }
 
         LoadPatchFile();
+    }
+
+    protected override void OnFormClosed(EventArgs e)
+    {
+        _patchLoads.CancelCurrent();
+        base.OnFormClosed(e);
     }
 
     private void LoadPatchFile()

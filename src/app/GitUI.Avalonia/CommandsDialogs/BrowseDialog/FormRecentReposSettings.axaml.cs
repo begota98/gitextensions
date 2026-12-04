@@ -11,8 +11,12 @@ using Avalonia.Threading;
 using Avalonia.VisualTree;
 using GitCommands;
 using GitCommands.UserRepositoryHistory;
+using GitExtUtils.GitUI.Theming;
 using GitUI.Compat;
+using GitUI.Theming;
 using Microsoft;
+using DrawingColor = System.Drawing.Color;
+using KnownColor = System.Drawing.KnownColor;
 using WinFormsShims = GitExtensions.Shims.WinForms;
 
 namespace GitUI.CommandsDialogs.BrowseDialog;
@@ -22,6 +26,7 @@ public partial class FormRecentReposSettings : GitExtensionsForm
     private const int MinComboWidthAllowed = 30;
     private IList<Repository>? _repositoryHistory;
     private decimal _previousValue;
+    private readonly Dictionary<string, Repository.RepositoryAnchor> _anchorChanges = new(LocalRepositoryHistory.PathComparer);
 
     public FormRecentReposSettings()
         : base(enablePositionRestore: true)
@@ -32,8 +37,10 @@ public partial class FormRecentReposSettings : GitExtensionsForm
         InitializeComponent();
         contextMenuStrip1.Opening += contextMenuStrip1_Opening;
         RecentLB.ContextMenu = contextMenuStrip1;
-        TopLB.ItemTemplate = CreateRepositoryTemplate();
-        RecentLB.ItemTemplate = CreateRepositoryTemplate();
+        TopLB.ItemTemplate = CreateRepositoryTemplate(Repository.RepositoryAnchor.AnchoredInTop);
+        RecentLB.ItemTemplate = CreateRepositoryTemplate(Repository.RepositoryAnchor.AnchoredInRecent);
+        TopLB.AddHandler(ContextRequestedEvent, ListBox_ContextRequested, RoutingStrategies.Tunnel);
+        RecentLB.AddHandler(ContextRequestedEvent, ListBox_ContextRequested, RoutingStrategies.Tunnel);
         TopLB.AddHandler(PointerPressedEvent, ListBox_PointerPressed, RoutingStrategies.Tunnel);
         RecentLB.AddHandler(PointerPressedEvent, ListBox_PointerPressed, RoutingStrategies.Tunnel);
         TopLB.DoubleTapped += TopLB_DoubleClick;
@@ -49,7 +56,7 @@ public partial class FormRecentReposSettings : GitExtensionsForm
         // Avalonia's designer must not read or mutate repository history.
         _repositoryHistory = Design.IsDesignMode
             ? []
-            : ThreadHelper.JoinableTaskFactory.Run(RepositoryHistoryManager.Locals.LoadRecentHistoryAsync);
+            : ThreadHelper.JoinableTaskFactory.Run(LocalRepositoryHistory.Manager.LoadRecentHistoryAsync);
         LoadSettings();
         RefreshRepos();
         _NO_TRANSLATE_maxRecentRepositories.ValueChanged += sortTopRepos_CheckedChanged;
@@ -62,7 +69,7 @@ public partial class FormRecentReposSettings : GitExtensionsForm
         comboMinWidthEdit.ValueChanged += comboMinWidthEdit_ValueChanged;
         return;
 
-        FuncDataTemplate<RecentRepoInfo> CreateRepositoryTemplate()
+        FuncDataTemplate<RecentRepoInfo> CreateRepositoryTemplate(Repository.RepositoryAnchor anchor)
             => new(
                 (repo, _) =>
                 {
@@ -71,9 +78,8 @@ public partial class FormRecentReposSettings : GitExtensionsForm
                         return new Border();
                     }
 
-                    return GetRepositoryListViewItem(repo, repo.Anchored);
-                },
-                supportsRecycling: true);
+                    return GetRepositoryListViewItem(repo, repo.Repo.Anchor == anchor);
+                });
     }
 
     private void LoadSettings()
@@ -114,16 +120,17 @@ public partial class FormRecentReposSettings : GitExtensionsForm
     private void SaveSettings()
     {
         Validates.NotNull(_repositoryHistory);
-        AppSettings.ShorteningRecentRepoPathStrategy = GetShorteningStrategy();
+        AppSettings.ShorteningRecentRepoPathStrategy.Value = GetShorteningStrategy();
         AppSettings.HideTopRepositoriesFromRecentList.Value = hideTopRepositoriesFromRecentList.IsChecked == true;
-        AppSettings.SortTopRepos = sortTopRepos.IsChecked == true;
-        AppSettings.SortRecentRepos = sortRecentRepos.IsChecked == true;
-        AppSettings.MaxTopRepositories = Convert.ToInt32(_NO_TRANSLATE_maxRecentRepositories.Value);
-        AppSettings.RecentReposComboMinWidth = Convert.ToInt32(comboMinWidthEdit.Value);
-        AppSettings.RecentRepositoriesHistorySize = Convert.ToInt32(_NO_TRANSLATE_RecentRepositoriesHistorySize.Value);
+        AppSettings.SortTopRepos.Value = sortTopRepos.IsChecked == true;
+        AppSettings.SortRecentRepos.Value = sortRecentRepos.IsChecked == true;
+        AppSettings.MaxTopRepositories.Value = Convert.ToInt32(_NO_TRANSLATE_maxRecentRepositories.Value);
+        AppSettings.RecentReposComboMinWidth.Value = Convert.ToInt32(comboMinWidthEdit.Value);
+        AppSettings.RecentRepositoriesHistorySize.Value = Convert.ToInt32(_NO_TRANSLATE_RecentRepositoriesHistorySize.Value);
         if (!Design.IsDesignMode)
         {
-            ThreadHelper.JoinableTaskFactory.Run(() => RepositoryHistoryManager.Locals.SaveRecentHistoryAsync(_repositoryHistory));
+            Dictionary<string, Repository.RepositoryAnchor> anchors = new(_anchorChanges, _anchorChanges.Comparer);
+            ThreadHelper.JoinableTaskFactory.Run(() => LocalRepositoryHistory.SaveRecentAnchorsAsync(anchors));
         }
     }
 
@@ -166,9 +173,11 @@ public partial class FormRecentReposSettings : GitExtensionsForm
         };
 
         splitter.SplitRecentRepos(_repositoryHistory, topRepos, recentRepos);
+
+        // Avalonia can realize the new rows as soon as ItemsSource is assigned.
+        SetComboWidth();
         TopLB.ItemsSource = topRepos;
         RecentLB.ItemsSource = recentRepos;
-        SetComboWidth();
     }
 
     private Control GetRepositoryListViewItem(RecentRepoInfo repo, bool anchored)
@@ -178,7 +187,8 @@ public partial class FormRecentReposSettings : GitExtensionsForm
 
         if (!Directory.Exists(repo.Repo.Path))
         {
-            item.Foreground = Brushes.Red;
+            DrawingColor background = AvaloniaThemeResources.ResolveSystemColor(ThemeModule.Settings, KnownColor.Window);
+            item.Foreground = new SolidColorBrush(AvaloniaThemeResources.ToMediaColor(DrawingColor.Red.AdaptForeColor(background)));
         }
 
         ToolTip.SetTip(item, repo.Repo.Path);
@@ -219,7 +229,25 @@ public partial class FormRecentReposSettings : GitExtensionsForm
         }
 
         _previousValue = comboMinWidthEdit.Value ?? 0;
+
+        // The native captions depend on the width. Rebuild the previews and reselect the same repositories.
+        Repository[] topSelection = [.. TopLB.SelectedItems!.OfType<RecentRepoInfo>().Select(item => item.Repo)];
+        Repository[] recentSelection = [.. RecentLB.SelectedItems!.OfType<RecentRepoInfo>().Select(item => item.Repo)];
         RefreshRepos();
+        RestoreSelection(TopLB, topSelection);
+        RestoreSelection(RecentLB, recentSelection);
+        return;
+
+        static void RestoreSelection(ListBox list, Repository[] selection)
+        {
+            foreach (RecentRepoInfo item in list.Items.OfType<RecentRepoInfo>())
+            {
+                if (selection.Contains(item.Repo, ReferenceEqualityComparer.Instance))
+                {
+                    list.SelectedItems!.Add(item);
+                }
+            }
+        }
     }
 
     private void Ok_Click(object? sender, EventArgs e)
@@ -276,6 +304,12 @@ public partial class FormRecentReposSettings : GitExtensionsForm
         return repos.Count != 0;
     }
 
+    // Avalonia opens the menu during the bubble phase. Record the source first for pointer and keyboard requests.
+    private void ListBox_ContextRequested(object? sender, ContextRequestedEventArgs e)
+    {
+        contextMenuStrip1.PlacementTarget = (ListBox)sender!;
+    }
+
     private void ListBox_PointerPressed(object? sender, PointerPressedEventArgs e)
     {
         if (sender is not ListBox listBox || !e.GetCurrentPoint(listBox).Properties.IsRightButtonPressed)
@@ -283,8 +317,6 @@ public partial class FormRecentReposSettings : GitExtensionsForm
             return;
         }
 
-        // Avalonia needs an explicit source for a context menu shared by both lists.
-        contextMenuStrip1.PlacementTarget = listBox;
         ListBoxItem? item = (e.Source as Visual)?.FindAncestorOfType<ListBoxItem>(includeSelf: true);
         if (listBox.SelectedItems is { } selectedItems
             && item?.DataContext is RecentRepoInfo repo
@@ -310,7 +342,7 @@ public partial class FormRecentReposSettings : GitExtensionsForm
         {
             foreach (RecentRepoInfo repo in repos)
             {
-                repo.Repo.Anchor = Repository.RepositoryAnchor.AnchoredInTop;
+                SetAnchor(repo.Repo, Repository.RepositoryAnchor.AnchoredInTop);
             }
 
             RefreshRepos();
@@ -326,7 +358,7 @@ public partial class FormRecentReposSettings : GitExtensionsForm
         {
             foreach (RecentRepoInfo repo in repos)
             {
-                repo.Repo.Anchor = Repository.RepositoryAnchor.AnchoredInRecent;
+                SetAnchor(repo.Repo, Repository.RepositoryAnchor.AnchoredInRecent);
             }
 
             RefreshRepos();
@@ -339,10 +371,20 @@ public partial class FormRecentReposSettings : GitExtensionsForm
         {
             foreach (RecentRepoInfo repo in repos)
             {
-                repo.Repo.Anchor = Repository.RepositoryAnchor.None;
+                SetAnchor(repo.Repo, Repository.RepositoryAnchor.None);
             }
 
             RefreshRepos();
+        }
+    }
+
+    // Keep only the changed anchors so a different Browse window can update the saved history.
+    private void SetAnchor(Repository repository, Repository.RepositoryAnchor anchor)
+    {
+        if (repository.Anchor != anchor)
+        {
+            repository.Anchor = anchor;
+            _anchorChanges[repository.Path] = anchor;
         }
     }
 
@@ -359,9 +401,19 @@ public partial class FormRecentReposSettings : GitExtensionsForm
         {
             foreach (RecentRepoInfo repo in repos)
             {
-                _repositoryHistory = await RepositoryHistoryManager.Locals.RemoveRecentAsync(repo.Repo.Path);
+                _repositoryHistory = await LocalRepositoryHistory.Manager.RemoveRecentAsync(repo.Repo.Path);
+                _anchorChanges.Remove(repo.Repo.Path);
             }
         });
+
+        // The original removal saves immediately. Keep unsaved anchors on the surviving rows.
+        foreach (Repository repository in _repositoryHistory ?? [])
+        {
+            if (_anchorChanges.TryGetValue(repository.Path, out Repository.RepositoryAnchor anchor))
+            {
+                repository.Anchor = anchor;
+            }
+        }
 
         RefreshRepos();
     }

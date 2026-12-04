@@ -50,18 +50,12 @@ public sealed partial class FormBisect : GitModuleForm
 
     private void Start_Click(object? sender, EventArgs e)
     {
+        IReadOnlyList<GitRevision> revisions = _revisionGridInfo.GetSelectedRevisions().ToArray();
         bool success = FormProcess.ShowDialog(this, UICommands, arguments: Commands.StartBisect(), Module.WorkingDir, input: null, useDialogSettings: true);
-
         UpdateButtonsState();
 
         // A rejected Git command leaves the native dialog available for recovery.
-        if (!success)
-        {
-            return;
-        }
-
-        IReadOnlyList<GitRevision> revisions = _revisionGridInfo.GetSelectedRevisions();
-        if (revisions.Count > 1)
+        if (success && revisions.Count > 1)
         {
             if (MessageBoxes.Show(this, _bisectStart.Text, Text ?? string.Empty, WinFormsShims.MessageBoxButtons.YesNo, WinFormsShims.MessageBoxIcon.Question) == WinFormsShims.DialogResult.Yes
                 && BisectRange(revisions[0].ObjectId, revisions[^1].ObjectId))
@@ -98,14 +92,7 @@ public sealed partial class FormBisect : GitModuleForm
 
     private void Stop_Click(object? sender, EventArgs e)
     {
-        if (FormProcess.ShowDialog(this, UICommands, arguments: Commands.StopBisect(), Module.WorkingDir, input: null, useDialogSettings: false))
-        {
-            Close();
-        }
-        else
-        {
-            UpdateButtonsState();
-        }
+        RunBisectCommand(Commands.StopBisect());
     }
 
     private void btnSkip_Click(object? sender, EventArgs e)
@@ -115,7 +102,12 @@ public sealed partial class FormBisect : GitModuleForm
 
     private void ContinueBisect(GitBisectOption bisectOption)
     {
-        if (FormProcess.ShowDialog(this, UICommands, arguments: Commands.ContinueBisect(bisectOption), Module.WorkingDir, input: null, useDialogSettings: false))
+        RunBisectCommand(Commands.ContinueBisect(bisectOption));
+    }
+
+    private void RunBisectCommand(ArgumentString arguments)
+    {
+        if (FormProcess.ShowDialog(this, UICommands, arguments, Module.WorkingDir, input: null, useDialogSettings: false))
         {
             Close();
         }

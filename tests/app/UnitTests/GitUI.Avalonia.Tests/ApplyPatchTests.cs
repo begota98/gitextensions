@@ -16,6 +16,7 @@ using GitExtensions.Extensibility.Translations;
 using GitExtUtils;
 using GitUI;
 using GitUI.CommandsDialogs;
+using GitUI.Compat;
 using GitUI.HelperDialogs;
 using GitUIPluginInterfaces;
 using Microsoft.VisualStudio.Threading;
@@ -43,7 +44,7 @@ public sealed class ApplyPatchTests
         _applyPatchIgnoreWhitespace = AppSettings.ApplyPatchIgnoreWhitespace;
         _applyPatchSignOff = AppSettings.ApplyPatchSignOff;
         _closeProcessDialog = AppSettings.CloseProcessDialog;
-        AppSettings.CloseProcessDialog = true;
+        AppSettings.CloseProcessDialog.Value = true;
 
         _serviceContainer = new ServiceContainer();
         GitExtUtils.ServiceContainerRegistry.RegisterServices(_serviceContainer);
@@ -64,9 +65,9 @@ public sealed class ApplyPatchTests
     [TearDown]
     public void TearDown()
     {
-        AppSettings.ApplyPatchIgnoreWhitespace = _applyPatchIgnoreWhitespace;
-        AppSettings.ApplyPatchSignOff = _applyPatchSignOff;
-        AppSettings.CloseProcessDialog = _closeProcessDialog;
+        AppSettings.ApplyPatchIgnoreWhitespace.Value = _applyPatchIgnoreWhitespace;
+        AppSettings.ApplyPatchSignOff.Value = _applyPatchSignOff;
+        AppSettings.CloseProcessDialog.Value = _closeProcessDialog;
         _serviceContainer.Dispose();
         TestDirectory.Delete(_workingDirectory);
     }
@@ -112,6 +113,107 @@ public sealed class ApplyPatchTests
         {
             form.Close();
         }
+    }
+
+    [AvaloniaTest]
+    [TestCase("accepted")]
+    [TestCase("blocked edit")]
+    [TestCase("blocked mode change")]
+    [TestCase("closed")]
+    public async Task FormApplyPatch_file_picker_should_block_source_input_and_cancel_when_closed(string change)
+    {
+        GitModule module = CreateRepository();
+        string previousPath = Path.Combine(_workingDirectory, "previous.patch");
+        string selectedPath = Path.Combine(_workingDirectory, "late.patch");
+        TaskCompletionSource opened = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using IDisposable picker = InstallDeferredPatchPicker(selectedPath, opened, out Action<bool> reply);
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(8));
+        using FormApplyPatch form = new(new GitUICommands(_serviceContainer, module));
+        form.SetPatchFile(previousPath);
+        form.Show();
+        try
+        {
+            TextBox path = form.FindControl<TextBox>("PatchFile")!;
+            form.FindControl<Button>("BrowsePatch")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await opened.Task.WaitAsync(deadline.Token);
+            if (change == "blocked edit")
+            {
+                form.TypeText(path, "blocked");
+                path.Text.Should().Be(previousPath);
+            }
+            else if (change == "blocked mode change")
+            {
+                form.ClickControl(form.PatchDirMode);
+                form.PatchFileMode.IsChecked.Should().BeTrue();
+            }
+            else if (change == "closed")
+            {
+                form.Close();
+            }
+
+            reply(true);
+            await ThreadHelper.JoinPendingOperationsAsync(deadline.Token);
+            path.Text.Should().Be(change == "closed" ? previousPath : selectedPath);
+        }
+        finally
+        {
+            reply(false);
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task FormViewPatch_should_keep_the_file_opened_while_the_picker_is_pending()
+    {
+        GitModule module = CreateRepository();
+        string latePatch = WritePatch("late");
+        string currentPatch = WritePatch("current");
+        TaskCompletionSource opened = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using IDisposable picker = InstallDeferredPatchPicker(latePatch, opened, out Action<bool> reply);
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(8));
+        using FormViewPatch form = new(new GitUICommands(_serviceContainer, module));
+        form.Show();
+        try
+        {
+            form.FindControl<Button>("BrowsePatch")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await opened.Task.WaitAsync(deadline.Token);
+            form.LoadPatch(currentPatch);
+            form.GridChangedFiles.ItemCount.Should().Be(1);
+            object? currentFile = form.GridChangedFiles.SelectedItem;
+
+            reply(true);
+            await ThreadHelper.JoinPendingOperationsAsync(deadline.Token);
+            form.FindControl<TextBox>("PatchFileNameEdit")!.Text.Should().Be(currentPatch);
+            form.GridChangedFiles.SelectedItem.Should().BeSameAs(currentFile);
+            form.ChangesList.TextEditor.Text.Should().Contain("+current");
+        }
+        finally
+        {
+            reply(false);
+            form.Close();
+        }
+
+        string WritePatch(string name)
+        {
+            string path = Path.Combine(_workingDirectory, name + ".patch");
+            File.WriteAllText(path, $"diff --git a/{name}.txt b/{name}.txt\n--- a/{name}.txt\n+++ b/{name}.txt\n@@ -1 +1 @@\n-old\n+{name}\n");
+            return path;
+        }
+    }
+
+    private IDisposable InstallDeferredPatchPicker(string selectedPath, TaskCompletionSource opened, out Action<bool> reply)
+    {
+        Uri uri = new(selectedPath);
+        IStorageFile file = Substitute.For<IStorageFile>();
+        file.Path.Returns(uri);
+        IStorageProvider storage = Substitute.For<IStorageProvider>();
+        storage.TryGetFileFromPathAsync(Arg.Any<Uri>()).Returns(file);
+        TaskCompletionSource<IReadOnlyList<IStorageFile>> selection = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        storage.OpenFilePickerAsync(Arg.Do<FilePickerOpenOptions>(_ => opened.TrySetResult())).Returns(selection.Task);
+        reply = accepted => selection.TrySetResult(accepted ? [file] : []);
+        IStorageProviderFactory factory = Substitute.For<IStorageProviderFactory>();
+        factory.CreateProvider(Arg.Any<TopLevel>()).Returns(storage);
+        return FileRevealTests.InstallStorageFactory(factory);
     }
 
     [AvaloniaTest]

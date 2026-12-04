@@ -311,6 +311,20 @@ public sealed class BuildServerIntegrationTests
     }
 
     [AvaloniaTest]
+    public void TeamCityBuildChooser_should_keep_its_authored_captions_outside_the_translation_catalog()
+    {
+        using TeamCityBuildChooser chooser = new();
+        ITranslation translation = Substitute.For<ITranslation>();
+
+        chooser.AddTranslationItems(translation);
+        chooser.TranslateItems(translation);
+
+        translation.ReceivedCalls().Should().BeEmpty();
+        chooser.FindControl<Button>("buttonOK")!.Content.Should().Be("OK");
+        chooser.FindControl<Button>("buttonCancel")!.Content.Should().Be("Cancel");
+    }
+
+    [AvaloniaTest]
     public async Task TeamCity_settings_control_should_be_a_native_export_and_round_trip_settings()
     {
         const string category = nameof(TeamCitySettingsUserControl);
@@ -811,6 +825,37 @@ public sealed class BuildServerIntegrationTests
     }
 
     [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Credentials_dialog_should_mutate_saved_values_only_after_OK(bool save)
+    {
+        using FormBuildServerCredentials form = new("CI server");
+        BuildServerCredentials credentials = new()
+        {
+            BuildServerCredentialsType = BuildServerCredentialsType.UsernameAndPassword,
+            Username = "saved user",
+            Password = "saved password",
+            BearerToken = "saved token",
+        };
+        form.BuildServerCredentials = credentials;
+        form.Show();
+        Dispatcher.UIThread.RunJobs();
+        form.FindControl<RadioButton>("radioButtonBearerToken")!.IsChecked = true;
+        form.FindControl<TextBox>("textBoxUserName")!.Text = "draft user";
+        form.FindControl<TextBox>("textBoxPassword")!.Text = "draft password";
+        form.FindControl<TextBox>("textBoxBearerToken")!.Text = "draft token";
+
+        form.FindControl<Button>(save ? "buttonOK" : "buttonCancel")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+        form.DialogResult.Should().Be(save ? WinFormsShims.DialogResult.OK : WinFormsShims.DialogResult.Cancel);
+        form.BuildServerCredentials.Should().BeSameAs(credentials);
+        credentials.BuildServerCredentialsType.Should().Be(save ? BuildServerCredentialsType.BearerToken : BuildServerCredentialsType.UsernameAndPassword);
+        credentials.Username.Should().Be(save ? "draft user" : "saved user");
+        credentials.Password.Should().Be(save ? "draft password" : "saved password");
+        credentials.BearerToken.Should().Be(save ? "draft token" : "saved token");
+    }
+
+    [AvaloniaTest]
     public void Build_status_column_should_apply_user_display_settings_and_status_content()
     {
         bool originalShowIcon = AppSettings.ShowBuildStatusIconColumn;
@@ -818,8 +863,8 @@ public sealed class BuildServerIntegrationTests
         bool originalShowTooltips = AppSettings.ShowRevisionGridTooltips.Value;
         try
         {
-            AppSettings.ShowBuildStatusIconColumn = true;
-            AppSettings.ShowBuildStatusTextColumn = true;
+            AppSettings.ShowBuildStatusIconColumn.Value = true;
+            AppSettings.ShowBuildStatusTextColumn.Value = true;
             AppSettings.ShowRevisionGridTooltips.Value = true;
             SettingsSource settings = Substitute.For<SettingsSource>();
             settings.GetValue(BuildServerSettings.IntegrationEnabled.Name).Returns("true");
@@ -850,15 +895,15 @@ public sealed class BuildServerIntegrationTests
             GetColor(cell.Foreground).Should().Be(AdaptExpected(Colors.DarkRed));
             ToolTip.GetTip(cell).Should().Be("Build failed");
 
-            AppSettings.ShowBuildStatusTextColumn = false;
+            AppSettings.ShowBuildStatusTextColumn.Value = false;
             provider.ApplySettings();
             provider.Column.Width.Should().Be(new GridLength(16));
             provider.Column.Resizable.Should().BeFalse();
         }
         finally
         {
-            AppSettings.ShowBuildStatusIconColumn = originalShowIcon;
-            AppSettings.ShowBuildStatusTextColumn = originalShowText;
+            AppSettings.ShowBuildStatusIconColumn.Value = originalShowIcon;
+            AppSettings.ShowBuildStatusTextColumn.Value = originalShowText;
             AppSettings.ShowRevisionGridTooltips.Value = originalShowTooltips;
         }
     }

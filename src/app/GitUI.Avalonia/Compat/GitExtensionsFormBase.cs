@@ -2,7 +2,6 @@ using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using Avalonia.Controls;
-using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.LogicalTree;
@@ -31,7 +30,6 @@ public class GitExtensionsFormBase : Window, ITranslate, WinFormsShims.IWin32Win
     private WinFormsShims.DialogResult _dialogResult = WinFormsShims.DialogResult.None;
     private bool _isShownModally;
     private bool _runtimeLoadRaised;
-    private bool _closed;
     private bool _disposed;
     private Button? _acceptButton;
     private Button? _cancelButton;
@@ -56,12 +54,18 @@ public class GitExtensionsFormBase : Window, ITranslate, WinFormsShims.IWin32Win
     /// <summary>
     ///  The WinForms dialog result: assigning a value other than <c>None</c> while the window
     ///  is shown modally closes it, and <see cref="ShowDialog"/> returns the assigned value.
+    ///  A nested dialog can return after a programmatic close has already ended this form's lifetime.
     /// </summary>
     public WinFormsShims.DialogResult DialogResult
     {
         get => _dialogResult;
         set
         {
+            if (HasClosed)
+            {
+                return;
+            }
+
             _dialogResult = value;
             if (value is not WinFormsShims.DialogResult.None && _isShownModally)
             {
@@ -134,37 +138,19 @@ public class GitExtensionsFormBase : Window, ITranslate, WinFormsShims.IWin32Win
     ///  window closes, pumping the UI with a nested dispatcher frame meanwhile.
     /// </summary>
     public WinFormsShims.DialogResult ShowDialog(WinFormsShims.IWin32Window? owner = null)
-    {
-        Window? ownerWindow = owner as Window
-            ?? (Avalonia.Application.Current?.ApplicationLifetime as IClassicDesktopStyleApplicationLifetime)?.MainWindow;
-
-        _isShownModally = true;
-        try
+        => ModalDialog.Show(owner, async ownerWindow =>
         {
-            return DispatcherPump.Wait(async () =>
+            _isShownModally = true;
+            try
             {
-                if (ownerWindow is not null && ownerWindow != this && ownerWindow.IsVisible)
-                {
-                    await ShowDialog(ownerWindow);
-                }
-                else
-                {
-                    // No usable owner window (e.g. an error dialog before the main window
-                    // opens): emulate the modal loop by waiting for the window to close.
-                    TaskCompletionSource closed = new();
-                    Closed += (_, _) => closed.TrySetResult();
-                    Show();
-                    await closed.Task;
-                }
-
+                await ModalDialog.ShowAsync<object>(this, ownerWindow);
                 return DialogResult;
-            });
-        }
-        finally
-        {
-            _isShownModally = false;
-        }
-    }
+            }
+            finally
+            {
+                _isShownModally = false;
+            }
+        }, WinFormsShims.DialogResult.Cancel, dialog: this);
 
     protected override void OnOpened(EventArgs e)
     {
@@ -181,10 +167,10 @@ public class GitExtensionsFormBase : Window, ITranslate, WinFormsShims.IWin32Win
 
         // Avalonia's preview host opens the window; design mode must never start runtime work.
         // A native Opened subscriber can also close the window and release its runtime resources.
-        if (raiseRuntimeLifecycle && !_closed)
+        if (raiseRuntimeLifecycle && !HasClosed)
         {
             OnRuntimeLoad(e);
-            if (!_closed)
+            if (!HasClosed)
             {
                 OnShown(e);
             }
@@ -194,11 +180,10 @@ public class GitExtensionsFormBase : Window, ITranslate, WinFormsShims.IWin32Win
     // Avalonia supplies OnClosed and the ported forms retain the original OnFormClosed hook.
     protected override void OnClosed(EventArgs e) => OnFormClosed(e);
 
-    protected virtual void OnFormClosed(EventArgs e)
-    {
-        _closed = true;
-        base.OnClosed(e);
-    }
+    // Avalonia clears PlatformImpl before invoking the derived close hooks.
+    protected bool HasClosed => PlatformImpl is null;
+
+    protected virtual void OnFormClosed(EventArgs e) => base.OnClosed(e);
 
     /// <summary>
     /// Checks if the form wants to handle the key and executes that hotkey
@@ -371,6 +356,37 @@ public class GitExtensionsFormBase : Window, ITranslate, WinFormsShims.IWin32Win
     {
         commands = null;
         return false;
+    }
+
+    internal bool HasRepositoryContext(IGitUICommands expectedCommands, IGitModule expectedModule)
+        => !HasClosed && TryGetUICommands(out IGitUICommands? commands)
+            && ReferenceEquals(expectedCommands, commands)
+            && ReferenceEquals(expectedModule, commands.Module);
+
+    protected bool FileOperationInProgress { get; private set; }
+
+    // A native save or close prompt can pump another programmatic close for the same draft.
+    protected void RunFileOperation(Action operation, WindowClosingEventArgs? closing = null)
+    {
+        if (FileOperationInProgress)
+        {
+            if (closing is not null)
+            {
+                closing.Cancel = true;
+            }
+
+            return;
+        }
+
+        FileOperationInProgress = true;
+        try
+        {
+            operation();
+        }
+        finally
+        {
+            FileOperationInProgress = false;
+        }
     }
 
     /// <summary>Performs post-initialisation tasks such as translation and DPI scaling.</summary>

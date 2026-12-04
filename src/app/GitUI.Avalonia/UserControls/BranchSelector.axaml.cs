@@ -3,6 +3,7 @@ using GitCommands;
 using GitCommands.Git;
 using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
+using Microsoft.VisualStudio.Threading;
 
 namespace GitUI.UserControls;
 
@@ -14,6 +15,7 @@ public partial class BranchSelector : GitModuleControl
     private IReadOnlyList<ObjectId>? _containObjectIds;
     private string[]? _localBranches;
     private string[]? _remoteBranches;
+    private readonly CancellationTokenSequence _changes = new();
     public ObjectId CommitToCompare;
 
     public BranchSelector()
@@ -36,11 +38,28 @@ public partial class BranchSelector : GitModuleControl
     public bool IsRemoteBranchChecked => Remotebranch.IsChecked == true;
     public string SelectedBranchName => Branches.Text ?? Branches.SelectedItem?.ToString() ?? string.Empty;
 
+    // The editable native list displays short names. Keep a listed branch distinct from a same-named tag.
+    internal string? SelectedBranchReference
+    {
+        get
+        {
+            string branchName = SelectedBranchName;
+            if (!Branches.Items.OfType<string>().Contains(branchName, StringComparer.Ordinal))
+            {
+                return null;
+            }
+
+            string prefix = IsRemoteBranchChecked ? GitRefName.RefsRemotesPrefix : GitRefName.RefsHeadsPrefix;
+            return prefix + branchName;
+        }
+    }
+
     // Avalonia UserControl has no Text property; retain the original read-only consumer boundary.
     public string Text => SelectedBranchName;
 
     public void Initialize(bool remote, IReadOnlyList<ObjectId>? containObjectIds)
     {
+        _changes.CancelCurrent();
         lbChanges.Text = string.Empty;
         LocalBranch.IsChecked = !remote;
         Remotebranch.IsChecked = remote;
@@ -109,6 +128,7 @@ public partial class BranchSelector : GitModuleControl
 
     private void Branches_SelectedIndexChanged(object? sender, EventArgs e)
     {
+        CancellationToken request = _changes.Next();
         lbChanges.Text = string.Empty;
         FireSelectionChangedEvent(sender, e);
 
@@ -118,8 +138,12 @@ public partial class BranchSelector : GitModuleControl
         }
         else
         {
-            string branchName = SelectedBranchName;
-            ObjectId currentCheckout = CommitToCompare.IsZero ? Module.GetCurrentCheckout() : CommitToCompare;
+            string branchName = SelectedBranchReference ?? SelectedBranchName;
+            IGitUICommands commands = UICommands;
+            IGitModule module = commands.Module;
+            TopLevel? owner = TopLevel.GetTopLevel(this);
+            ObjectId comparison = CommitToCompare;
+            ObjectId currentCheckout = CommitToCompare.IsZero ? module.GetCurrentCheckout() : CommitToCompare;
 
             if (currentCheckout.IsZero)
             {
@@ -129,9 +153,20 @@ public partial class BranchSelector : GitModuleControl
 
             ThreadHelper.FileAndForget(async () =>
             {
-                string text = Module.GetCommitCountString(currentCheckout, branchName);
+                await TaskScheduler.Default.SwitchTo(alwaysYield: true);
+                string text = module.GetCommitCountString(currentCheckout, branchName);
                 await this.SwitchToMainThreadAsync();
-                lbChanges.Text = text;
+
+                // An older background count can finish after the native selection or repository changes.
+                if (!request.IsCancellationRequested
+                    && ReferenceEquals(owner, TopLevel.GetTopLevel(this))
+                    && (owner is not Window window || window.IsVisible)
+                    && TryGetUICommandsDirect(out IGitUICommands? current) && ReferenceEquals(commands, current)
+                    && ReferenceEquals(module, current.Module) && comparison == CommitToCompare
+                    && string.Equals(branchName, SelectedBranchReference ?? SelectedBranchName, StringComparison.Ordinal))
+                {
+                    lbChanges.Text = text;
+                }
             });
         }
     }

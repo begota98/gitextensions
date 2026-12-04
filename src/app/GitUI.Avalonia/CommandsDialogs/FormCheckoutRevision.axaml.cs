@@ -43,6 +43,9 @@ public partial class FormCheckoutRevision : GitExtensionsDialog
     {
         try
         {
+            IGitUICommands commands = UICommands;
+            IGitModule module = commands.Module;
+
             ObjectId selectedObjectId = commitPickerSmallControl1.SelectedObjectId;
 
             if (selectedObjectId.IsZero)
@@ -51,34 +54,47 @@ public partial class FormCheckoutRevision : GitExtensionsDialog
                 return;
             }
 
-            ObjectId checkedOutObjectId = Module.GetCurrentCheckout();
+            LocalChangesAction localChanges = Force.IsChecked == true ? LocalChangesAction.Reset : 0;
+            ObjectId checkedOutObjectId = module.GetCurrentCheckout();
 
             DebugHelpers.Assert(!checkedOutObjectId.IsZero, "checkedOutObjectId is not zero");
 
+            // Checkout scripts can change the repository or close the dialog.
             bool success = ScriptsRunner.RunEventScripts(ScriptEvent.BeforeCheckout, this);
-            if (!success)
+            if (!success || !IsCurrent())
             {
                 return;
             }
 
-            string command = Commands.Checkout(selectedObjectId.ToString(), Force.IsChecked == true ? LocalChangesAction.Reset : 0);
-            success = FormProcess.ShowDialog(this, UICommands, arguments: command, Module.WorkingDir, input: null, useDialogSettings: true);
+            string command = Commands.Checkout(selectedObjectId.ToString(), localChanges);
+            success = FormProcess.ShowDialog(this, commands, arguments: command, module.WorkingDir, input: null, useDialogSettings: true);
 
-            // Preserve the selected revision when the native Git process rejects the checkout.
-            if (!success)
+            // Preserve the selected revision when the native Git process rejects the checkout. Close all can also arrive during Git.
+            if (!success || !IsCurrent())
             {
                 return;
             }
 
             if (selectedObjectId != checkedOutObjectId)
             {
-                UICommands.UpdateSubmodules(this);
+                commands.UpdateSubmodules(this);
+            }
+
+            // Submodule processing can dispatch the Close all command.
+            if (!IsCurrent())
+            {
+                return;
             }
 
             ScriptsRunner.RunEventScripts(ScriptEvent.AfterCheckout, this);
 
-            DialogResult = DialogResult.OK;
-            Close();
+            if (IsCurrent())
+            {
+                DialogResult = DialogResult.OK;
+                Close();
+            }
+
+            bool IsCurrent() => HasRepositoryContext(commands, module);
         }
         catch (Exception ex)
         {

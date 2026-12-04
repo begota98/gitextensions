@@ -1,5 +1,6 @@
 using System.Collections.Frozen;
 using System.Diagnostics.CodeAnalysis;
+using System.Globalization;
 using System.Reflection;
 using Avalonia;
 using Avalonia.Automation;
@@ -131,14 +132,14 @@ public sealed class RevisionGridColumnProviderTests
         AvatarFallbackType originalAvatarFallback = AppSettings.AvatarFallbackType;
         try
         {
-            AppSettings.ShowRevisionGridGraphColumn = true;
+            AppSettings.ShowRevisionGridGraphColumn.Value = true;
             AppSettings.ShowGitNotesColumn.Value = true;
-            AppSettings.ShowAuthorAvatarColumn = true;
-            AppSettings.ShowAuthorNameColumn = false;
-            AppSettings.ShowDateColumn = true;
-            AppSettings.ShowObjectIdColumn = true;
-            AppSettings.AvatarProvider = AvatarProvider.None;
-            AppSettings.AvatarFallbackType = AvatarFallbackType.AuthorInitials;
+            AppSettings.ShowAuthorAvatarColumn.Value = true;
+            AppSettings.ShowAuthorNameColumn.Value = false;
+            AppSettings.ShowDateColumn.Value = true;
+            AppSettings.ShowObjectIdColumn.Value = true;
+            AppSettings.AvatarProvider.Value = AvatarProvider.None;
+            AppSettings.AvatarFallbackType.Value = AvatarFallbackType.AuthorInitials;
             AvatarService.UpdateAvatarProvider();
 
             RevisionGridControl control = new();
@@ -178,7 +179,7 @@ public sealed class RevisionGridColumnProviderTests
                     .IsVisible.Should().BeFalse();
 
                 AppSettings.ShowGitNotesColumn.Value = false;
-                AppSettings.ShowAuthorNameColumn = true;
+                AppSettings.ShowAuthorNameColumn.Value = true;
                 control.ApplyColumnSettings();
 
                 row.ColumnDefinitions[2].Width.Should().Be(new GridLength(0));
@@ -198,8 +199,8 @@ public sealed class RevisionGridColumnProviderTests
         finally
         {
             original.Restore();
-            AppSettings.AvatarProvider = originalAvatarProvider;
-            AppSettings.AvatarFallbackType = originalAvatarFallback;
+            AppSettings.AvatarProvider.Value = originalAvatarProvider;
+            AppSettings.AvatarFallbackType.Value = originalAvatarFallback;
             AvatarService.UpdateAvatarProvider();
         }
     }
@@ -234,6 +235,43 @@ public sealed class RevisionGridColumnProviderTests
     }
 
     [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Revision_grid_date_should_format_a_known_date_even_when_the_row_has_no_tooltip(bool showAuthorDate)
+    {
+        bool originalShowAuthorDate = AppSettings.ShowAuthorDate;
+        bool originalRelativeDate = AppSettings.RelativeDate;
+        try
+        {
+            AppSettings.ShowAuthorDate.Value = showAuthorDate;
+            AppSettings.RelativeDate.Value = false;
+            using RevisionGridControl grid = new();
+            DateColumnProvider provider = new(grid);
+            TextBlock cell = (TextBlock)provider.CreateCell();
+            GitRevision revision = new(ObjectId.WorkTreeId)
+            {
+                AuthorUnixTime = 1_800_000_000,
+                CommitUnixTime = 1_800_100_000,
+            };
+
+            provider.UpdateCell(cell, revision);
+
+            DateTime expectedDate = showAuthorDate ? revision.AuthorDate : revision.CommitDate;
+            cell.Text.Should().Be(expectedDate.ToString("G"));
+            provider.TryGetToolTip(x: null, revision, out _).Should().BeFalse();
+
+            revision.AuthorUnixTime = revision.CommitUnixTime = 0;
+            provider.UpdateCell(cell, revision);
+            cell.Text.Should().BeEmpty();
+        }
+        finally
+        {
+            AppSettings.ShowAuthorDate.Value = originalShowAuthorDate;
+            AppSettings.RelativeDate.Value = originalRelativeDate;
+        }
+    }
+
+    [AvaloniaTest]
     [Category("P8.6i.126")]
     public void Revision_grid_columns_should_preserve_source_text_and_deferred_detail_behavior()
     {
@@ -242,7 +280,7 @@ public sealed class RevisionGridColumnProviderTests
         ICommitDataManager commitDataManager = Substitute.For<ICommitDataManager>();
         try
         {
-            AppSettings.RelativeDate = false;
+            AppSettings.RelativeDate.Value = false;
             AppSettings.Font = new WinFormsShims.Font("Segoe UI", 9);
             GitRevision revision = CreateRevision();
             revision.Notes = null;
@@ -269,19 +307,29 @@ public sealed class RevisionGridColumnProviderTests
                 FontSize = AvaloniaFontSettings.ToDeviceIndependentPixels(AppSettings.Font.Size),
             };
             List<double> sourceMeasuredWidths = [];
+            List<double> layoutWidths = [];
+            Thickness overhang = WinFormsTextMeasurer.GetTextRendererPadding(widthProbe);
             for (DateTime sample = widthWindowStart.AddSeconds(-1);
                  sample <= widthWindowEnd.AddSeconds(1);
                  sample = sample.AddSeconds(1))
             {
-                sourceMeasuredWidths.Add(WinFormsTextMeasurer.MeasureTextRenderer(widthProbe, sample.ToString("G")).Width);
+                string caption = sample.ToString("G");
+                double sourceWidth = WinFormsTextMeasurer.MeasureTextRenderer(widthProbe, caption).Width;
+                sourceMeasuredWidths.Add(sourceWidth);
+                FormattedText shaped = new(caption, CultureInfo.CurrentUICulture, FlowDirection.LeftToRight,
+                    new Typeface(widthProbe.FontFamily), widthProbe.FontSize, foreground: null);
+                layoutWidths.Add(Math.Max(sourceWidth,
+                    Math.Ceiling(shaped.WidthIncludingTrailingWhitespace) + overhang.Left + overhang.Right));
             }
 
-            sourceMeasuredWidths.Should().Contain(dateProvider.Column.Width.Value,
-                "the source measures the current absolute-date text instead of using a fixed column width");
+            dateProvider.Column.Width.Value.Should().BeGreaterThanOrEqualTo(sourceMeasuredWidths.Min(),
+                "the source default column width is the minimum allocation");
+            layoutWidths.Should().Contain(dateProvider.Column.Width.Value,
+                "the current absolute-date text must fit with the source overhang space");
         }
         finally
         {
-            AppSettings.RelativeDate = originalRelativeDate;
+            AppSettings.RelativeDate.Value = originalRelativeDate;
             AppSettings.Font = originalFont;
         }
     }
@@ -327,10 +375,10 @@ public sealed class RevisionGridColumnProviderTests
         bool originalDrawNonRelativesGray = AppSettings.RevisionGraphDrawNonRelativesGray;
         try
         {
-            AppSettings.FillRefLabels = true;
-            AppSettings.ShowRemoteBranches = false;
-            AppSettings.ShowTags = false;
-            AppSettings.RevisionGraphDrawNonRelativesGray = false;
+            AppSettings.FillRefLabels.Value = true;
+            AppSettings.ShowRemoteBranches.Value = false;
+            AppSettings.ShowTags.Value = false;
+            AppSettings.RevisionGraphDrawNonRelativesGray.Value = false;
 
             IGitModule module = Substitute.For<IGitModule>();
             GitRevision revision = CreateRevision();
@@ -386,10 +434,10 @@ public sealed class RevisionGridColumnProviderTests
         }
         finally
         {
-            AppSettings.FillRefLabels = originalFill;
-            AppSettings.ShowRemoteBranches = originalShowRemoteBranches;
-            AppSettings.ShowTags = originalShowTags;
-            AppSettings.RevisionGraphDrawNonRelativesGray = originalDrawNonRelativesGray;
+            AppSettings.FillRefLabels.Value = originalFill;
+            AppSettings.ShowRemoteBranches.Value = originalShowRemoteBranches;
+            AppSettings.ShowTags.Value = originalShowTags;
+            AppSettings.RevisionGraphDrawNonRelativesGray.Value = originalDrawNonRelativesGray;
         }
     }
 
@@ -453,7 +501,7 @@ public sealed class RevisionGridColumnProviderTests
         bool originalShowRemoteBranches = AppSettings.ShowRemoteBranches;
         try
         {
-            AppSettings.ShowRemoteBranches = true;
+            AppSettings.ShowRemoteBranches.Value = true;
             RevisionGridControl control = new();
             MessageColumnProvider provider = (MessageColumnProvider)control.ColumnProviders
                 .Single(column => column.Name == "Message");
@@ -492,7 +540,7 @@ public sealed class RevisionGridColumnProviderTests
         }
         finally
         {
-            AppSettings.ShowRemoteBranches = originalShowRemoteBranches;
+            AppSettings.ShowRemoteBranches.Value = originalShowRemoteBranches;
         }
     }
 
@@ -677,7 +725,7 @@ public sealed class RevisionGridColumnProviderTests
         bool originalShowRemoteBranches = AppSettings.ShowRemoteBranches;
         try
         {
-            AppSettings.ShowRemoteBranches = true;
+            AppSettings.ShowRemoteBranches.Value = true;
             RevisionGridControl grid = new();
             MessageColumnProvider provider = grid.ColumnProviders.OfType<MessageColumnProvider>().Single();
             provider.ApplySettings();
@@ -710,7 +758,7 @@ public sealed class RevisionGridColumnProviderTests
         }
         finally
         {
-            AppSettings.ShowRemoteBranches = originalShowRemoteBranches;
+            AppSettings.ShowRemoteBranches.Value = originalShowRemoteBranches;
         }
     }
 
@@ -761,12 +809,12 @@ public sealed class RevisionGridColumnProviderTests
 
         public void Restore()
         {
-            AppSettings.ShowRevisionGridGraphColumn = ShowGraph;
+            AppSettings.ShowRevisionGridGraphColumn.Value = ShowGraph;
             AppSettings.ShowGitNotesColumn.Value = ShowNotes;
-            AppSettings.ShowAuthorAvatarColumn = ShowAvatar;
-            AppSettings.ShowAuthorNameColumn = ShowAuthor;
-            AppSettings.ShowDateColumn = ShowDate;
-            AppSettings.ShowObjectIdColumn = ShowObjectId;
+            AppSettings.ShowAuthorAvatarColumn.Value = ShowAvatar;
+            AppSettings.ShowAuthorNameColumn.Value = ShowAuthor;
+            AppSettings.ShowDateColumn.Value = ShowDate;
+            AppSettings.ShowObjectIdColumn.Value = ShowObjectId;
         }
     }
 }

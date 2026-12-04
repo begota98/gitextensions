@@ -116,13 +116,6 @@ public sealed partial class GitSettingsPage : SettingsPageWithHeader
 
     private async Task BrowseGitPathAsync()
     {
-        TopLevel? topLevel = TopLevel.GetTopLevel(this);
-        string? previousPath = GitPath.Text;
-        if (topLevel is null)
-        {
-            return;
-        }
-
         FilePickerOpenOptions options = new()
         {
             AllowMultiple = false,
@@ -136,24 +129,8 @@ public sealed partial class GitSettingsPage : SettingsPageWithHeader
                 FilePickerFileTypes.All,
             ],
         };
-        string? currentDirectory = Path.GetDirectoryName(previousPath);
-        if (!string.IsNullOrEmpty(currentDirectory))
-        {
-            options.SuggestedStartLocation = await topLevel.StorageProvider.TryGetFolderFromPathAsync(currentDirectory);
-        }
-
-        IXdgDesktopPortal portal = ServiceProvider.GetService(typeof(IXdgDesktopPortal)) as IXdgDesktopPortal ?? new XdgDesktopPortal();
-        if (!await PortalPickerGuard.IsAvailableAsync(portal))
-        {
-            return;
-        }
-
-        IReadOnlyList<IStorageFile> files = await PortalPickerGuard.OpenFilePickerAsync(topLevel.StorageProvider, options, portal, OperatingSystem.IsLinux);
-        string? path = files.FirstOrDefault()?.TryGetLocalPath();
-
-        // Avalonia's picker can return after the path editor or its owner has changed.
-        if (!string.IsNullOrEmpty(path) && GitPath.Text == previousPath
-            && ReferenceEquals(topLevel, TopLevel.GetTopLevel(this)))
+        string? path = await NativePicker.PickPathAsync(this, options, Path.GetDirectoryName(GitPath.Text));
+        if (!string.IsNullOrEmpty(path))
         {
             GitPath.Text = path;
         }
@@ -162,7 +139,7 @@ public sealed partial class GitSettingsPage : SettingsPageWithHeader
     private void BrowseLinuxToolsDir_Click(object? sender, EventArgs e)
     {
         CheckSettingsLogic.SolveLinuxToolsDir(LinuxToolsDir.Text?.Trim());
-        WinFormsShims.IWin32Window owner = (TopLevel.GetTopLevel(this) as WinFormsShims.IWin32Window)!;
+        WinFormsShims.IWin32Window owner = (ApplicationForms.FindTopLevel(this) as WinFormsShims.IWin32Window)!;
         string? userSelectedPath = OsShellUtil.PickFolder(owner, AppSettings.LinuxToolsDir);
         if (userSelectedPath is not null)
         {
@@ -195,7 +172,7 @@ public sealed partial class GitSettingsPage : SettingsPageWithHeader
     {
         PageHost.SaveAll();
         using FormFixHome form = new();
-        form.ShowDialog((TopLevel.GetTopLevel(this) as WinFormsShims.IWin32Window)!);
+        form.ShowDialog((ApplicationForms.FindTopLevel(this) as WinFormsShims.IWin32Window)!);
         PageHost.LoadAll();
 
         // TODO?: rescan

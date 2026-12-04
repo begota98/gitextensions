@@ -5,7 +5,6 @@ using Avalonia.Controls.Templates;
 using Avalonia.Interactivity;
 using Avalonia.Layout;
 using Avalonia.Media;
-using Avalonia.Media.Imaging;
 using Avalonia.Platform.Storage;
 using GitCommands;
 using GitExtensions.Extensibility;
@@ -160,7 +159,7 @@ Diff selection:
             scripts.Add(proxy);
         }
 
-        AppSettings.OwnScripts = _scriptsManager.SerializeIntoXml();
+        AppSettings.OwnScripts.Value = _scriptsManager.SerializeIntoXml();
         base.PageToSettings();
     }
 
@@ -321,18 +320,8 @@ Diff selection:
 
     private static IImage? GetScriptIcon(ScriptInfoProxy script)
     {
-        if (File.Exists(script.IconFilePath))
-        {
-            try
-            {
-                return new Bitmap(script.IconFilePath);
-            }
-            catch
-            {
-            }
-        }
-
-        return GetEmbeddedIcon(script.Icon);
+        ScriptInfo scriptInfo = script;
+        return scriptInfo.GetIcon();
     }
 
     private static IImage? GetEmbeddedIcon(string? key)
@@ -413,21 +402,20 @@ Diff selection:
 
     private void EditorValueChanged(object? sender, EventArgs e)
     {
-        if (_updatingEditor)
+        if (_updatingEditor || SelectedScript is not ScriptInfoProxy script)
         {
             return;
         }
 
+        // Avalonia can raise TextChanged after the selected row's editor fields have been populated.
+        var previous = (script.Name, script.Enabled, script.OnEvent, script.Command, script.Arguments, script.Icon, script.IconFilePath);
         ApplyEditorToSelectedScript();
 
         // The original property grid rebuilds the list only for the fields the list displays.
-        if (sender == chkAskConfirmation || sender == chkRunInBackground
-            || sender == chkIsPowerShell || sender == chkAddToRevisionGridContextMenu)
+        if (previous != (script.Name, script.Enabled, script.OnEvent, script.Command, script.Arguments, script.Icon, script.IconFilePath))
         {
-            return;
+            BindScripts(_scripts, script);
         }
-
-        BindScripts(_scripts, SelectedScript);
     }
 
     private void btnAdd_Click(object? sender, RoutedEventArgs e)
@@ -536,10 +524,7 @@ Diff selection:
 
     private async Task BrowseFileAsync(TextBox target, string title, IReadOnlyList<FilePickerFileType> fileTypes)
     {
-        TopLevel? topLevel = TopLevel.GetTopLevel(this);
-        ScriptInfoProxy? script = SelectedScript;
-        string? previousPath = target.Text;
-        if (topLevel is null || script is null)
+        if (SelectedScript is null)
         {
             return;
         }
@@ -550,25 +535,8 @@ Diff selection:
             Title = title,
             FileTypeFilter = fileTypes,
         };
-        string? currentDirectory = Path.GetDirectoryName(previousPath);
-        if (!string.IsNullOrEmpty(currentDirectory))
-        {
-            options.SuggestedStartLocation = await topLevel.StorageProvider.TryGetFolderFromPathAsync(currentDirectory);
-        }
-
-        IXdgDesktopPortal portal = ServiceProvider.GetService(typeof(IXdgDesktopPortal)) as IXdgDesktopPortal ?? new XdgDesktopPortal();
-        if (!await PortalPickerGuard.IsAvailableAsync(portal))
-        {
-            return;
-        }
-
-        IReadOnlyList<IStorageFile> files = await PortalPickerGuard.OpenFilePickerAsync(topLevel.StorageProvider, options, portal, OperatingSystem.IsLinux);
-        string? path = files.FirstOrDefault()?.TryGetLocalPath();
-
-        // Avalonia's asynchronous picker can return after the script, path editor, or owner has changed.
-        if (!string.IsNullOrWhiteSpace(path)
-            && ReferenceEquals(script, SelectedScript) && target.Text == previousPath
-            && ReferenceEquals(topLevel, TopLevel.GetTopLevel(this)))
+        string? path = await NativePicker.PickPathAsync(this, options, Path.GetDirectoryName(target.Text));
+        if (!string.IsNullOrWhiteSpace(path))
         {
             target.Text = path;
         }

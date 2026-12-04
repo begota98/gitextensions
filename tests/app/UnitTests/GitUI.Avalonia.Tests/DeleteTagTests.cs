@@ -119,6 +119,11 @@ public sealed class DeleteTagTests
             "_documentationBaseUrl", System.Reflection.BindingFlags.Static | System.Reflection.BindingFlags.NonPublic)!;
         object? priorUrl = urlField.GetValue(null);
         urlField.SetValue(null, "https://example.invalid/docs/");
+        WinFormsShims.IOsShell originalShell = WinFormsShims.ShimHost.OsShell;
+        WinFormsShims.IOsShell shell = Substitute.For<WinFormsShims.IOsShell>();
+        const string targetUrl = "https://example.invalid/docs/tags.html#create";
+        shell.TryLaunch(targetUrl, WinFormsShims.OsShellLaunchKind.OpenUri).Returns(true);
+        WinFormsShims.ShimHost.OsShell = shell;
         Window? window = null;
         try
         {
@@ -136,11 +141,16 @@ public sealed class DeleteTagTests
 
             ToolTip.GetTip(help).Should().Be("Read more about this feature at https://example.invalid/docs/tags.html#delete");
             control.ManualSectionAnchorName = "create";
-            ToolTip.GetTip(help).Should().Be("Read more about this feature at https://example.invalid/docs/tags.html#create");
+            ToolTip.GetTip(help).Should().Be($"Read more about this feature at {targetUrl}");
+
+            window.ClickControl(help);
+
+            shell.Received(1).TryLaunch(targetUrl, WinFormsShims.OsShellLaunchKind.OpenUri);
         }
         finally
         {
             window?.Close();
+            WinFormsShims.ShimHost.OsShell = originalShell;
             urlField.SetValue(null, priorUrl);
         }
     }
@@ -225,6 +235,79 @@ public sealed class DeleteTagTests
             Arg.Any<string>(), "push \"origin\" :refs/tags/v1.0", module.WorkingDir, Arg.Any<Dictionary<string, string>>());
         scriptEvents.Events.Should().Equal(ScriptEvent.BeforePush, ScriptEvent.AfterPush);
         form.DialogResult.Should().Be(WinFormsShims.DialogResult.OK);
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Delete_click_should_own_the_approved_tag_and_remote_across_the_push_script(bool closeDuringScript)
+    {
+        using AppSettingsTestScope settings = new();
+        using GitModuleTestHelper repository = new("tag-delete-script");
+        GitModule module = repository.Module;
+        module.GitExecutable.RunCommand("commit --quiet --allow-empty -m initial").Should().BeTrue();
+        module.GitExecutable.RunCommand("tag --no-sign approved").Should().BeTrue();
+        module.GitExecutable.RunCommand("tag --no-sign later").Should().BeTrue();
+        string unusedRemote = Path.Join(repository.TemporaryPath, "unused.git");
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("remote") { "add", "origin", unusedRemote.Quote() }).Should().BeTrue();
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("remote") { "add", "later-remote", unusedRemote.Quote() }).Should().BeTrue();
+
+        (IGitUICommands commands, _) = CreateCommands("approved");
+        commands.Module.Returns(module);
+        IScriptsRunner scripts = Substitute.For<IScriptsRunner>();
+        commands.GetService(typeof(IScriptsRunner)).Returns(scripts);
+        IConsoleCommandRunner runner = ConfigureRemoteDeleteProcess(commands, exitCode: 0);
+        using FormDeleteTag form = new(commands, "approved");
+        form.Show();
+        Dispatcher.UIThread.RunJobs();
+
+        Button delete = form.FindControl<Button>("Ok")!;
+        CheckBox deleteRemote = form.FindControl<CheckBox>("deleteTag")!;
+        ComboBox tags = form.FindControl<ComboBox>("Tags")!;
+        RemotesComboboxControl remotes = form.FindControl<RemotesComboboxControl>("remotesComboboxControl1")!;
+        deleteRemote.IsChecked = true;
+        remotes.SelectedRemote = "origin";
+        int attempts = 0;
+        scripts.RunEventScripts(ScriptEvent.BeforePush, form).Returns(_ =>
+        {
+            if (++attempts != 1)
+            {
+                return false;
+            }
+
+            using InitializedTestForm script = new() { Title = "Before pushing the approved tag" };
+            Dispatcher.UIThread.Post(() =>
+            {
+                try
+                {
+                    tags.Text = "later";
+                    remotes.SelectedRemote = "later-remote";
+                    form.ClickControl(delete);
+                }
+                finally
+                {
+                    script.Close();
+                    if (closeDuringScript)
+                    {
+                        form.Close();
+                    }
+                }
+            }, DispatcherPriority.ApplicationIdle);
+            script.ShowDialog(form);
+
+            return true;
+        });
+
+        Dispatcher.UIThread.RunJobs();
+        form.ClickControl(delete);
+
+        module.GetRefs(RefsFilter.Tags).Select(reference => reference.LocalName).Should().Equal("later");
+        attempts.Should().Be(1);
+        runner.Received(closeDuringScript ? 0 : 1).StartCommand(
+            Arg.Any<string>(), "push \"origin\" :refs/tags/approved", module.WorkingDir, Arg.Any<Dictionary<string, string>>());
+        runner.DidNotReceive().StartCommand(
+            Arg.Any<string>(), Arg.Is<string>(command => command.Contains("later")), Arg.Any<string>(), Arg.Any<Dictionary<string, string>>());
+        scripts.Received(closeDuringScript ? 0 : 1).RunEventScripts(ScriptEvent.AfterPush, form);
     }
 
     [AvaloniaTest]
@@ -431,7 +514,7 @@ public sealed class DeleteTagTests
     public void Delete_click_should_use_the_exact_configured_remote(string remoteName)
     {
         using AppSettingsTestScope settings = new();
-        AppSettings.CloseProcessDialog = true;
+        AppSettings.CloseProcessDialog.Value = true;
         using GitModuleTestHelper repository = new("delete-tag-exact-remote");
         GitModule module = repository.Module;
         module.GitExecutable.RunCommand("commit --quiet --allow-empty -m initial").Should().BeTrue();

@@ -1,5 +1,4 @@
 using System.Collections;
-using System.Runtime.CompilerServices;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Templates;
@@ -16,9 +15,6 @@ namespace GitUI.CommandsDialogs.BrowseDialog;
 
 public sealed partial class FormGitCommandLog : GitExtensionsForm
 {
-    // parity-scaffolding: substitutes only the chooser process boundary in export tests.
-    internal IXdgDesktopPortal DesktopPortal { get; init; } = new XdgDesktopPortal();
-
     // parity-scaffolding: Avalonia's view inventory and designer require a public parameterless constructor.
     public FormGitCommandLog()
         : base(enablePositionRestore: true)
@@ -39,7 +35,7 @@ public sealed partial class FormGitCommandLog : GitExtensionsForm
             chkCaptureCallStacks.IsChecked = AppSettings.LogCaptureCallStacks;
         }
 
-        chkCaptureCallStacks.IsCheckedChanged += delegate { AppSettings.LogCaptureCallStacks = chkCaptureCallStacks.IsChecked == true; };
+        chkCaptureCallStacks.IsCheckedChanged += delegate { AppSettings.LogCaptureCallStacks.Value = chkCaptureCallStacks.IsChecked == true; };
 
         chkWordWrap.IsCheckedChanged += delegate
         {
@@ -97,18 +93,9 @@ public sealed partial class FormGitCommandLog : GitExtensionsForm
             // Commands are frequently run synchronously from the UI thread, which blocks the message
             // loop and thus the paint of the list. Repaint it right away instead, so that a command
             // is listed while it runs rather than once it finished.
-            if (LogItems.IsEffectivelyVisible && LogItems.TranslatePoint(default, this) is Avalonia.Point position)
-            {
-                // Avalonia's synchronous platform paint commits existing visuals, so realize new rows first.
-                LogItems.UpdateLayout();
-                HandlePaint(this, new Rect(position, LogItems.Bounds.Size));
-            }
+            LogItems.Update();
         }
     }
-
-    // Avalonia's synchronous native paint callback is private. It commits the frame without pumping input.
-    [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "HandlePaint")]
-    private static extern void HandlePaint(TopLevel topLevel, Rect dirtyRect);
 
     private void RefreshCommandCacheItems()
     {
@@ -185,10 +172,8 @@ public sealed partial class FormGitCommandLog : GitExtensionsForm
 
     private void LogItems_SelectedIndexChanged(object? sender, EventArgs e)
     {
-        if (LogItems.SelectedItem is CommandLogEntry entry)
-        {
-            LogOutput.Text = entry.Detail;
-        }
+        // Avalonia reports a null selection when the log is cleared.
+        LogOutput.Text = (LogItems.SelectedItem as CommandLogEntry)?.Detail ?? string.Empty;
     }
 
     private void TabControl_SelectedIndexChanged(object? sender, SelectionChangedEventArgs e)
@@ -218,13 +203,8 @@ public sealed partial class FormGitCommandLog : GitExtensionsForm
 
     private async Task SaveToFileAsync()
     {
-        if (!await PortalPickerGuard.IsAvailableAsync(DesktopPortal) || !IsVisible)
-        {
-            return;
-        }
-
         // The Linux portal can return a new output path before a storage file exists.
-        string? targetPath = await PortalPickerGuard.SaveFilePathAsync(StorageProvider, new FilePickerSaveOptions
+        string? targetPath = await NativePicker.PickPathAsync(this, new FilePickerSaveOptions
         {
             Title = Name,
             DefaultExtension = "txt",
@@ -234,10 +214,9 @@ public sealed partial class FormGitCommandLog : GitExtensionsForm
                 new FilePickerFileType("CSV files (*.csv)") { Patterns = ["*.csv"] },
                 new FilePickerFileType("All files *.*") { Patterns = ["*.*"] },
             ],
-        }, DesktopPortal, OperatingSystem.IsLinux);
+        }, initialDirectory: null);
 
-        // The asynchronous chooser can report a path after the command log closes.
-        if (!IsVisible || string.IsNullOrEmpty(targetPath))
+        if (string.IsNullOrEmpty(targetPath))
         {
             return;
         }

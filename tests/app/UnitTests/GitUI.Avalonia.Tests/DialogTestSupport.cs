@@ -1,17 +1,62 @@
+using System.Reflection;
 using System.Runtime.CompilerServices;
+using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Controls.Platform;
+using Avalonia.Headless;
+using Avalonia.Input;
 using Avalonia.LogicalTree;
+using Avalonia.Platform.Storage;
+using Avalonia.Threading;
+using Avalonia.VisualTree;
 using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
 using GitUI;
 using GitUI.CommandsDialogs;
+using GitUI.Compat;
 using GitUI.Editor;
+using NSubstitute;
+using WinFormsShims = GitExtensions.Shims.WinForms;
 
 namespace GitExtensionsTests;
 
 // parity-scaffolding: Existing fixtures use the native controls and the original dialog entry points.
 internal static class DialogTestSupport
 {
+    public static IDisposable OnMessageBoxOpened(Action<Window> action)
+        => Window.WindowOpenedEvent.AddClassHandler<Window>((dialog, _) =>
+        {
+            if (dialog.Classes.Contains("gitextensions-message-box"))
+            {
+                Dispatcher.UIThread.Post(() => action(dialog));
+            }
+        });
+
+    public static void AnswerMessageBox(this Window dialog, bool accept)
+    {
+        string caption = accept ? "Yes" : "No";
+        Button button = dialog.GetVisualDescendants().OfType<Button>().Single(button => Equals(button.Content, caption));
+        dialog.ClickControl(button);
+    }
+
+    public static void ClickControl(this Window window, Control control)
+    {
+        Point point = control.TranslatePoint(control.Bounds.Center - control.Bounds.Position, window)!.Value;
+        window.MouseDown(point, MouseButton.Left);
+        window.MouseUp(point, MouseButton.Left);
+    }
+
+    public static void TypeText(this Window window, Control input, string text)
+    {
+        TextBox editor = input as TextBox ?? input.GetVisualDescendants().OfType<TextBox>().Single();
+        editor.Focus().Should().BeTrue();
+        window.KeyTextInput(text);
+    }
+
+    public static IDisposable UseNativeFolderPicker(Window owner, Func<string?, string?> selectPath)
+        => new NativeFolderPickerScope(owner, selectPath);
+
     public static FormatPatchAccessor GetTestAccessor(this FormFormatPatch form) => new(form);
 
     public static GitAttributesAccessor GetTestAccessor(this FormGitAttributes form) => new(form);
@@ -116,4 +161,45 @@ internal static class DialogTestSupport
 
     [UnsafeAccessor(UnsafeAccessorKind.Method, Name = "LoadRevisionInfo")]
     private static extern void LoadRevisionInfo(FormRevertCommit form);
+
+    private sealed class NativeFolderPickerScope : IDisposable
+    {
+        private static readonly FieldInfo PickerField = typeof(WinFormsShims.ShimHost)
+            .GetField("_folderPicker", BindingFlags.Static | BindingFlags.NonPublic)!;
+
+        private readonly object? _previousPicker = PickerField.GetValue(null);
+        private readonly IDisposable _storageScope;
+
+        public NativeFolderPickerScope(Window owner, Func<string?, string?> selectPath)
+        {
+            IStorageProvider storage = Substitute.For<IStorageProvider>();
+            storage.TryGetFolderFromPathAsync(Arg.Any<Uri>()).Returns(call =>
+                CreateFolder(new Uri(Path.TrimEndingDirectorySeparator(call.Arg<Uri>().LocalPath))));
+            storage.OpenFolderPickerAsync(Arg.Any<FolderPickerOpenOptions>()).Returns(call =>
+            {
+                string? selected = selectPath(call.Arg<FolderPickerOpenOptions>().SuggestedStartLocation?.TryGetLocalPath());
+                return Task.FromResult<IReadOnlyList<IStorageFolder>>(selected is null ? [] : [CreateFolder(new Uri(selected))]);
+            });
+
+            IStorageProviderFactory factory = Substitute.For<IStorageProviderFactory>();
+            factory.CreateProvider(owner).Returns(storage);
+            _storageScope = FileRevealTests.InstallStorageFactory(factory);
+            IClassicDesktopStyleApplicationLifetime desktop = Substitute.For<IClassicDesktopStyleApplicationLifetime>();
+            desktop.MainWindow.Returns(owner);
+            WinFormsShims.ShimHost.FolderPicker = new AvaloniaFolderPicker(desktop);
+        }
+
+        public void Dispose()
+        {
+            PickerField.SetValue(null, _previousPicker);
+            _storageScope.Dispose();
+        }
+
+        private static IStorageFolder CreateFolder(Uri path)
+        {
+            IStorageFolder folder = Substitute.For<IStorageFolder>();
+            folder.Path.Returns(path);
+            return folder;
+        }
+    }
 }

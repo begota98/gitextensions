@@ -308,6 +308,12 @@ public sealed partial class FormSettings : GitModuleForm, ISettingsPageHost
             }
         }
 
+        // A native page can open a modal or navigate to another page while OnPageShown is running.
+        if (!ReferenceEquals(panelCurrentSettingsPage.Content, control) || HasClosed)
+        {
+            return;
+        }
+
         labelInstantSaveNotice.IsVisible = settingsPage.IsInstantSavePage;
         buttonOk.IsEnabled = true;
         buttonCancel.IsEnabled = true;

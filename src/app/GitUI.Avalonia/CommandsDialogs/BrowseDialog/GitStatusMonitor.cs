@@ -5,7 +5,9 @@ using GitCommands;
 using GitCommands.Git;
 using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
+using GitUI.Compat;
 using GitUI.NBugReports;
+using Microsoft.VisualStudio.Threading;
 
 namespace GitUI.CommandsDialogs.BrowseDialog;
 
@@ -152,13 +154,13 @@ public sealed partial class GitStatusMonitor : IDisposable
             }
 
             // git directory changed
-            if (string.Equals(e.FullPath, _gitPath, PathComparison))
+            if (string.Equals(e.FullPath, _gitPath, FileSystemPath.Comparison))
             {
                 return;
             }
 
             // files created by git commands that queries the daemon (e.g. by git-status)
-            if (string.Equals(Path.GetFileName(e.FullPath), "index.lock", PathComparison)
+            if (string.Equals(Path.GetFileName(e.FullPath), "index.lock", FileSystemPath.Comparison)
                 || IsFsMonitorDaemonPath(e.FullPath, _gitPath))
             {
                 return;
@@ -185,15 +187,15 @@ public sealed partial class GitStatusMonitor : IDisposable
                 return;
             }
 
-            if (string.Equals(Path.GetFileName(e.FullPath), ".git", PathComparison))
+            if (string.Equals(Path.GetFileName(e.FullPath), ".git", FileSystemPath.Comparison))
             {
                 // new submodule .git file
                 return;
             }
 
             // old submodule files
-            if ((string.Equals(Path.GetFileName(e.FullPath), "index.lock", PathComparison)
-                 && string.Equals(Path.GetFileName(Path.GetDirectoryName(e.FullPath)), ".git", PathComparison))
+            if ((string.Equals(Path.GetFileName(e.FullPath), "index.lock", FileSystemPath.Comparison)
+                 && string.Equals(Path.GetFileName(Path.GetDirectoryName(e.FullPath)), ".git", FileSystemPath.Comparison))
                 || IsNestedFsMonitorDaemonPath(e.FullPath, _workTreeWatcher.Path))
             {
                 return;
@@ -221,7 +223,7 @@ public sealed partial class GitStatusMonitor : IDisposable
         gitDir = gitDir.TrimEnd(Path.DirectorySeparatorChar);
         if (path.Length <= gitDir.Length + 1
             || path[gitDir.Length] != Path.DirectorySeparatorChar
-            || !path.StartsWith(gitDir, PathComparison))
+            || !path.StartsWith(gitDir, FileSystemPath.Comparison))
         {
             return false;
         }
@@ -350,6 +352,17 @@ public sealed partial class GitStatusMonitor : IDisposable
                     _timerRefresh.Stop();
                     _workTreeWatcher.EnableRaisingEvents = false;
                     _gitDirWatcher.EnableRaisingEvents = false;
+
+                    // An in-flight native status command can finish while checkout is changing the worktree.
+                    lock (_statusSequenceLock)
+                    {
+                        if (_commandIsRunningAndNotCancelled)
+                        {
+                            _statusSequence.CancelCurrent();
+                            _commandIsRunningAndNotCancelled = false;
+                        }
+                    }
+
                     break;
 
                 case GitStatusMonitorState.Inactive:
@@ -416,6 +429,8 @@ public sealed partial class GitStatusMonitor : IDisposable
 
             if (sender is IGitUICommandsSource source)
             {
+                // Native status work from the previous repository must release the running slot.
+                CurrentStatus = GitStatusMonitorState.Stopped;
                 commandsSource_activate(source);
             }
         }
@@ -444,16 +459,30 @@ public sealed partial class GitStatusMonitor : IDisposable
 
         void GitUICommands_PreCheckout(object? sender, GitUIEventArgs e)
         {
-            CurrentStatus = GitStatusMonitorState.Paused;
+            // The native modal can switch command sources before the original checkout finishes.
+            if (ReferenceEquals(e.GitUICommands, UICommandsSource?.UICommands)
+                && CurrentStatus is GitStatusMonitorState.Running or GitStatusMonitorState.Inactive)
+            {
+                CurrentStatus = GitStatusMonitorState.Paused;
+            }
         }
 
         void GitUICommands_PostCheckout(object? sender, GitUIPostActionEventArgs e)
         {
-            CurrentStatus = GitStatusMonitorState.Running;
+            if (ReferenceEquals(e.GitUICommands, UICommandsSource?.UICommands)
+                && CurrentStatus != GitStatusMonitorState.Stopped)
+            {
+                CurrentStatus = GitStatusMonitorState.Running;
+            }
         }
 
         void GitUICommands_PostRepositoryChanged(object? sender, GitUIEventArgs e)
         {
+            if (!ReferenceEquals(e.GitUICommands, UICommandsSource?.UICommands))
+            {
+                return;
+            }
+
             lock (_statusSequenceLock)
             {
                 // First time after open a repo, trigger an update with locked buffers (to speed up subsequent updates)
@@ -461,9 +490,6 @@ public sealed partial class GitStatusMonitor : IDisposable
             }
         }
     }
-
-    private static StringComparison PathComparison
-        => OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
 
     private static bool IsSameOrDescendantPath(string path, string directory)
     {
@@ -589,6 +615,10 @@ public sealed partial class GitStatusMonitor : IDisposable
         {
             try
             {
+                // Starting Git can block before its asynchronous result is available.
+                await TaskScheduler.Default.SwitchTo(alwaysYield: true);
+                cancellationToken.ThrowIfCancellationRequested();
+
                 ArgumentString command = Commands.GetAllChangedFiles(
                     excludeIgnoredFiles: true,
                     UntrackedFilesMode.Default,
@@ -597,18 +627,23 @@ public sealed partial class GitStatusMonitor : IDisposable
                     command,
                     cancellationToken: cancellationToken);
 
-                if (result.ExitedSuccessfully && ReferenceEquals(module, Module))
+                IReadOnlyList<GitItemStatus>? changedFiles = result.ExitedSuccessfully
+                    ? _getAllChangedFilesOutputParser.Parse(result.StandardOutput)
+                    : null;
+                await _taskManager.JoinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);
+                if (!ReferenceEquals(module, Module))
                 {
-                    // Update callers also if cancelled, this is for the correct module
-                    IReadOnlyList<GitItemStatus> changedFiles =
-                        _getAllChangedFilesOutputParser.Parse(result.StandardOutput);
-                    await _taskManager.JoinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);
+                    return;
+                }
+
+                _consecutiveErrorCount = 0;
+                if (changedFiles is not null)
+                {
+                    // Update callers only while the native status request still belongs to the correct module.
                     GitWorkingDirectoryStatusChanged?.Invoke(
                         this,
                         new GitWorkingDirectoryStatusEventArgs(changedFiles));
                 }
-
-                _consecutiveErrorCount = 0;
             }
             catch (OperationCanceledException)
             {
@@ -616,25 +651,29 @@ public sealed partial class GitStatusMonitor : IDisposable
             }
             catch (Exception exception)
             {
-                if (exception.Message?.Contains(BugReportInvoker.DubiousOwnershipSecurityConfigString) is true)
-                {
-                    BugReportInvoker.Report(exception, isTerminating: false);
-                }
-                else
-                {
-                    Trace.WriteLine(exception.Message);
-                }
-
                 try
                 {
+                    await _taskManager.JoinableTaskFactory.SwitchToMainThreadAsync(cancellationToken);
+                    if (!ReferenceEquals(module, Module))
+                    {
+                        return;
+                    }
+
+                    if (exception.Message?.Contains(BugReportInvoker.DubiousOwnershipSecurityConfigString) is true)
+                    {
+                        BugReportInvoker.Report(exception, isTerminating: false);
+                    }
+                    else
+                    {
+                        Trace.WriteLine(exception.Message);
+                    }
+
                     if (++_consecutiveErrorCount < _maxConsecutiveErrors)
                     {
                         // Try again
                         ScheduleNextInteractiveTime();
                         return;
                     }
-
-                    await _taskManager.JoinableTaskFactory.SwitchToMainThreadAsync();
 
                     // Avoid possible popups on every file changes
                     CurrentStatus = GitStatusMonitorState.Stopped;

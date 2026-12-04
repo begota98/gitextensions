@@ -64,11 +64,16 @@ public sealed class ArchiveTests
     [TestCase("Blocked publication")]
     [TestCase("Cancel")]
     [TestCase("Dismissed while choosing")]
+    [TestCase("Closed after Git succeeds")]
+    [TestCase("Blocked revision change")]
+    [TestCase("Blocked filter change")]
+    [TestCase("Blocked format change")]
     [TestCase("Repeated activation")]
     public async Task FormArchive_should_preserve_an_existing_destination_until_Git_succeeds(string action)
     {
         using AppSettingsTestScope settings = new();
-        AppSettings.CloseProcessDialog = true;
+        bool closedAfterSuccess = action == "Closed after Git succeeds";
+        AppSettings.CloseProcessDialog.Value = !closedAfterSuccess;
         GitModule module = CreateRepositoryWithTwoCommits();
         ObjectId targetRevision = action == "Missing revision"
             ? ObjectId.Parse("deadbeefdeadbeefdeadbeefdeadbeefdeadbeef")
@@ -91,6 +96,7 @@ public sealed class ArchiveTests
         int pickerCalls = 0;
         bool dismissed = action == "Dismissed while choosing";
         bool repeated = action == "Repeated activation";
+        bool blockedInput = action.StartsWith("Blocked ", StringComparison.Ordinal) && !blockedDestination;
         FormArchive? choosingForm = null;
 
         IStorageProvider storage = Substitute.For<IStorageProvider>();
@@ -101,38 +107,52 @@ public sealed class ArchiveTests
             PickerAccepted();
             return Task.FromResult(action == "Cancel" ? null : output);
         });
-        IXdgDesktopPortal portal = Substitute.For<IXdgDesktopPortal>();
-        portal.IsInterfaceAvailableAsync(XdgDesktopPortal.FileChooserInterface).Returns(true);
-        portal.ShowFileChooserAsync(Arg.Any<XdgFileChooserRequest>()).Returns(_ =>
-        {
-            PickerAccepted();
-            return action == "Cancel" ? new XdgFileChooserResult(1, []) : new XdgFileChooserResult(0, [destinationUri]);
-        });
         IStorageProviderFactory factory = Substitute.For<IStorageProviderFactory>();
         factory.CreateProvider(Arg.Any<TopLevel>()).Returns(storage);
         using IDisposable locator = FileRevealTests.InstallStorageFactory(factory);
         using ServiceContainer application = new();
         GitExtensions.ServiceContainerRegistry.RegisterServices(application);
         using ServiceContainer services = new(application);
-        services.AddService<IXdgDesktopPortal>(portal);
 
         List<FormProcess> operations = [];
+        int revisionChoosers = 0;
         using IDisposable opened = Window.WindowOpenedEvent.AddClassHandler<Window>((window, _) =>
         {
+            if (window is FormChooseCommit chooser)
+            {
+                revisionChoosers++;
+                Dispatcher.UIThread.Post(chooser.Close);
+            }
+
             if (window is FormProcess process)
             {
                 operations.Add(process);
                 Button ok = process.FindControl<Button>("Ok")!;
                 ok.PropertyChanged += (_, e) =>
                 {
-                    if (e.Property == Button.IsEnabledProperty && ok.IsEnabled && process.ErrorOccurred())
+                    if (e.Property == Button.IsEnabledProperty && ok.IsEnabled)
                     {
-                        Dispatcher.UIThread.Post(process.Close);
+                        CloseProcessWhenReady();
                     }
                 };
                 if (ok.IsEnabled && process.ErrorOccurred())
                 {
-                    Dispatcher.UIThread.Post(process.Close);
+                    CloseProcessWhenReady();
+                }
+
+                void CloseProcessWhenReady()
+                {
+                    if (closedAfterSuccess || process.ErrorOccurred())
+                    {
+                        Dispatcher.UIThread.Post(() =>
+                        {
+                            process.Close();
+                            if (closedAfterSuccess)
+                            {
+                                choosingForm!.Close();
+                            }
+                        });
+                    }
                 }
             }
         });
@@ -180,10 +200,20 @@ public sealed class ArchiveTests
             }
 
             pickerCalls.Should().Be(1);
+            revisionChoosers.Should().Be(0);
             if (dismissed)
             {
                 File.ReadAllText(destination).Should().Be(previousArchive);
                 operations.Should().BeEmpty();
+                form.IsVisible.Should().BeFalse();
+                Directory.EnumerateFiles(_workingDirectory, ".gitextensions-*.tmp").Should().BeEmpty();
+                return;
+            }
+
+            if (closedAfterSuccess)
+            {
+                operations.Should().ContainSingle().Which.ErrorOccurred().Should().BeFalse();
+                File.ReadAllText(destination).Should().Be(previousArchive);
                 form.IsVisible.Should().BeFalse();
                 Directory.EnumerateFiles(_workingDirectory, ".gitextensions-*.tmp").Should().BeEmpty();
                 return;
@@ -214,7 +244,7 @@ public sealed class ArchiveTests
                 return;
             }
 
-            if (action is "Success" or "Repeated activation")
+            if (blockedInput || action is "Success" or "Repeated activation")
             {
                 using ZipArchive archive = ZipFile.OpenRead(destination);
                 ZipArchiveEntry entry = archive.GetEntry("tracked.txt")
@@ -270,11 +300,100 @@ public sealed class ArchiveTests
             {
                 choosingForm!.Close();
             }
-            else if (repeated && pickerCalls == 1)
+            else if (blockedInput || repeated)
             {
-                IconButton archive = choosingForm!.FindControl<IconButton>("buttonArchiveRevision")!;
-                archive.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                FormArchive form = choosingForm!;
+                ArchiveControls current = new(form);
+                Control input = action switch
+                {
+                    "Blocked revision change" => form.FindControl<Button>("btnChooseRevision")!,
+                    "Blocked filter change" => current.PathFilter,
+                    "Blocked format change" => current.Tar,
+                    _ => current.Archive,
+                };
+                form.ClickControl(input);
+                current.PathFilter.IsChecked.Should().BeFalse();
+                current.Zip.IsChecked.Should().BeTrue();
             }
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase(false, "accept")]
+    [TestCase(true, "accept")]
+    [TestCase(false, "blocked filter")]
+    [TestCase(true, "blocked filter")]
+    [TestCase(false, "close")]
+    [TestCase(true, "close")]
+    public void FormArchive_should_keep_filter_input_blocked_during_revision_selection(bool comparison, string action)
+    {
+        GitModule module = CreateRepositoryWithTwoCommits();
+        GitRevision latest = module.GetRevision(module.GetCurrentCheckout(), shortFormat: true, loadRefs: false);
+        GitRevision previous = module.GetRevision(latest.ParentIds!.Single(), shortFormat: true, loadRefs: false);
+        using ServiceContainer services = new();
+        GitExtensions.ServiceContainerRegistry.RegisterServices(services);
+        using FormArchive form = new(new GitUICommands(services, module)) { SelectedRevision = previous };
+        form.SetDiffSelectedRevision(previous);
+        ArchiveControls controls = new(form);
+        Exception? pickerFailure = null;
+        int accepted = 0;
+        using IDisposable opened = Window.WindowOpenedEvent.AddClassHandler<FormChooseCommit>((chooser, _) =>
+            chooser.InvokeAndForget(async () =>
+            {
+                try
+                {
+                    using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+                    RevisionGridControl grid = chooser.FindControl<RevisionGridControl>("revisionGrid")!;
+                    while (chooser.SelectedRevision?.ObjectId != previous.ObjectId)
+                    {
+                        await Task.Delay(20, deadline.Token);
+                    }
+
+                    grid.SetSelectedRevision(latest.ObjectId).Should().BeTrue();
+                    while (chooser.SelectedRevision?.ObjectId != latest.ObjectId)
+                    {
+                        await Task.Delay(20, deadline.Token);
+                    }
+
+                    if (action == "close")
+                    {
+                        form.Close();
+                        return;
+                    }
+
+                    if (action == "blocked filter")
+                    {
+                        form.ClickControl(controls.PathFilter);
+                        controls.PathFilter.IsChecked.Should().BeFalse();
+                    }
+
+                    chooser.ClickControl(chooser.FindControl<Button>("btnOK")!);
+                    accepted++;
+                }
+                catch (Exception exception)
+                {
+                    pickerFailure = exception;
+                    chooser.Close();
+                }
+            }));
+
+        form.Show();
+        try
+        {
+            Button choose = comparison ? controls.ChooseDiffRevision : form.FindControl<Button>("btnChooseRevision")!;
+            choose.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            pickerFailure.Should().BeNull();
+            bool chose = action != "close";
+            accepted.Should().Be(chose ? 1 : 0);
+            form.SelectedRevision!.ObjectId.Should().Be(chose && !comparison ? latest.ObjectId : previous.ObjectId);
+            controls.DiffHeader.Should().Be(chose && comparison ? latest.ObjectId.ToShortString() : previous.ObjectId.ToShortString());
+            form.IsVisible.Should().Be(chose);
+        }
+        finally
+        {
+            form.Close();
         }
     }
 
@@ -499,6 +618,7 @@ public sealed class ArchiveTests
         public CheckBox PathFilter => form.FindControl<CheckBox>("checkBoxPathFilter")!;
         public CheckBox RevisionFilter => form.FindControl<CheckBox>("checkboxRevisionFilter")!;
         public TextBox Paths => form.FindControl<TextBox>("textBoxPaths")!;
+        public RadioButton Zip => form.FindControl<RadioButton>("_NO_TRANSLATE_radioButtonFormatZip")!;
         public RadioButton Tar => form.FindControl<RadioButton>("_NO_TRANSLATE_radioButtonFormatTar")!;
         public string? DiffAuthor => form.FindControl<TextBlock>("labelAuthor")!.Text;
         public object? DiffHeader => form.FindControl<HeaderedContentControl>("gbDiffRevision")!.Header;

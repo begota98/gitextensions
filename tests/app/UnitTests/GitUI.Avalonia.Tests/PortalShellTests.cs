@@ -1,6 +1,5 @@
 using System.Runtime.CompilerServices;
 using Avalonia.Controls.ApplicationLifetimes;
-using Avalonia.Platform.Storage;
 using GitExtensions.Shims.WinForms;
 using GitUI.Compat;
 using NSubstitute;
@@ -41,136 +40,22 @@ public sealed class PortalShellTests
         launched.Should().BeFalse();
     }
 
-    [TestCase(true, true)]
-    [TestCase(false, false)]
-    public async Task Picker_guard_allows_nonLinux_or_available_portal(bool isLinux, bool portalAvailable)
+    [TestCase(0u, true)]
+    [TestCase(1u, true)]
+    [TestCase(2u, false)]
+    public void Portal_response_distinguishes_dismissal_from_failure(uint response, bool handled)
     {
-        IXdgDesktopPortal portal = Substitute.For<IXdgDesktopPortal>();
-        portal.IsInterfaceAvailableAsync(XdgDesktopPortal.FileChooserInterface).Returns(portalAvailable);
-        int unavailableReports = 0;
-
-        bool available = await PortalPickerGuard.IsAvailableAsync(portal, () => isLinux, () => unavailableReports++);
-
-        available.Should().BeTrue();
-        unavailableReports.Should().Be(0);
+        XdgDesktopPortal.IsHandledResponse(response).Should().Be(handled);
     }
 
     [Test]
-    public async Task Picker_guard_reports_missing_Linux_portal_without_fallback()
-    {
-        IXdgDesktopPortal portal = Substitute.For<IXdgDesktopPortal>();
-        portal.IsInterfaceAvailableAsync(XdgDesktopPortal.FileChooserInterface).Returns(false);
-        int unavailableReports = 0;
-
-        bool available = await PortalPickerGuard.IsAvailableAsync(portal, () => true, () => unavailableReports++);
-
-        available.Should().BeFalse();
-        unavailableReports.Should().Be(1);
-    }
-
-    [Test]
-    public async Task Linux_open_file_picker_should_materialize_portal_selection()
-    {
-        IStorageProvider storageProvider = Substitute.For<IStorageProvider>();
-        IStorageFolder directory = Substitute.For<IStorageFolder>();
-        string currentDirectory = Environment.CurrentDirectory;
-        directory.Path.Returns(new Uri(currentDirectory));
-        IStorageFile file = Substitute.For<IStorageFile>();
-        storageProvider.TryGetFileFromPathAsync("/tmp/selected.txt").Returns(file);
-        IXdgDesktopPortal portal = Substitute.For<IXdgDesktopPortal>();
-        portal.ShowFileChooserAsync(Arg.Any<XdgFileChooserRequest>()).Returns(
-            new XdgFileChooserResult(0, [new Uri("file:///tmp/selected.txt")]));
-
-        IReadOnlyList<IStorageFile> files = await PortalPickerGuard.OpenFilePickerAsync(
-            storageProvider,
-            new FilePickerOpenOptions
-            {
-                AllowMultiple = true,
-                FileTypeFilter = [new FilePickerFileType("Text") { Patterns = ["*.txt"] }],
-                SuggestedStartLocation = directory,
-                Title = "Choose a file",
-            },
-            portal,
-            () => true);
-
-        files.Should().Equal(file);
-        await portal.Received(1).ShowFileChooserAsync(Arg.Is<XdgFileChooserRequest>(request =>
-            request.Title == "Choose a file"
-            && request.Multiple
-            && !request.Directory
-            && !request.Save
-            && request.CurrentFolder == currentDirectory
-            && request.Filters.Single().Patterns.SequenceEqual(new[] { "*.txt" })));
-    }
-
-    [TestCase(1u)]
-    [TestCase(2u)]
-    public async Task Linux_file_picker_cancel_or_dismiss_should_complete_without_selection(uint response)
-    {
-        IStorageProvider storageProvider = Substitute.For<IStorageProvider>();
-        IXdgDesktopPortal portal = Substitute.For<IXdgDesktopPortal>();
-        portal.ShowFileChooserAsync(Arg.Any<XdgFileChooserRequest>()).Returns(new XdgFileChooserResult(response, []));
-
-        IReadOnlyList<IStorageFolder> folders = await PortalPickerGuard.OpenFolderPickerAsync(
-            storageProvider,
-            new FolderPickerOpenOptions(),
-            portal,
-            () => true);
-
-        folders.Should().BeEmpty();
-        await storageProvider.DidNotReceiveWithAnyArgs().TryGetFolderFromPathAsync(default!);
-    }
-
-    [Test]
-    public async Task Linux_save_picker_should_forward_the_source_folder_when_the_user_cancels()
-    {
-        IStorageProvider storage = Substitute.For<IStorageProvider>();
-        IStorageFolder folder = Substitute.For<IStorageFolder>();
-        string sourceDirectory = Path.GetFullPath(Path.GetTempPath());
-        folder.Path.Returns(new Uri(sourceDirectory));
-        IXdgDesktopPortal portal = Substitute.For<IXdgDesktopPortal>();
-        portal.ShowFileChooserAsync(Arg.Any<XdgFileChooserRequest>()).Returns(new XdgFileChooserResult(1, []));
-        FilePickerSaveOptions options = new()
-        {
-            SuggestedStartLocation = folder,
-            SuggestedFileName = "recovered.txt",
-        };
-
-        IStorageFile? result = await PortalPickerGuard.SaveFilePickerAsync(storage, options, portal, () => true);
-
-        result.Should().BeNull();
-        await portal.Received(1).ShowFileChooserAsync(Arg.Is<XdgFileChooserRequest>(request => request.Save
-            && request.CurrentFolder == sourceDirectory
-            && request.SuggestedFileName == "recovered.txt"));
-        await storage.DidNotReceiveWithAnyArgs().TryGetFileFromPathAsync(default!);
-    }
-
-    [Test]
-    public async Task NonLinux_picker_should_retain_native_storage_provider()
-    {
-        IStorageProvider storageProvider = Substitute.For<IStorageProvider>();
-        IStorageFile file = Substitute.For<IStorageFile>();
-        FilePickerSaveOptions options = new() { SuggestedFileName = "saved.txt" };
-        storageProvider.SaveFilePickerAsync(options).Returns(file);
-        IXdgDesktopPortal portal = Substitute.For<IXdgDesktopPortal>();
-
-        IStorageFile? result = await PortalPickerGuard.SaveFilePickerAsync(
-            storageProvider,
-            options,
-            portal,
-            () => false);
-
-        result.Should().BeSameAs(file);
-        await portal.DidNotReceiveWithAnyArgs().ShowFileChooserAsync(default!);
-    }
-
-    [Test]
-    public void Every_product_picker_call_is_guarded_against_managed_Linux_fallback()
+    public void Every_product_picker_call_should_use_the_shared_modal_scope()
     {
         string repositoryRoot = FindRepositoryRoot();
         string[] sourceRoots =
         [
             Path.Combine(repositoryRoot, "src", "app", "GitUI.Avalonia"),
+            Path.Combine(repositoryRoot, "src", "app", "GitExtensions.Avalonia"),
             Path.Combine(repositoryRoot, "src", "plugins"),
         ];
         string[] pickerMethods =
@@ -178,6 +63,9 @@ public sealed class PortalShellTests
             "OpenFilePickerAsync",
             "OpenFolderPickerAsync",
             "SaveFilePickerAsync",
+            "PickPath",
+            "PickPathAsync",
+            "PickPathsAsync",
         ];
         List<string> pickerCalls = [];
         List<string> unguardedCalls = [];
@@ -187,12 +75,12 @@ public sealed class PortalShellTests
             foreach (string file in Directory.EnumerateFiles(sourceRoot, "*.cs", SearchOption.AllDirectories)
                          .Where(path => !path.Contains($"{Path.DirectorySeparatorChar}obj{Path.DirectorySeparatorChar}", StringComparison.Ordinal)
                              && !path.Contains($"{Path.DirectorySeparatorChar}bin{Path.DirectorySeparatorChar}", StringComparison.Ordinal)
-                             && !path.EndsWith($"{Path.DirectorySeparatorChar}PortalPickerGuard.cs", StringComparison.Ordinal)))
+                             && !path.EndsWith($"{Path.DirectorySeparatorChar}NativePicker.cs", StringComparison.Ordinal)))
             {
                 string[] lines = File.ReadAllLines(file);
                 for (int index = 0; index < lines.Length; index++)
                 {
-                    if (!pickerMethods.Any(lines[index].Contains))
+                    if (!pickerMethods.Any(method => lines[index].Contains($"{method}(", StringComparison.Ordinal)))
                     {
                         continue;
                     }
@@ -200,7 +88,7 @@ public sealed class PortalShellTests
                     string relativePath = Path.GetRelativePath(repositoryRoot, file);
                     string location = $"{relativePath}:{index + 1}";
                     pickerCalls.Add(location);
-                    bool guarded = lines[index].Contains("PortalPickerGuard.", StringComparison.Ordinal);
+                    bool guarded = lines[index].Contains("NativePicker.", StringComparison.Ordinal);
                     if (!guarded)
                     {
                         unguardedCalls.Add(location);

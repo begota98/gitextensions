@@ -150,13 +150,8 @@ internal sealed class WorkingDirectoryToolStripSplitButton : IconSplitButton, IT
             _tsmiOpenLocalRepository = NativeRepositoryMenu.Copy(_startToolStripMenuItem.OpenRepositoryMenuItem);
             _tsmiOpenLocalRepository.Tag = _excludeFromFilterMarker;
 
-            // Avalonia must dismiss the flyout before pumping a synchronous modal dialog.
-            _tsmiOpenLocalRepository.Click += (s, e) =>
-            {
-                button._menu.Hide();
-                Avalonia.Threading.Dispatcher.UIThread.Post(() =>
-                    _startToolStripMenuItem.OpenRepositoryMenuItem.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent)));
-            };
+            _tsmiOpenLocalRepository.Click += (s, e) => MenuPopup.InvokeAfterClose(button._menu.Hide, () =>
+                _startToolStripMenuItem.OpenRepositoryMenuItem.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent)));
 
             _tsmiCloseRepo = NativeRepositoryMenu.Copy(_closeToolStripMenuItem);
             _tsmiCloseRepo.Tag = _excludeFromFilterMarker;
@@ -171,8 +166,7 @@ internal sealed class WorkingDirectoryToolStripSplitButton : IconSplitButton, IT
             };
             _tsmiRecentReposSettings.Click += (hs, he) =>
             {
-                button._menu.Hide();
-                Avalonia.Threading.Dispatcher.UIThread.Post(() =>
+                MenuPopup.InvokeAfterClose(button._menu.Hide, () =>
                 {
                     using (FormRecentReposSettings frm = new())
                     {
@@ -273,7 +267,7 @@ internal sealed class WorkingDirectoryToolStripSplitButton : IconSplitButton, IT
             }
 
             IList<Repository> recentRepositoryHistory = ThreadHelper.JoinableTaskFactory.Run(
-                () => RepositoryHistoryManager.Locals.AddAsMostRecentAsync(path));
+                () => LocalRepositoryHistory.Manager.AddAsMostRecentAsync(path));
 
             List<RecentRepoInfo> pinnedRepos = [];
             using GitExtensions.Shims.WinForms.Font measurementFont = new(button.FontFamily.Name, (float)(button.FontSize * 72 / 96),
@@ -286,7 +280,11 @@ internal sealed class WorkingDirectoryToolStripSplitButton : IconSplitButton, IT
 
             splitter.SplitRecentRepos(recentRepositoryHistory, pinnedRepos, pinnedRepos);
 
-            RecentRepoInfo? ri = pinnedRepos.Find(e => e.Repo.Path.Equals(path, StringComparison.InvariantCultureIgnoreCase));
+            // A case-sensitive filesystem can hold another repository with the same spelling and different case.
+            StringComparison comparison = OperatingSystem.IsWindows()
+                ? StringComparison.InvariantCultureIgnoreCase
+                : StringComparison.Ordinal;
+            RecentRepoInfo? ri = pinnedRepos.Find(e => e.Repo.Path.Equals(path, comparison));
 
             button.Content = PathUtil.GetDisplayPath(ri?.Caption ?? path);
 

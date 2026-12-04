@@ -1,8 +1,10 @@
+﻿using System.Collections.Concurrent;
 using System.Reflection;
 using System.Text;
 using System.Text.RegularExpressions;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Controls.Platform;
 using Avalonia.Controls.Primitives;
 using Avalonia.Headless;
@@ -43,7 +45,10 @@ public sealed class ResolveConflictsTests
     }
 
     [AvaloniaTest]
-    public async Task OpenMergetool_should_forward_the_real_conflict_files_and_stage_the_host_result()
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    public async Task OpenMergetool_should_forward_the_real_conflict_files_and_stage_the_host_result(bool closeDuringMerge, bool closeDuringBinaryWarning)
     {
         string root = Path.Combine(Path.GetTempPath(), "GitExtensions.HostMerge-" + Guid.NewGuid().ToString("N"));
         Directory.CreateDirectory(root);
@@ -52,6 +57,7 @@ public sealed class ResolveConflictsTests
         string[] names = ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM", "GIT_CONFIG_NOSYSTEM"];
         Dictionary<string, string?> previous = names.ToDictionary(name => name, Environment.GetEnvironmentVariable);
         ExternalToolLauncher previousLauncher = ExternalToolLauncher.TestAccessor.Current;
+        TaskCompletionSource<int> toolExit = new(TaskCreationOptions.RunContinuationsAsynchronously);
         try
         {
             Environment.SetEnvironmentVariable(names[0], config);
@@ -59,9 +65,10 @@ public sealed class ResolveConflictsTests
             Environment.SetEnvironmentVariable(names[2], "1");
             using GitModuleTestHelper repository = new(nameof(ResolveConflictsTests));
             GitModule module = repository.Module;
-            string file = Path.Combine(module.WorkingDir, "file.txt");
+            string fileName = closeDuringBinaryWarning ? "file.png" : "file.txt";
+            string file = Path.Combine(module.WorkingDir, fileName);
             File.WriteAllText(file, "base\n");
-            Git("add file.txt");
+            Git($"add {fileName}");
             Git("commit -qm base");
             Git("checkout -qb other");
             File.WriteAllText(file, "other\n");
@@ -93,7 +100,7 @@ public sealed class ResolveConflictsTests
                                 File.Exists(conflictFile).Should().BeTrue("Git checks out each real conflict side");
                             }
 
-                            paths[4].Should().Be("file.txt");
+                            paths[4].Should().Be(fileName);
                             DateTime before = File.GetLastWriteTimeUtc(file);
                             File.WriteAllText(file, "resolved by host\n");
                             File.SetLastWriteTimeUtc(file, before.AddSeconds(2));
@@ -101,8 +108,8 @@ public sealed class ResolveConflictsTests
                             IProcess process = Substitute.For<IProcess>();
                             process.StandardOutput.Returns(new StreamReader(new MemoryStream()));
                             process.StandardError.Returns(string.Empty);
-                            process.WaitForExitAsync().Returns(Task.FromResult(0));
-                            process.WaitForExitAsync(Arg.Any<CancellationToken>()).Returns(Task.FromResult(0));
+                            process.WaitForExitAsync().Returns(toolExit.Task);
+                            process.WaitForExitAsync(Arg.Any<CancellationToken>()).Returns(toolExit.Task);
                             return process;
                         });
                     return executable;
@@ -114,14 +121,63 @@ public sealed class ResolveConflictsTests
             try
             {
                 form.ConflictedFiles.ItemCount.Should().Be(1);
+                List<WindowBase?> promptOwners = [];
+                using IDisposable prompts = DialogTestSupport.OnMessageBoxOpened(dialog =>
+                {
+                    promptOwners.Add(dialog.Owner);
+                    if (promptOwners.Count == 1)
+                    {
+                        form.Close();
+                    }
+                    else
+                    {
+                        dialog.Close();
+                    }
+                });
+                if (closeDuringBinaryWarning)
+                {
+                    WinFormsShims.ShimHost.MessageBoxHost = new AvaloniaMessageBoxHost(new ClassicDesktopStyleApplicationLifetime());
+                }
+
                 form.OpenMergetool.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
-                await WaitUntilAsync(() => launches == 1 && form.ConflictedFiles.ItemCount == 0);
-                module.GitExecutable.GetOutput("ls-files -u").Should().BeEmpty();
-                module.GitExecutable.GetOutput("show :file.txt").Should().Be("resolved by host\n");
+                if (closeDuringBinaryWarning)
+                {
+                    await WaitUntilAsync(() => !form.IsVisible);
+                    using CancellationTokenSource closedDeadline = new(TimeSpan.FromSeconds(10));
+                    await ThreadHelper.JoinPendingOperationsAsync(closedDeadline.Token);
+                    promptOwners.Should().Equal(form);
+                    launches.Should().Be(0);
+                    module.GitExecutable.GetOutput("ls-files -u").Should().NotBeEmpty();
+                    return;
+                }
+
+                await WaitUntilAsync(() => launches == 1);
+                if (closeDuringMerge)
+                {
+                    form.Close();
+                }
+
+                toolExit.SetResult(0);
+                using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+                await ThreadHelper.JoinPendingOperationsAsync(deadline.Token);
+                File.ReadAllText(file).Should().Be("resolved by host\n");
+                if (closeDuringMerge)
+                {
+                    module.GitExecutable.GetOutput("ls-files -u").Should().NotBeEmpty();
+                }
+                else
+                {
+                    form.ConflictedFiles.ItemCount.Should().Be(0);
+                    module.GitExecutable.GetOutput("ls-files -u").Should().BeEmpty();
+                    module.GitExecutable.GetOutput("show :file.txt").Should().Be("resolved by host\n");
+                }
+
                 _messageBoxes.Messages.Should().BeEmpty();
             }
             finally
             {
+                WinFormsShims.ShimHost.MessageBoxHost = _messageBoxes;
+                toolExit.TrySetResult(0);
                 form.Close();
             }
 
@@ -772,22 +828,12 @@ public sealed class ResolveConflictsTests
             call.Arg<FilePickerSaveOptions>().SuggestedFileName.Should().Be(fileName);
             return Task.FromResult(ChooseDestination() ? file : null);
         });
-        IXdgDesktopPortal portal = Substitute.For<IXdgDesktopPortal>();
-        portal.IsInterfaceAvailableAsync(XdgDesktopPortal.FileChooserInterface).Returns(true);
-        portal.ShowFileChooserAsync(Arg.Any<XdgFileChooserRequest>()).Returns(call =>
-        {
-            XdgFileChooserRequest request = call.Arg<XdgFileChooserRequest>();
-            request.Save.Should().BeTrue();
-            request.SuggestedFileName.Should().Be(fileName);
-            return ChooseDestination() ? new XdgFileChooserResult(0, [destinationUri]) : new XdgFileChooserResult(1, []);
-        });
         IStorageProviderFactory factory = Substitute.For<IStorageProviderFactory>();
         factory.CreateProvider(Arg.Any<TopLevel>()).Returns(storage);
         using IDisposable locator = FileRevealTests.InstallStorageFactory(factory);
 
         IGitUICommands commands = Substitute.For<IGitUICommands>();
         commands.Module.Returns(module);
-        commands.GetService(typeof(IXdgDesktopPortal)).Returns(portal);
         string previousDirectory = Environment.CurrentDirectory;
         using FormResolveConflicts form = new(commands, offerCommit: false);
         choosingForm = form;
@@ -912,6 +958,72 @@ public sealed class ResolveConflictsTests
         }
         finally
         {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase("repeat")]
+    [TestCase("close")]
+    [TestCase("change repository")]
+    public async Task Custom_mergetool_sequence_should_keep_the_original_repository_and_window(string change)
+    {
+        string originalDirectory = Environment.CurrentDirectory;
+        (IGitUICommands commands, IGitModule module) = CreateCommands();
+        module.GetConflictsAsync(Arg.Any<string?>()).Returns(
+        [
+            CreateConflict("a.txt", hasBase: true, hasLocal: true, hasRemote: true),
+            CreateConflict("b.txt", hasBase: true, hasLocal: true, hasRemote: true),
+        ]);
+        using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+        using ManualResetEventSlim release = new();
+        TaskCompletionSource<string> started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        ConcurrentQueue<string> launched = new();
+        module.When(candidate => candidate.RunMergeTool(Arg.Any<string>(), "meld"))
+            .Do(call =>
+            {
+                launched.Enqueue(call.ArgAt<string>(0));
+                if (started.TrySetResult(Environment.CurrentDirectory))
+                {
+                    release.Wait(deadline.Token);
+                }
+            });
+
+        using FormResolveConflicts form = new(commands, offerCommit: false);
+        form.Show();
+        try
+        {
+            form.ConflictedFiles.SelectedItems!.Add(form.ConflictedFiles.Items[1]!);
+            form.customMergetool.Tag = "meld";
+            form.customMergetool.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
+            (await started.Task.WaitAsync(deadline.Token)).Should().Be(originalDirectory);
+            launched.Should().Equal("a.txt");
+            Environment.CurrentDirectory.Should().Be(originalDirectory);
+            if (change == "repeat")
+            {
+                form.IsEnabled.Should().BeFalse();
+                form.ClickControl(form.FindControl<Button>("startMergetool")!);
+            }
+            else if (change == "close")
+            {
+                form.Close();
+            }
+            else
+            {
+                IGitModule replacement = CreateCommands().Module;
+                commands.Module.Returns(replacement);
+            }
+
+            release.Set();
+            await ThreadHelper.JoinPendingOperationsAsync(deadline.Token);
+            string[] expected = change == "repeat" ? ["a.txt", "b.txt"] : ["a.txt"];
+            launched.Should().Equal(expected);
+        }
+        finally
+        {
+            release.Set();
+            Environment.CurrentDirectory = originalDirectory;
             form.Close();
         }
     }

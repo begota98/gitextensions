@@ -640,12 +640,12 @@ public partial class FileViewer : GitModuleControl
         // Reasonable similar to IgnoreWhitespaceKind.Eol
         SetEnvironmentVariable("DFT_STRIP_CR", IgnoreWhitespace == IgnoreWhitespaceKind.None ? "off" : "on");
 
-        // Avalonia exposes device-independent pixels, so use the same character-width estimate
-        // without WinForms' DpiUtil scaling and keep the even-width Difftastic contract.
         // Guess a reasonable even column number from viewer width, so scrollbar is (barely) activated.
         // At least 2*(2+linenoLength) of the width is used for difftastic lineno.
         // DFT_WIDTH is also used when parsing in GE, must be in environment.
-        int width = Math.Max(88, Math.Min(200, (int)internalFileViewer.Bounds.Width / 7)) / 2 * 2;
+        int width = DifftasticWidth.ComputeSideBySideWidth(
+            (int)internalFileViewer.Bounds.Width,
+            DifftasticWidth.MeasureCharWidth(TextEditor));
         SetEnvironmentVariable("DFT_WIDTH", width.ToString());
 
         // Also export to WSL environment.
@@ -1222,7 +1222,9 @@ public partial class FileViewer : GitModuleControl
 
     private async Task ShowOrDeferAsync(long contentLength, Func<Task> showFunc, CancellationToken cancellationToken)
     {
-        const long maxLength = 5 * 1024 * 1024;
+        // 0 means the file size limit is disabled
+        int maxMb = AppSettings.MaxDiffFileSizeMb;
+        long maxLength = maxMb == 0 ? long.MaxValue : maxMb * 1024 * 1024;
 
         if (contentLength > maxLength)
         {
@@ -2127,7 +2129,7 @@ public partial class FileViewer : GitModuleControl
 
     private void ContinuousScrollToolStripMenuItemClick(object? sender, EventArgs e)
     {
-        AppSettings.AutomaticContinuousScroll = !AppSettings.AutomaticContinuousScroll;
+        AppSettings.AutomaticContinuousScroll.Value = !AppSettings.AutomaticContinuousScroll;
         automaticContinuousScrollToolStripMenuItem.IsChecked = AppSettings.AutomaticContinuousScroll;
     }
 
@@ -2176,7 +2178,7 @@ public partial class FileViewer : GitModuleControl
     {
         using FormGoToLine formGoToLine = new();
         formGoToLine.SetMaxLineNumber(MaxLineNumber);
-        if (formGoToLine.ShowDialog(TopLevel.GetTopLevel(this) as WinFormsShims.IWin32Window) == WinFormsShims.DialogResult.OK)
+        if (formGoToLine.ShowDialog(ApplicationForms.FindTopLevel(this) as WinFormsShims.IWin32Window) == WinFormsShims.DialogResult.OK)
         {
             GoToLine(formGoToLine.GetLineNumber());
         }
@@ -2339,6 +2341,13 @@ public partial class FileViewer : GitModuleControl
             ThreadHelper.JoinableTaskFactory.Run(
                 () => fileViewer.ViewPatchAsync(f, text, line: null, openWithDifftool));
         }
+
+        // parity-scaffolding: exercises the original preview decision without allocating large test files.
+        internal Task ShowOrDeferAsync(long contentLength, Func<Task> showFunc)
+            => _fileViewer.ShowOrDeferAsync(contentLength, showFunc, CancellationToken.None);
+
+        // parity-scaffolding: verifies the preview decision directly, alongside native viewer tests.
+        public bool IsShowDeferred => _fileViewer._deferShowFunc is not null;
     }
 
     internal ThemeAwareTextEditor TextEditor => internalFileViewer.Editor;
@@ -2833,7 +2842,7 @@ public partial class FileViewer : GitModuleControl
     public int TotalNumberOfLines => internalFileViewer.TotalNumberOfLines;
 
     private WinFormsShims.IWin32Window? GetOwner()
-        => TopLevel.GetTopLevel(this) as WinFormsShims.IWin32Window;
+        => ApplicationForms.FindTopLevel(this) as WinFormsShims.IWin32Window;
 
     /// <summary>
     ///  Focuses the text editor hosted by this viewer.

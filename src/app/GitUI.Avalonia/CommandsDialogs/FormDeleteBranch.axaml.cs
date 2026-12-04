@@ -84,6 +84,12 @@ public sealed partial class FormDeleteBranch : GitExtensionsDialog
 
     private void Delete_Click(object? sender, EventArgs e)
     {
+        if (!IsVisible)
+        {
+            return;
+        }
+
+        IGitUICommands commands = UICommands;
         IGitRef[] selectedBranches = [.. Branches.GetSelectedBranches()];
         if (selectedBranches.Length == 0)
         {
@@ -119,13 +125,13 @@ public sealed partial class FormDeleteBranch : GitExtensionsDialog
 
         // Collect the unmerged-branch decision before any linked checkout can be removed.
         selectedBranches = HandleWorktreeBranches(selectedBranches);
-        if (selectedBranches.Length == 0)
+        if (selectedBranches.Length == 0 || HasClosed)
         {
             return;
         }
 
         IGitCommand command = Commands.DeleteBranch(selectedBranches, force: true);
-        if (UICommands.StartCommandLineProcessDialog(this, command))
+        if (commands.StartCommandLineProcessDialog(this, command))
         {
             Close();
         }
@@ -139,13 +145,15 @@ public sealed partial class FormDeleteBranch : GitExtensionsDialog
     /// </summary>
     private IGitRef[] HandleWorktreeBranches(IGitRef[] selectedBranches)
     {
-        IReadOnlyList<GitWorktree> worktrees = Module.GetWorktrees();
+        IGitUICommands commands = UICommands;
+        IGitModule module = commands.Module;
+        IReadOnlyList<GitWorktree> worktrees = module.GetWorktrees();
         if (worktrees.Count <= 1)
         {
             return selectedBranches;
         }
 
-        string currentWorkingDir = Module.WorkingDir;
+        string currentWorkingDir = module.WorkingDir;
         WorktreeBranchClassification classification = ClassifyWorktreeBranches(
             selectedBranches,
             worktrees,
@@ -162,7 +170,13 @@ public sealed partial class FormDeleteBranch : GitExtensionsDialog
         // so they no longer block branch deletion.
         if (classification.HasDeletedWorktrees)
         {
-            UICommands.StartCommandLineProcessDialog(this, command: null, "worktree prune");
+            commands.StartCommandLineProcessDialog(this, command: null, "worktree prune");
+
+            // Close all can arrive while Git prunes the worktrees.
+            if (HasClosed)
+            {
+                return [];
+            }
         }
 
         HashSet<string> excludedBranches = [];
@@ -176,6 +190,12 @@ public sealed partial class FormDeleteBranch : GitExtensionsDialog
                 WinFormsShims.MessageBoxButtons.OK,
                 WinFormsShims.MessageBoxIcon.Warning);
             excludedBranches.Add(branch.Name);
+
+            // Close all can close the owner while the warning is open.
+            if (HasClosed)
+            {
+                return [];
+            }
         }
 
         if (classification.LinkedWorktreeBranches.Count > 0)
@@ -198,24 +218,32 @@ public sealed partial class FormDeleteBranch : GitExtensionsDialog
             page.Buttons.Add(TaskDialogButton.Yes);
             page.Buttons.Add(TaskDialogButton.No);
 
-            if (TaskDialog.ShowDialog(this, page) == TaskDialogButton.Yes)
+            TaskDialogButton response = TaskDialog.ShowDialog(this, page);
+
+            if (response == TaskDialogButton.Yes)
             {
                 foreach ((IGitRef branch, GitWorktree worktree) in classification.LinkedWorktreeBranches)
                 {
+                    // Close all can arrive during a previous removal or its error prompt.
+                    if (HasClosed)
+                    {
+                        return [];
+                    }
+
                     string? gitDirectory = gitDirectories[worktree.Path];
 
                     // Recheck the confirmed checkout before Git's directory deletion fallback can run.
                     bool isRegisteredCheckout = gitDirectory is not null
                         && WorktreePath.AreEqual(
                             Path.GetDirectoryName(Path.TrimEndingDirectorySeparator(gitDirectory)),
-                            Path.Combine(Module.GitCommonDirectory, "worktrees"))
-                        && Module.GetWorktrees().Any(current => !current.IsDeleted
+                            Path.Combine(module.GitCommonDirectory, "worktrees"))
+                        && module.GetWorktrees().Any(current => !current.IsDeleted
                             && current.Branch == branch.Name
                             && WorktreePath.AreEqual(current.Path, worktree.Path))
-                        && !WorktreePath.IsCurrent(Module, worktree.Path)
+                        && !WorktreePath.IsCurrent(module, worktree.Path)
                         && WorktreePath.AreEqual(gitDirectory, WorktreePath.GetLinkedGitDirectory(worktree.Path));
                     string? errorMessage = null;
-                    if (!isRegisteredCheckout || !Module.TryRemoveWorktree(worktree.Path, out errorMessage))
+                    if (!isRegisteredCheckout || !module.TryRemoveWorktree(worktree.Path, out errorMessage))
                     {
                         MessageBoxes.Show(
                             this,

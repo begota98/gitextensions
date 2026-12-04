@@ -8,6 +8,139 @@ namespace GitExtensions.ParityInventory.Tests;
 [Category("P0_4")]
 public sealed class ParityInventoryTests
 {
+    [TestCase("missing", "designer-property.missing")]
+    [TestCase("different", "designer-property.value")]
+    [TestCase("markup", null)]
+    [TestCase("code", null)]
+    public void Run_should_compare_the_designer_assignment_of_an_application_control(string version, string? expectedFinding)
+    {
+        using InventoryFixture fixture = new();
+        fixture.WriteOriginal("Widget.cs", """
+            namespace Sample;
+            public partial class Widget
+            {
+            }
+
+            public class CommitDetails
+            {
+                public bool ShowBranchesAsLinks { get; set; }
+            }
+            """);
+        fixture.WriteOriginal("Widget.Designer.cs", """
+            namespace Sample;
+            public partial class Widget
+            {
+                private CommitDetails RevisionInfo;
+
+                private void InitializeComponent()
+                {
+                    RevisionInfo = new CommitDetails();
+                    RevisionInfo.Dock = DockStyle.Fill;
+                    RevisionInfo.ShowBranchesAsLinks = true;
+                }
+            }
+            """);
+        string code = version == "code" ? "public Widget() { RevisionInfo.ShowBranchesAsLinks = true; }" : string.Empty;
+        fixture.WriteTwin("Widget.axaml.cs", "namespace Sample; public partial class Widget { " + code + " }");
+        string assignment = version switch
+        {
+            "different" => "ShowBranchesAsLinks=\"False\"",
+            "markup" => "ShowBranchesAsLinks=\"True\"",
+            _ => string.Empty,
+        };
+        fixture.WriteTwin("Widget.axaml", $$"""
+            <UserControl xmlns="https://github.com/avaloniaui"
+                         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                         xmlns:local="clr-namespace:Sample"
+                         x:Class="Sample.Widget">
+              <local:CommitDetails x:Name="RevisionInfo" {{assignment}} />
+            </UserControl>
+            """);
+
+        InventoryReport report = fixture.Run();
+
+        report.Original.DesignerProperties.Should().Contain(item =>
+            item.Target == "RevisionInfo" && item.Property == "Dock" && !item.ApplicationProperty);
+        report.Original.DesignerProperties.Should().Contain(item =>
+            item.Target == "RevisionInfo" && item.Property == "ShowBranchesAsLinks" && item.ApplicationProperty);
+        IEnumerable<FunctionalFinding> findings = report.Findings.Where(item => item.Category == "designer-properties");
+        if (expectedFinding is null)
+        {
+            findings.Should().BeEmpty();
+        }
+        else
+        {
+            findings.Should().ContainSingle(item =>
+                item.Code == expectedFinding && item.Path == "designer-property/RevisionInfo.ShowBranchesAsLinks");
+        }
+    }
+
+    [TestCase("true", "Widget.Designer.cs", false)]
+    [TestCase("false", "Widget.Designer.cs", true)]
+    [TestCase("true", "Other.Designer.cs", true)]
+    public void Run_should_apply_only_the_exact_assignments_of_a_grouped_native_default(string value, string part, bool drifted)
+    {
+        using InventoryFixture fixture = new();
+        fixture.WriteOriginal("Widget.cs", """
+            namespace Sample;
+            public partial class Widget
+            {
+            }
+
+            public class Strip
+            {
+                public bool ClickThrough { get; set; }
+            }
+            """);
+        fixture.WriteOriginal("Widget.Designer.cs", $$"""
+            namespace Sample;
+            public partial class Widget
+            {
+                private Strip Included;
+                private Strip Unreviewed;
+
+                private void InitializeComponent()
+                {
+                    Included = new Strip();
+                    Included.ClickThrough = {{value}};
+                    Unreviewed = new Strip();
+                    Unreviewed.ClickThrough = true;
+                }
+            }
+            """);
+        fixture.WriteTwin("Widget.axaml.cs", "namespace Sample; public partial class Widget { }");
+        fixture.WriteFrameworkAdaptations($$"""
+            {
+              "schemaVersion": 4,
+              "deviations": [],
+              "nativeDefaults": [{
+                "reason": "nativeDefault",
+                "category": "designer-properties",
+                "code": "designer-property.missing",
+                "originalValue": "true",
+                "rationale": "The native control delivers the activating click.",
+                "findings": [
+                  {"typeName": "Sample.Widget", "path": "designer-property/Included.ClickThrough", "originalPart": "{{part}}"}
+                ]
+              }]
+            }
+            """);
+
+        if (drifted)
+        {
+            Func<InventoryReport> run = () => fixture.Run(useFrameworkAdaptations: true);
+            run.Should().Throw<InvalidDataException>();
+            return;
+        }
+
+        InventoryReport report = fixture.Run(useFrameworkAdaptations: true);
+
+        report.Findings.Should().ContainSingle(finding => finding.Category == "designer-properties")
+            .Which.Path.Should().Be("designer-property/Unreviewed.ClickThrough");
+        report.AcceptedFrameworkDeviations.Should().ContainSingle(adaptation => adaptation.Reason == "nativeDefault")
+            .Which.Path.Should().Be("designer-property/Included.ClickThrough");
+    }
+
     [Test]
     public void Run_should_retain_comment_and_event_cascades_under_the_missing_handler_root()
     {
@@ -125,6 +258,72 @@ public sealed class ParityInventoryTests
         report.Findings.Should().BeEmpty();
         report.Original.Parts.Should().ContainSingle()
             .Which.ExpectedTwinPath.Should().Be("Widget.cs");
+    }
+
+    [Test]
+    public void Run_should_keep_visible_or_catalogued_grid_titles_and_ignore_the_static_hidden_title()
+    {
+        using InventoryFixture fixture = new();
+        fixture.WriteOriginal("Widget.cs", """
+            namespace Sample;
+            public partial class Widget : GitExtensionsForm
+            {
+                private void RefreshColumns(bool showDetails)
+                {
+                    details.Visible = showDetails;
+                }
+            }
+            """);
+        fixture.WriteOriginal("Widget.Designer.cs", """
+            namespace Sample;
+            partial class Widget
+            {
+                private DataGridViewTextBoxColumn shown;
+                private DataGridViewTextBoxColumn hidden;
+                private DataGridViewTextBoxColumn details;
+                private DataGridViewTextBoxColumn catalogued;
+                private Label label;
+                private void InitializeComponent()
+                {
+                    shown.HeaderText = "Name";
+                    hidden.HeaderText = "Internal code";
+                    hidden.Visible = false;
+                    details.HeaderText = "Details";
+                    details.Visible = false;
+                    catalogued.HeaderText = "Existing translation";
+                    catalogued.Visible = false;
+                    label.Text = "Visible later";
+                    label.Visible = false;
+                }
+            }
+            """);
+        fixture.WriteTwin("Widget.cs", "namespace Sample; public class Widget {}");
+        fixture.WriteEnglish("catalogued.Text");
+
+        fixture.Run().Original.TranslationKeys.Select(key => key.Key)
+            .Should().Equal("catalogued.Text", "details.Text", "label.Text", "shown.Text");
+    }
+
+    [Test]
+    public void Run_should_inventory_fixed_hotkey_ids_without_counting_the_runtime_selection()
+    {
+        const string code = """
+            namespace Sample;
+            public class Widget
+            {
+                private void Dispatch()
+                {
+                    HotkeyCommand? selected = ConfiguredCommand();
+                    ExecuteCommand(selected.CommandCode);
+                    ExecuteCommand(Command.CommandCode);
+                    ExecuteCommand(42);
+                }
+            }
+            """;
+        using InventoryFixture fixture = new();
+        fixture.WriteMatching(code);
+
+        fixture.Run().Twin.HotkeyCommandIds.Should().BeEquivalentTo(new[] { "Command.CommandCode", "42" });
     }
 
     [Test]
@@ -1467,6 +1666,75 @@ public sealed class ParityInventoryTests
     }
 
     [Test]
+    public void Run_should_check_designer_controls_under_the_original_form_name()
+    {
+        using InventoryFixture fixture = new();
+        fixture.WriteMatching("namespace Sample; public partial class Widget { }");
+        fixture.WriteOriginal("Widget.Designer.cs", """
+            namespace Sample;
+            public partial class Widget
+            {
+                private Button action;
+                private void InitializeComponent()
+                {
+                    action.Text = "Action";
+                    this.Name = "OriginalDialogName";
+                }
+            }
+            """);
+        fixture.WriteTwin("Widget.axaml", """
+            <Window xmlns="https://github.com/avaloniaui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    x:Class="Sample.Widget" Title="">
+              <Button x:Name="action" Content="Action" />
+            </Window>
+            """);
+        fixture.WriteEnglishCategory("OriginalDialogName", "action.Text");
+
+        InventoryReport report = fixture.Run();
+
+        report.Original.TranslationKeys.Should().ContainSingle(key => key.Key == "action.Text" && key.InEnglishCatalog);
+        report.Twin.TranslationKeys.Should().ContainSingle(key => key.Key == "action.Text" && key.InEnglishCatalog);
+    }
+
+    [Test]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Run_should_keep_a_replaced_designer_caption_only_if_the_catalog_defines_it(bool designerCaptionInCatalog)
+    {
+        using InventoryFixture fixture = new();
+        fixture.WriteMatching("""
+            namespace Sample;
+            public partial class Widget
+            {
+                private readonly TranslationString _commit = new("Commit");
+                public Widget(string id)
+                {
+                    InitializeComponent();
+                    commit.Text = $"{_commit} ({id})";
+                }
+            }
+            """);
+        fixture.WriteOriginal("Widget.Designer.cs", """
+            namespace Sample;
+            public partial class Widget
+            {
+                private Label commit;
+                private void InitializeComponent()
+                {
+                    commit.Text = "Commit";
+                }
+            }
+            """);
+        fixture.WriteEnglish(designerCaptionInCatalog ? ["_commit.Text", "commit.Text"] : ["_commit.Text"]);
+
+        InventoryReport report = fixture.Run();
+
+        report.Original.TranslationKeys.Should().Contain(key => key.Key == "_commit.Text" && key.InEnglishCatalog);
+        report.Original.TranslationKeys.Any(key => key.Key == "commit.Text").Should().Be(designerCaptionInCatalog);
+    }
+
+    [Test]
     public void Run_should_recognize_named_content_control_with_text_block_content_as_a_translation_key()
     {
         using InventoryFixture fixture = new();
@@ -1629,7 +1897,7 @@ public sealed class ParityInventoryTests
                 private TextBox editor;
                 private void InitializeComponent()
                 {
-                    editor.Text = "";
+                    editor.Text = "Search";
                 }
             }
             """);
@@ -1657,6 +1925,128 @@ public sealed class ParityInventoryTests
         report.Twin.TranslationKeys.Any(item => item.Key == "editor.Text").Should().Be(belongsToWidget);
         report.Findings.Any(item => item.Code == "translation.key.missing" && item.Path == "translation.key/editor.Text")
             .Should().Be(!belongsToWidget);
+    }
+
+    [Test]
+    public void Run_should_apply_the_runtime_translation_filters_to_authored_control_text()
+    {
+        using InventoryFixture fixture = new();
+        fixture.WriteOriginal("Widget.Designer.cs", """
+            namespace Sample;
+            public partial class Widget
+            {
+                private Label indicator;
+                private Label empty;
+                private Label _NO_TRANSLATE_version;
+                private Label caption;
+
+                private void InitializeComponent()
+                {
+                    indicator.Text = "...";
+                    empty.Text = string.Empty;
+                    _NO_TRANSLATE_version.Text = "Version";
+                    caption.Text = "Search";
+                }
+            }
+            """);
+        fixture.WriteOriginal("Widget.cs", "namespace Sample; public partial class Widget { }");
+        fixture.WriteTwin("Widget.axaml", """
+            <UserControl xmlns="https://github.com/avaloniaui"
+                         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                         x:Class="Sample.Widget">
+              <TextBlock x:Name="indicator" Text="..." />
+              <TextBlock x:Name="empty" Text="" />
+              <TextBlock x:Name="_NO_TRANSLATE_version" Text="Version" />
+            </UserControl>
+            """);
+        fixture.WriteTwin("Widget.axaml.cs", "namespace Sample; public partial class Widget { }");
+        fixture.WriteEnglish("caption.Text");
+
+        InventoryReport report = fixture.Run();
+
+        report.Original.TranslationKeys.Should().ContainSingle(item => item.Key == "caption.Text" && item.InEnglishCatalog);
+        report.Twin.TranslationKeys.Should().BeEmpty();
+        report.Findings.Should().ContainSingle(item => item.Category == "translations")
+            .Which.Path.Should().Be("translation.key/caption.Text");
+    }
+
+    [Test]
+    public void Run_should_require_a_designer_caption_to_belong_to_a_field()
+    {
+        using InventoryFixture fixture = new();
+        fixture.WriteOriginal("Widget.Designer.cs", """
+            namespace Sample;
+            public partial class Widget
+            {
+                private Label caption;
+
+                private void InitializeComponent()
+                {
+                    Label decoration = new();
+                    decoration.Text = "Status";
+                    this.caption.Text = "Search";
+                }
+            }
+            """);
+        fixture.WriteOriginal("Widget.cs", "namespace Sample; public partial class Widget { }");
+        fixture.WriteTwin("Widget.axaml", """
+            <UserControl xmlns="https://github.com/avaloniaui"
+                         xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                         x:Class="Sample.Widget">
+              <StackPanel>
+                <TextBlock Text="Status" />
+                <TextBlock x:Name="caption" Text="Search" />
+              </StackPanel>
+            </UserControl>
+            """);
+        fixture.WriteTwin("Widget.axaml.cs", "namespace Sample; public partial class Widget { }");
+        fixture.WriteEnglish("caption.Text");
+
+        InventoryReport report = fixture.Run();
+
+        report.Original.TranslationKeys.Should().ContainSingle(key => key.Key == "caption.Text" && key.InEnglishCatalog);
+        report.Twin.TranslationKeys.Should().ContainSingle(key => key.Key == "caption.Text" && key.InEnglishCatalog);
+        report.Findings.Should().NotContain(finding => finding.Category == "translations");
+    }
+
+    [Test]
+    public void Run_should_recognize_a_plain_form_and_its_untranslated_native_twin()
+    {
+        using InventoryFixture fixture = new();
+        fixture.WriteOriginal("Widget.cs", "namespace Sample; public partial class Widget : Form { }");
+        fixture.WriteOriginal("Widget.Designer.cs", """
+            namespace Sample;
+            public partial class Widget
+            {
+                private Label info;
+                private Label catalogued;
+
+                private void InitializeComponent()
+                {
+                    info.Text = "Status";
+                    catalogued.Text = "Search";
+                }
+            }
+            """);
+        fixture.WriteTwin("Widget.axaml.cs", "namespace Sample; [Untranslated] public partial class Widget { }");
+        fixture.WriteTwin("Widget.axaml", """
+            <Window xmlns="https://github.com/avaloniaui"
+                    xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                    x:Class="Sample.Widget">
+              <StackPanel>
+                <TextBlock x:Name="info" Text="Status" />
+                <TextBlock x:Name="catalogued" Text="Search" />
+              </StackPanel>
+            </Window>
+            """);
+        fixture.WriteEnglish("catalogued.Text");
+
+        InventoryReport report = fixture.Run();
+
+        report.Original.TranslationKeys.Should().ContainSingle(key => key.Key == "catalogued.Text" && key.InEnglishCatalog);
+        report.Twin.TranslationKeys.Should().BeEmpty();
+        report.Findings.Should().ContainSingle(finding => finding.Category == "translations")
+            .Which.Path.Should().Be("translation.key/catalogued.Text");
     }
 
     [Test]

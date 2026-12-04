@@ -177,14 +177,14 @@ public sealed partial class FormFixHome : GitExtensionsFormBase
                 return false;
             }
 
-            AppSettings.CustomHomeDir = otherHomeDir.Text;
+            AppSettings.CustomHomeDir.Value = otherHomeDir.Text;
         }
         else
         {
-            AppSettings.CustomHomeDir = string.Empty;
+            AppSettings.CustomHomeDir.Value = string.Empty;
         }
 
-        AppSettings.UserProfileHomeDir = userprofileHome.IsChecked == true;
+        AppSettings.UserProfileHomeDir.Value = userprofileHome.IsChecked == true;
         EnvironmentConfiguration.SetEnvironmentVariables();
         string home = EnvironmentConfiguration.GetHomeDir();
         if (string.IsNullOrEmpty(home) || !Directory.Exists(home))
@@ -320,15 +320,16 @@ public sealed partial class FormFixHome : GitExtensionsFormBase
     {
         if (ApplySettings())
         {
-            DialogResult = WinFormsShims.DialogResult.OK;
+            SetDialogResultOnClose(WinFormsShims.DialogResult.OK);
             Close();
         }
     }
 
     private void otherHomeBrowse_Click(object? sender, EventArgs e)
     {
-        WinFormsShims.IWin32Window owner = (TopLevel.GetTopLevel(this) as WinFormsShims.IWin32Window)!;
-        string? userSelectedPath = OsShellUtil.PickFolder(owner, otherHomeDir.Text);
+        // Cross-platform: Unix uses the account home when USERPROFILE is absent.
+        string? userSelectedPath = OsShellUtil.PickFolder(this,
+            _environment.GetEnvironmentVariable("USERPROFILE") ?? _environment.GetFolderPath(Environment.SpecialFolder.UserProfile));
         if (userSelectedPath is not null)
         {
             otherHomeDir.Text = userSelectedPath;

@@ -18,6 +18,7 @@ using Avalonia.VisualTree;
 using AvaloniaEdit;
 using AvaloniaEdit.Document;
 using AvaloniaEdit.Rendering;
+using CommonTestUtils;
 using GitCommands;
 using GitCommands.Git;
 using GitCommands.Settings;
@@ -128,7 +129,7 @@ public sealed class FileViewerContentTests
 
         void PublishRuler(int position)
         {
-            AppSettings.DiffVerticalRulerPosition = position;
+            AppSettings.DiffVerticalRulerPosition.Value = position;
             commands.PostSettings += Raise.Event<EventHandler<GitUIPostActionEventArgs>>(commands, new GitUIPostActionEventArgs(null, commands, actionDone: true));
             Dispatcher.UIThread.RunJobs();
         }
@@ -265,7 +266,7 @@ public sealed class FileViewerContentTests
     public async Task FileViewer_should_land_at_the_source_offset_when_scrolling_to_the_previous_file(bool longPatch)
     {
         using AppSettingsTestScope settings = new();
-        AppSettings.AutomaticContinuousScroll = false;
+        AppSettings.AutomaticContinuousScroll.Value = false;
         AppSettings.DiffDisplayAppearance.Value = DiffDisplayAppearance.Patch;
         File.WriteAllText(Path.Combine(_workingDirectory, "first.txt"),
             string.Concat(Enumerable.Range(1, 100).Select(line => $"first file line {line}\n")));
@@ -330,7 +331,7 @@ public sealed class FileViewerContentTests
     public async Task BlameControl_should_refresh_the_author_tip_under_a_stationary_pointer(bool scrollAuthorPane)
     {
         using AppSettingsTestScope settings = new();
-        AppSettings.BlameShowAuthorAvatar = false;
+        AppSettings.BlameShowAuthorAvatar.Value = false;
         string path = Path.Combine(_workingDirectory, "blame.txt");
         File.WriteAllText(path, string.Concat(Enumerable.Range(1, 4).Select(line => $"original line {line}\n")));
         _module.GitExecutable.RunCommand(new GitArgumentBuilder("add") { "--", "blame.txt" }).Should().BeTrue();
@@ -891,7 +892,7 @@ public sealed class FileViewerContentTests
     {
         using AppSettingsTestScope settings = new();
         AppSettings.DiffDisplayAppearance.Value = DiffDisplayAppearance.Patch;
-        AppSettings.SerializedHotkeys = string.Empty;
+        AppSettings.SerializedHotkeys.Value = string.Empty;
         if (configureTreatAsText)
         {
             HotkeyCommand command = new((int)FileViewer.Command.TreatFileAsText, nameof(FileViewer.Command.TreatFileAsText))
@@ -1074,7 +1075,7 @@ public sealed class FileViewerContentTests
     public async Task FileViewer_should_raise_continuous_wheel_events_only_from_the_text_area(bool onScrollBar, bool atBottom)
     {
         using AppSettingsTestScope settings = new();
-        AppSettings.AutomaticContinuousScroll = false;
+        AppSettings.AutomaticContinuousScroll.Value = false;
         using FileViewer viewer = CreateViewer();
         Window window = new() { Width = 500, Height = 270, Content = viewer };
         try
@@ -1567,7 +1568,7 @@ public sealed class FileViewerContentTests
         Window window = new() { Width = 1000, Height = 310, Content = viewer };
         try
         {
-            AppSettings.UseSystemVisualStyle = false;
+            AppSettings.UseSystemVisualStyle.Value = false;
             ApplyTheme(ThemeId.DefaultDark, [ThemeVariations.Colorblind]);
             Color colorblindColor = AvaloniaThemeResources.ToMediaColor(System.Drawing.Color.Red.AdaptBackColor(ThemeModule.Settings));
             colorblindColor.Should().NotBe(Colors.Red);
@@ -1608,7 +1609,7 @@ public sealed class FileViewerContentTests
         finally
         {
             window.Close();
-            AppSettings.UseSystemVisualStyle = originalUseSystemVisualStyle;
+            AppSettings.UseSystemVisualStyle.Value = originalUseSystemVisualStyle;
             ApplyTheme(originalThemeId, originalVariations);
         }
 
@@ -1658,7 +1659,7 @@ public sealed class FileViewerContentTests
         try
         {
             AppSettings.ThemeVariations = [];
-            AppSettings.UseSystemVisualStyle = useSystemVisualStyle;
+            AppSettings.UseSystemVisualStyle.Value = useSystemVisualStyle;
             ApplyTheme(ThemeId.DefaultDark);
             ThemeModule.Settings.UseSystemVisualStyle.Should().Be(useSystemVisualStyle);
             System.Drawing.Color sourceColor = System.Drawing.Color.DarkGreen;
@@ -1680,7 +1681,7 @@ public sealed class FileViewerContentTests
         {
             window.Close();
             AppSettings.ThemeVariations = originalVariations;
-            AppSettings.UseSystemVisualStyle = originalUseSystemVisualStyle;
+            AppSettings.UseSystemVisualStyle.Value = originalUseSystemVisualStyle;
             ApplyTheme(originalThemeId);
         }
 
@@ -1695,9 +1696,10 @@ public sealed class FileViewerContentTests
 
     [AvaloniaTest]
     [TestCase("COMMIT_EDITMSG", "Summarize the change", "#000000", "#F0F0F0")]
+    [TestCase("COMMIT_EDITMSG", "# Repository comment", "#006400", null)]
     [TestCase("git-rebase-todo", "pick 89abcdef Summarize the change", "#000000", "#BEBEBE")]
     [TestCase("git-rebase-todo", "x deadbeef example", "#6D6D6D", "#969696")]
-    public async Task Git_syntax_should_use_live_source_theme_roles(string fileName, string text, string lightColor, string darkColor)
+    public async Task Git_syntax_should_use_live_source_theme_roles(string fileName, string text, string lightColor, string? darkColor)
     {
         ThemeId originalThemeId = AppSettings.ThemeId;
         string[] originalVariations = AppSettings.ThemeVariations;
@@ -1707,7 +1709,7 @@ public sealed class FileViewerContentTests
         try
         {
             AppSettings.ThemeVariations = [];
-            AppSettings.UseSystemVisualStyle = false;
+            AppSettings.UseSystemVisualStyle.Value = false;
             ApplyTheme(ThemeId.DefaultLight);
             window.Show();
             await viewer.ViewTextAsync(fileName, text);
@@ -1716,7 +1718,10 @@ public sealed class FileViewerContentTests
             ReadForeground(textView).Should().Be(Color.Parse(lightColor));
 
             ApplyTheme(ThemeId.DefaultDark);
-            ReadForeground(textView).Should().Be(Color.Parse(darkColor));
+            Color expectedDark = darkColor is null
+                ? AvaloniaThemeResources.ToMediaColor(System.Drawing.Color.DarkGreen.AdaptForeColor(AppColor.EditorBackground.GetThemeColor()))
+                : Color.Parse(darkColor);
+            ReadForeground(textView).Should().Be(expectedDark);
             textView.LineTransformers.OfType<GitHighlightingStrategyBase>().Should().ContainSingle()
                 .Which.Should().BeSameAs(strategy);
 
@@ -1727,7 +1732,7 @@ public sealed class FileViewerContentTests
         {
             window.Close();
             AppSettings.ThemeVariations = originalVariations;
-            AppSettings.UseSystemVisualStyle = originalUseSystemVisualStyle;
+            AppSettings.UseSystemVisualStyle.Value = originalUseSystemVisualStyle;
             ApplyTheme(originalThemeId);
         }
 
@@ -1748,6 +1753,45 @@ public sealed class FileViewerContentTests
     }
 
     [AvaloniaTest]
+    public async Task Git_syntax_should_color_late_realized_lines_and_recolor_them_after_edits()
+    {
+        _module.SetSetting("core.commentchar", ";");
+        using FileViewer viewer = CreateViewer();
+        Window window = new() { Width = 520, Height = 260, Content = viewer };
+        try
+        {
+            string text = "Summary\n\n" + string.Join('\n', Enumerable.Repeat("ordinary body", 63)) + "\n; Git comment";
+            window.Show();
+            await viewer.ViewTextAsync("COMMIT_EDITMSG", text);
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+
+            TextEditor editor = viewer.TextEditor;
+            TextView textView = editor.TextArea.TextView;
+            Color ordinary = ForegroundAt(1);
+            DocumentLine lastLine = editor.Document.GetLineByNumber(editor.Document.LineCount);
+            textView.VisualLines.Should().NotContain(line => line.FirstDocumentLine == lastLine);
+            editor.TextArea.Caret.Line = lastLine.LineNumber;
+            editor.TextArea.Caret.BringCaretToView();
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+            ForegroundAt(lastLine.LineNumber).Should().NotBe(ordinary);
+
+            editor.Document.Replace(lastLine.Offset, 1, " ");
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+            ForegroundAt(lastLine.LineNumber).Should().Be(ordinary);
+
+            Color ForegroundAt(int number) => textView.VisualLines.Single(line => line.FirstDocumentLine.LineNumber == number)
+                .Elements.First().TextRunProperties.ForegroundBrush.Should().BeAssignableTo<ISolidColorBrush>().Which.Color;
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
     [TestCase(false)]
     [TestCase(true)]
     public async Task Highlighted_occurrences_should_use_the_source_contrast_foreground_over_git_syntax(bool dark)
@@ -1761,7 +1805,7 @@ public sealed class FileViewerContentTests
         try
         {
             AppSettings.ThemeVariations = [];
-            AppSettings.UseSystemVisualStyle = false;
+            AppSettings.UseSystemVisualStyle.Value = false;
             AppSettings.ThemeId = dark ? ThemeId.DefaultDark : ThemeId.DefaultLight;
             AvaloniaThemeSettings.ApplyAppSettings();
             _module.SetSetting("core.commentchar", "#");
@@ -1787,7 +1831,7 @@ public sealed class FileViewerContentTests
             window.Close();
             AppSettings.ThemeId = originalThemeId;
             AppSettings.ThemeVariations = originalVariations;
-            AppSettings.UseSystemVisualStyle = originalUseSystemVisualStyle;
+            AppSettings.UseSystemVisualStyle.Value = originalUseSystemVisualStyle;
             AvaloniaThemeSettings.ApplyAppSettings();
         }
 
@@ -1855,6 +1899,7 @@ public sealed class FileViewerContentTests
 
         await viewer.ViewTextAsync(name, "pick fb42c9e example\n");
 
+        viewer.TextEditor.SyntaxHighlighting.Should().BeNull();
         viewer.TextEditor.TextArea.TextView.LineTransformers.OfType<GitHighlightingStrategyBase>()
             .Should().ContainSingle().Which.Should().BeOfType(expected);
     }
@@ -1871,12 +1916,12 @@ public sealed class FileViewerContentTests
         int originalRuler = AppSettings.DiffVerticalRulerPosition;
         try
         {
-            AppSettings.RememberShowNonPrintingCharsPreference = true;
+            AppSettings.RememberShowNonPrintingCharsPreference.Value = true;
             AppSettings.ShowNonPrintingChars.Value = false;
-            AppSettings.RememberShowSyntaxHighlightingInDiff = true;
+            AppSettings.RememberShowSyntaxHighlightingInDiff.Value = true;
             AppSettings.ShowSyntaxHighlightingInDiff.Value = true;
-            AppSettings.ShowEolMarkerAsGlyph = false;
-            AppSettings.DiffVerticalRulerPosition = 88;
+            AppSettings.ShowEolMarkerAsGlyph.Value = false;
+            AppSettings.DiffVerticalRulerPosition.Value = 88;
 
             string filePath = Path.Combine(_workingDirectory, "Sample.cs");
             File.WriteAllText(filePath, "internal class Sample { }\n");
@@ -1948,12 +1993,12 @@ public sealed class FileViewerContentTests
         }
         finally
         {
-            AppSettings.RememberShowNonPrintingCharsPreference = originalRememberNonPrinting;
+            AppSettings.RememberShowNonPrintingCharsPreference.Value = originalRememberNonPrinting;
             AppSettings.ShowNonPrintingChars.Value = originalShowNonPrinting;
-            AppSettings.RememberShowSyntaxHighlightingInDiff = originalRememberSyntax;
+            AppSettings.RememberShowSyntaxHighlightingInDiff.Value = originalRememberSyntax;
             AppSettings.ShowSyntaxHighlightingInDiff.Value = originalShowSyntax;
-            AppSettings.ShowEolMarkerAsGlyph = originalEolGlyph;
-            AppSettings.DiffVerticalRulerPosition = originalRuler;
+            AppSettings.ShowEolMarkerAsGlyph.Value = originalEolGlyph;
+            AppSettings.DiffVerticalRulerPosition.Value = originalRuler;
         }
     }
 
@@ -2528,6 +2573,120 @@ public sealed class FileViewerContentTests
     }
 
     [AvaloniaTest]
+    [TestCase(1, 1024 * 1024, false)]
+    [TestCase(1, (1024 * 1024) + 1, true)]
+    [TestCase(0, (5 * 1024 * 1024) + 1, false)]
+    [NonParallelizable]
+    public async Task ViewTextAsync_should_honor_the_configured_preview_limit(int megabytes, int length, bool deferred)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.MaxDiffFileSizeMb.Value = megabytes;
+        using FileViewer viewer = CreateViewer();
+        FileViewerTestSupport.Accessor accessor = viewer.GetAvaloniaTestAccessor();
+
+        await viewer.ViewTextAsync("large.txt", new string('x', length));
+
+        accessor.ShowPreviewLink.IsVisible.Should().Be(deferred);
+        viewer.TextEditor.Text.Length.Should().Be(deferred ? 0 : length);
+    }
+
+    [AvaloniaTest]
+    [TestCase(100, (100 * 1024L * 1024) + 1, true)]
+    [TestCase(10_000, 150 * 1024L * 1024, true)]
+    [TestCase(0, 10_000 * 1024L * 1024, false)]
+    [NonParallelizable]
+    public async Task ShowOrDeferAsync_should_apply_the_cap_and_disabled_limit(int megabytes, long length, bool deferred)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.MaxDiffFileSizeMb.Value = megabytes;
+        using FileViewer viewer = CreateViewer();
+        FileViewer.TestAccessor accessor = viewer.GetTestAccessor();
+        bool showInvoked = false;
+
+        await accessor.ShowOrDeferAsync(length, () =>
+        {
+            showInvoked = true;
+            return Task.CompletedTask;
+        });
+
+        accessor.IsShowDeferred.Should().Be(deferred);
+        showInvoked.Should().Be(!deferred);
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task ViewChangesAsync_should_show_the_gitlink_sha_when_the_submodule_and_cached_status_are_unavailable(bool precomputedNull)
+    {
+        using GitModuleTestHelper submodule = new("sub");
+        using GitModuleTestHelper repository = new("super");
+        GitModule module = repository.Module;
+        module.GitExecutable.RunCommand("commit --allow-empty -qm before").Should().BeTrue();
+        ObjectId before = module.GetCurrentCheckout();
+        repository.AddSubmodule(submodule, "submod");
+        ObjectId after = module.GetCurrentCheckout();
+        ObjectId sha = submodule.Module.GetCurrentCheckout();
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("checkout") { "--detach", before.ToString() }).Should().BeTrue();
+        TestDirectory.Delete(Path.Combine(module.WorkingDir, "submod"));
+
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(new GitUICommands(_serviceContainer, module));
+        using FileViewer viewer = new() { UICommandsSource = source };
+        GitItemStatus status = new("submod") { IsSubmodule = true };
+        if (precomputedNull)
+        {
+            status.SetSubmoduleStatus(ThreadHelper.JoinableTaskFactory.RunAsync(() => Task.FromResult<GitSubmoduleStatus?>(null)));
+        }
+
+        FileStatusItem item = new(new GitRevision(before), new GitRevision(after), status);
+        await viewer.ViewChangesAsync(item, CancellationToken.None);
+
+        viewer.GetText().Should().Contain(sha.ToString());
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    public void GetDifftasticArguments_should_recalculate_the_even_width_when_the_editor_font_changes()
+    {
+        string[] variables = ["DFT_COLOR", "DFT_BACKGROUND", "DFT_SYNTAX_HIGHLIGHT", "DFT_CONTEXT", "DFT_STRIP_CR", "DFT_WIDTH", "WSLENV"];
+        Dictionary<string, string?> original = variables.ToDictionary(name => name, Environment.GetEnvironmentVariable);
+        using FileViewer viewer = CreateViewer();
+        Window window = new() { Width = 1200, Height = 500, Content = viewer };
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+            viewer.TextEditor.FontSize = 10;
+            (ArgumentString firstArgs, string firstKey) = viewer.GetDifftasticArguments();
+            string firstWidth = Environment.GetEnvironmentVariable("DFT_WIDTH")!;
+            firstArgs.ToString().Should().Contain("--tool=difftastic");
+            firstKey.Should().Contain($";DFT_WIDTH={firstWidth}");
+
+            viewer.TextEditor.FontSize = 26;
+            (ArgumentString secondArgs, string secondKey) = viewer.GetDifftasticArguments();
+            string secondWidth = Environment.GetEnvironmentVariable("DFT_WIDTH")!;
+            secondArgs.Should().Be(firstArgs);
+            secondKey.Should().Contain($";DFT_WIDTH={secondWidth}");
+
+            int firstColumns = int.Parse(firstWidth, System.Globalization.CultureInfo.InvariantCulture);
+            int secondColumns = int.Parse(secondWidth, System.Globalization.CultureInfo.InvariantCulture);
+            firstColumns.Should().BeInRange(88, 200);
+            secondColumns.Should().BeInRange(88, 200).And.BeLessThan(firstColumns);
+            (firstColumns % 2).Should().Be(0);
+            (secondColumns % 2).Should().Be(0);
+        }
+        finally
+        {
+            window.Close();
+            foreach ((string name, string? value) in original)
+            {
+                Environment.SetEnvironmentVariable(name, value);
+            }
+        }
+    }
+
+    [AvaloniaTest]
     public async Task ViewTextAsync_should_defer_large_content_until_the_preview_link_is_clicked()
     {
         FileViewer viewer = CreateViewer();
@@ -2984,6 +3143,7 @@ public sealed class FileViewerContentTests
         {
             settingsAccessor.ApplicationExecutablePath = Path.Combine(AppContext.BaseDirectory, "GitExtensions.Avalonia.exe");
             ShimServices.Install(Substitute.For<IClassicDesktopStyleApplicationLifetime>());
+            GitExtensions.Shims.WinForms.ShimHost.OsShell = GitTestIsolation.DesktopShell;
             AppSettings.DiffDisplayAppearance.Value = DiffDisplayAppearance.Patch;
             _module.SetSetting("core.autocrlf", "false");
             _module.SetSetting("core.filemode", "false");
@@ -3208,10 +3368,61 @@ public sealed class FileViewerContentTests
     }
 
     [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task FileViewer_blame_avatar_gutter_should_keep_the_raw_window_color_beside_the_editor(bool dark)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.BlameShowAuthorAvatar.Value = true;
+        using FileViewer viewer = CreateViewer();
+        Window window = new()
+        {
+            Width = 480,
+            Height = 260,
+            Content = viewer,
+            RequestedThemeVariant = dark ? ThemeVariant.Dark : ThemeVariant.Light,
+        };
+        try
+        {
+            window.Show();
+            await viewer.ViewTextAsync("sample.txt", "first\nsecond");
+            viewer.TextEditor.Background = new SolidColorBrush(Colors.Purple);
+            viewer.SetGitBlameGutter(
+            [
+                new GitBlameEntry { AgeBucketColor = System.Drawing.Color.Green },
+                new GitBlameEntry { AgeBucketColor = System.Drawing.Color.Green },
+            ]);
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+            viewer.TextEditor.TextArea.TextView.VisualLinesValid.Should().BeTrue();
+
+            using AwesomeAssertions.Execution.AssertionScope assertions = new();
+            BlameAuthorMargin margin = viewer.TextEditor.TextArea.LeftMargins.OfType<BlameAuthorMargin>().Single();
+            margin.Bounds.Width.Should().Be(margin.LineHeight + 4 + 2);
+            DrawingGroup drawing = new();
+            using (DrawingContext context = drawing.Open())
+            {
+                margin.Render(context);
+            }
+
+            Color rawWindow = AvaloniaThemeResources.ToMediaColor(
+                AvaloniaThemeResources.ResolveNativeSystemColor(dark, System.Drawing.KnownColor.Window));
+            drawing.Children.OfType<GeometryDrawing>().Should().Contain(item =>
+                item.Geometry != null && item.Geometry.Bounds.Size == margin.Bounds.Size &&
+                item.Brush is ISolidColorBrush && ((ISolidColorBrush)item.Brush).Color == rawWindow);
+            viewer.TextEditor.Background.Should().BeAssignableTo<ISolidColorBrush>().Which.Color.Should().Be(Colors.Purple);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
     public async Task FileViewer_blame_avatar_gutter_should_keep_its_width_on_pointer_drag()
     {
         using AppSettingsTestScope settings = new();
-        AppSettings.BlameShowAuthorAvatar = true;
+        AppSettings.BlameShowAuthorAvatar.Value = true;
         using FileViewer viewer = CreateViewer();
         Window window = new() { Width = 480, Height = 260, Content = viewer };
         try
@@ -3327,7 +3538,7 @@ public sealed class FileViewerContentTests
         Window? window = null;
         try
         {
-            AppSettings.DiffVerticalRulerPosition = 88;
+            AppSettings.DiffVerticalRulerPosition.Value = 88;
             Environment.SetEnvironmentVariable("DFT_WIDTH", "80");
             FileViewer viewer = CreateViewer();
             window = new Window { Width = 700, Height = 400, Content = viewer };
@@ -3356,7 +3567,7 @@ public sealed class FileViewerContentTests
         finally
         {
             window?.Close();
-            AppSettings.DiffVerticalRulerPosition = originalRuler;
+            AppSettings.DiffVerticalRulerPosition.Value = originalRuler;
             Environment.SetEnvironmentVariable("DFT_WIDTH", originalWidth);
         }
     }

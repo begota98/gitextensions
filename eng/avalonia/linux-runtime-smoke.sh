@@ -11,7 +11,7 @@ if [[ "$backend" != "wayland" && "$backend" != "x11" ]] || [[ -z "$evidence_dir"
 fi
 
 repo_root="$(git rev-parse --show-toplevel)"
-app="$repo_root/artifacts/Debug/bin/GitExtensions.Avalonia/net10.0/GitExtensions.Avalonia"
+app=${3:-"$repo_root/artifacts/Debug/bin/GitExtensions.Avalonia/net10.0/GitExtensions.Avalonia"}
 if [[ ! -x "$app" ]]; then
     echo "error: build the Avalonia solution before running the runtime smoke" >&2
     exit 2
@@ -45,10 +45,11 @@ cleanup()
 }
 trap cleanup EXIT
 
-fixture_repo="$smoke_root/repository"
+fixture_root="$smoke_root/fixture"
+fixture_repo="$fixture_root/repository"
 settings_root="$smoke_root/settings"
 settings_directory="$settings_root/config/GitExtensions/GitExtensions"
-mkdir -p "$fixture_repo" "$settings_root/home" "$settings_directory"
+mkdir -p "$settings_root/home" "$settings_directory"
 cat > "$settings_directory/GitExtensions.settings" <<'EOF'
 <?xml version="1.0" encoding="utf-8"?>
 <dictionary>
@@ -62,12 +63,7 @@ cat > "$settings_directory/GitExtensions.settings" <<'EOF'
   </item>
 </dictionary>
 EOF
-git -C "$fixture_repo" init --quiet --initial-branch=main
-git -C "$fixture_repo" config user.name "P0.6 Runtime Smoke"
-git -C "$fixture_repo" config user.email "p06-smoke@example.invalid"
-printf 'runtime smoke\n' > "$fixture_repo/smoke.txt"
-git -C "$fixture_repo" add smoke.txt
-git -C "$fixture_repo" -c commit.gpgSign=false commit --quiet -m initial
+python3 "$repo_root/eng/avalonia/build-representative-repository.py" "$fixture_root" > "$evidence_dir/repository.json"
 
 stdout_log="$evidence_dir/stdout.log"
 stderr_log="$evidence_dir/stderr.log"
@@ -90,6 +86,7 @@ rm -f -- \
     "$font_request" \
     "$font_report.tmp"
 
+private_display=${GITEXTENSIONS_SMOKE_PRIVATE_DISPLAY:-}
 wayland_display=${WAYLAND_DISPLAY:-}
 x11_display=${DISPLAY:-}
 session_host=
@@ -97,7 +94,7 @@ capture_title="Git Extensions"
 compositor_json=null
 backend_evidence=
 if [[ "$backend" == "wayland" ]]; then
-    if [[ -z "$wayland_display" ]]; then
+    if [[ -z "$wayland_display" && -z "$private_display" ]]; then
         echo "error: WAYLAND_DISPLAY is not set" >&2
         exit 1
     fi
@@ -155,12 +152,22 @@ if [[ "$backend" == "wayland" ]]; then
         export MESA_LOADER_DRIVER_OVERRIDE=llvmpipe
         export GALLIUM_DRIVER=llvmpipe
         session_host="nestedWestonOnWslgX11"
+        if [[ -n "$private_display" ]]; then
+            session_host="nestedWestonOnPrivateX11"
+        fi
         capture_title="Weston"
         compositor_json='"weston.log"'
         backend_evidence="westonOutputScreenshotWithDisplayUnset"
     fi
     unset DISPLAY
     expected_assembly="Avalonia.Wayland.dll"
+elif [[ -n "$private_display" ]]; then
+    : "${DISPLAY:?The private X11 server must supply DISPLAY}"
+    unset WAYLAND_DISPLAY
+    export LIBGL_ALWAYS_SOFTWARE=1
+    session_host="privateXvfb"
+    backend_evidence="xwdWindowCaptureWithWaylandUnset"
+    expected_assembly="Avalonia.X11.dll"
 else
     if [[ -z "$x11_display" ]]; then
         echo "error: DISPLAY is not set" >&2
@@ -260,7 +267,7 @@ capture_script=${GITEXTENSIONS_CAPTURE_SCRIPT:-}
 # committed. Keep the default beyond that startup window so a compositor-only frame cannot
 # be mistaken for application evidence.
 settle_seconds=${GITEXTENSIONS_SMOKE_SETTLE_SECONDS:-25}
-if [[ "$session_host" == "nestedWestonOnWslgX11" ]] \
+if [[ "$session_host" == nestedWestonOn*X11 ]] \
     && command -v weston-screenshooter >/dev/null 2>&1; then
     sleep "$settle_seconds"
     rm -f -- "$evidence_dir"/wayland-screenshot-*.png
@@ -274,7 +281,7 @@ if [[ "$session_host" == "nestedWestonOnWslgX11" ]] \
         exit 1
     fi
     mv -- "${generated_screenshots[0]}" "$screenshot"
-elif [[ "$session_host" == "nestedXephyrOnWslgX11" ]] \
+elif [[ "$session_host" == "nestedXephyrOnWslgX11" || "$session_host" == "privateXvfb" ]] \
     && command -v xdotool >/dev/null 2>&1 \
     && command -v xwd >/dev/null 2>&1 \
     && command -v magick >/dev/null 2>&1; then
@@ -295,7 +302,7 @@ elif [[ "$session_host" == "nestedXephyrOnWslgX11" ]] \
     magick "xwd:$xwd_image" "$screenshot" >>"$capture_log" 2>&1
     rm -f -- "$xwd_image"
     printf 'windowId=%s\ncaptureMethod=Xwd\n' "$window_id" >>"$capture_log"
-elif [[ -n "$capture_script" ]] \
+elif [[ -z "$private_display" && -n "$capture_script" ]] \
     && [[ -x /mnt/c/Windows/System32/WindowsPowerShell/v1.0/powershell.exe ]]; then
     capture_script_windows="$(wslpath -w "$capture_script")"
     screenshot_windows="$(wslpath -w "$screenshot")"

@@ -241,6 +241,27 @@ public sealed class GitStatisticsPluginTests
     }
 
     [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Quadrilateral_should_fill_all_four_points_and_close_only_the_requested_outline(bool closed)
+    {
+        Quadrilateral quadrilateral = new(new(4, 4), new(20, 4), new(20, 20), new(4, 20), toClose: closed);
+        Pen pen = new(Brushes.Blue);
+        DrawingGroup drawing = new();
+        using (DrawingContext context = drawing.Open())
+        {
+            quadrilateral.Draw(context, pen, Brushes.Orange);
+        }
+
+        Geometry path = drawing.Children.Should().ContainSingle().Which.Should().BeOfType<GeometryDrawing>().Which.Geometry!;
+        path.FillContains(new Point(12, 12)).Should().BeTrue();
+        path.StrokeContains(pen, new Point(12, 4)).Should().BeTrue();
+        path.StrokeContains(pen, new Point(4, 12)).Should().Be(closed);
+        quadrilateral.Contains(new System.Drawing.PointF(12, 12)).Should().BeTrue();
+        quadrilateral.Contains(new System.Drawing.PointF(24, 12)).Should().BeFalse();
+    }
+
+    [AvaloniaTest]
     public void PieChartControl_should_render_hit_test_highlight_and_select_slices()
     {
         PieChartControl control = new()
@@ -291,6 +312,67 @@ public sealed class GitStatisticsPluginTests
             selected.Should().NotBeNull();
             selected!.Value.Should().Be(3);
             selected.ToolTip.Should().Be("First");
+
+            Point second = control.TranslatePoint(accessor.GetSliceHitPoint(1), window)
+                ?? throw new AssertionException("The rendered chart is not attached to its window.");
+            selected = null;
+            window.MouseMove(second);
+            window.MouseDown(second, MouseButton.Left);
+            window.MouseUp(second, MouseButton.Left);
+
+            accessor.HighlightedIndex.Should().Be(1);
+            selected.Should().NotBeNull();
+            selected!.Value.Should().Be(1);
+            selected.ToolTip.Should().Be("Second");
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void PieChartControl_should_discard_old_hit_targets_when_replacing_the_data(bool clear)
+    {
+        PieChartControl control = new() { ToolTips = ["First", "Second"] };
+        control.SetValues([3, 1]);
+        control.SetTags(["old first", "old second"]);
+        Window window = new() { Width = 320, Height = 240, Content = control };
+        try
+        {
+            window.Show();
+            window.CaptureRenderedFrame().Should().NotBeNull();
+            PieChartControlTestSupport.Accessor accessor = control.GetTestAccessor();
+            Point oldPoint = accessor.GetSliceHitPoint(1);
+            accessor.FindSlice(oldPoint).Should().Be(1);
+            accessor.Hover(oldPoint);
+            accessor.HighlightedIndex.Should().Be(1);
+
+            control.SetValues(clear ? [] : [5]);
+            control.SetTags(clear ? [] : ["new"]);
+            control.ToolTips = clear ? [] : ["New"];
+
+            accessor.FindSlice(oldPoint).Should().Be(-1);
+            accessor.HighlightedIndex.Should().Be(-1);
+            ToolTip.GetTip(control).Should().BeNull();
+            window.CaptureRenderedFrame().Should().NotBeNull();
+
+            if (clear)
+            {
+                accessor.FindSlice(oldPoint).Should().Be(-1);
+                return;
+            }
+
+            accessor.SliceCount.Should().Be(1);
+            SliceSelectedArgs? selected = null;
+            control.SliceSelected += (_, args) => selected = args;
+            accessor.Select(accessor.GetSliceHitPoint(0));
+            selected.Should().NotBeNull();
+            selected!.Value.Should().Be(5);
+            selected.ToolTip.Should().Be("New");
+            selected.Tag.Should().Be("new");
         }
         finally
         {

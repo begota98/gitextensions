@@ -1,6 +1,9 @@
 ﻿using Avalonia.Controls;
+using GitCommands;
+using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
 using GitExtensions.Shims.WinForms;
+using GitExtUtils;
 
 namespace GitUI.CommandsDialogs;
 
@@ -28,11 +31,32 @@ public partial class FormCompareToBranch : GitModuleForm
 
     public string? BranchName { get; private set; }
 
+    // Preserve the short display name separately from the commit selected by its exact ref.
+    internal ObjectId BranchCommit { get; private set; }
+
     private void btnCompare_Click(object sender, EventArgs e)
     {
-        if (!string.IsNullOrWhiteSpace(branchSelector.SelectedBranchName))
+        string branchName = branchSelector.SelectedBranchName;
+        if (!string.IsNullOrWhiteSpace(branchName) && TryGetUICommands(out IGitUICommands? commands))
         {
-            BranchName = branchSelector.SelectedBranchName;
+            IGitModule module = commands.Module;
+            ObjectId branchCommit;
+            if (branchSelector.SelectedBranchReference is string branchReference)
+            {
+                // A full ref from Git can exceed the shared free-form revision length limit.
+                GitArgumentBuilder arguments = new("rev-parse") { "--quiet", "--verify", $"{branchReference}~0".Quote() };
+                ExecutionResult result = module.GitExecutable.Execute(arguments, throwOnErrorExit: false);
+                branchCommit = result.ExitedSuccessfully && ObjectId.TryParse(result.StandardOutput, offset: 0, out ObjectId commit)
+                    ? commit
+                    : default;
+            }
+            else
+            {
+                branchCommit = module.RevParse(branchName);
+            }
+
+            BranchName = branchName;
+            BranchCommit = branchCommit;
             DialogResult = DialogResult.OK;
             Close();
         }

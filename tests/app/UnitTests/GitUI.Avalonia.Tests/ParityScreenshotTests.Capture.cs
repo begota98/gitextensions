@@ -1343,6 +1343,13 @@ public sealed partial class ParityScreenshotTests
             descriptors.Should().ContainKey(component.TypeName);
         }
 
+        if (string.IsNullOrWhiteSpace(Environment.GetEnvironmentVariable(CaptureRepositoryEnvironmentVariable))
+            && components.Any(component => typeof(Window).IsAssignableFrom(descriptors[component.TypeName].ViewType)))
+        {
+            throw new InvalidOperationException(
+                $"Set {CaptureRepositoryEnvironmentVariable} to the representative repository from eng/avalonia/build-representative-repository.py before capturing windows.");
+        }
+
         string outputDirectory = PrepareCaptureOutputDirectory();
         List<CaptureManifestEntry> entries = [];
         using CaptureContext context = new();
@@ -2468,12 +2475,12 @@ public sealed partial class ParityScreenshotTests
         AppSettings.CommitFont = new WinFormsFont(profile.UiFontFamily, profile.UiFontSizePoints);
         AppSettings.MonospaceFont = new WinFormsFont(profile.FixedFontFamily, profile.FixedFontSizePoints);
         AppSettings.Dictionary = "en-US";
-        AppSettings.MarkIllFormedLinesInCommitMsg = true;
-        AppSettings.TelemetryEnabled = false;
-        AppSettings.CheckForUpdates = false;
-        AppSettings.ShowAvailableDiffTools = false;
+        AppSettings.MarkIllFormedLinesInCommitMsg.Value = true;
+        AppSettings.TelemetryEnabled.Value = false;
+        AppSettings.CheckForUpdates.Value = false;
+        AppSettings.ShowAvailableDiffTools.Value = false;
         AppSettings.ShowConEmuTab.Value = false;
-        AppSettings.Translation = "English";
+        AppSettings.Translation.Value = "English";
         AppSettings.CurrentTranslation = "English";
         foreach ((string key, string value) in profile.AppSettings)
         {
@@ -2487,7 +2494,7 @@ public sealed partial class ParityScreenshotTests
     {
         AppSettings.ThemeId = new ThemeId(theme.Id, theme.IsBuiltin);
         AppSettings.ThemeVariations = [];
-        AppSettings.UseSystemVisualStyle = theme.Id.Equals("light", StringComparison.OrdinalIgnoreCase);
+        AppSettings.UseSystemVisualStyle.Value = theme.Id.Equals("light", StringComparison.OrdinalIgnoreCase);
         AvaloniaThemeSettings.ApplyAppSettings();
     }
 
@@ -2613,12 +2620,12 @@ public sealed partial class ParityScreenshotTests
             AppSettings.MonospaceFont = MonospaceFont;
             AppSettings.ThemeId = ThemeId;
             AppSettings.ThemeVariations = ThemeVariations;
-            AppSettings.UseSystemVisualStyle = UseSystemVisualStyle;
+            AppSettings.UseSystemVisualStyle.Value = UseSystemVisualStyle;
             AppSettings.Dictionary = Dictionary;
-            AppSettings.MarkIllFormedLinesInCommitMsg = MarkIllFormedLines;
-            AppSettings.TelemetryEnabled = TelemetryEnabled;
-            AppSettings.CheckForUpdates = CheckForUpdates;
-            AppSettings.ShowAvailableDiffTools = ShowAvailableDiffTools;
+            AppSettings.MarkIllFormedLinesInCommitMsg.Value = MarkIllFormedLines;
+            AppSettings.TelemetryEnabled.Value = TelemetryEnabled;
+            AppSettings.CheckForUpdates.Value = CheckForUpdates;
+            AppSettings.ShowAvailableDiffTools.Value = ShowAvailableDiffTools;
             foreach ((string key, string? value) in ProfileSettings)
             {
                 AppSettings.SetString(key, value ?? string.Empty);

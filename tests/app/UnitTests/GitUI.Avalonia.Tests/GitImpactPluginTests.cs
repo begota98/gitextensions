@@ -95,6 +95,35 @@ public sealed class GitImpactPluginTests
     }
 
     [AvaloniaTest]
+    public async Task FormImpact_should_show_the_selected_author_and_apply_the_submodule_option()
+    {
+        GitModule module = CreateRepository();
+        using FormImpact form = new(module);
+        form.Show();
+        ImpactControl impact = form.FindControl<ImpactControl>("Impact")!;
+        TextBlock author = form.FindControl<TextBlock>("lblAuthor")!;
+        using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(15));
+        while (!impact.Authors.Contains("Avalonia Test"))
+        {
+            await Task.Delay(20, timeout.Token);
+        }
+
+        author.IsVisible.Should().BeFalse();
+        form.UpdateLayout();
+        using var frame = form.CaptureRenderedFrame();
+        Point hit = impact.GetTestAccessor().GetAuthorHitPoint("Avalonia Test");
+        form.MouseMove(impact.TranslatePoint(hit, form)!.Value);
+        Dispatcher.UIThread.RunJobs();
+
+        author.IsVisible.Should().BeTrue();
+        author.Text.Should().Be("Avalonia Test (2 Commits, 3 Changed Lines)");
+        CheckBox submodules = form.FindControl<CheckBox>("cbIncludingSubmodules")!;
+        form.ClickControl(submodules);
+        submodules.IsChecked.Should().BeTrue();
+        impact.ShowSubmodules.Should().BeTrue();
+    }
+
+    [AvaloniaTest]
     public async Task ImpactLoader_should_read_repository_commit_impact()
     {
         GitModule module = CreateRepository();
@@ -117,6 +146,107 @@ public sealed class GitImpactPluginTests
         commits.Sum(commit => commit.Data.Commits).Should().Be(2);
         commits.Sum(commit => commit.Data.AddedLines).Should().Be(3);
         commits.Sum(commit => commit.Data.DeletedLines).Should().Be(0);
+    }
+
+    [AvaloniaTest]
+    public async Task ImpactLoader_should_discover_submodules_off_the_dispatcher()
+    {
+        GitModule repository = CreateRepository();
+        IGitModule module = Substitute.For<IGitModule>();
+        module.WorkingDir.Returns(repository.WorkingDir);
+        module.GitExecutable.Returns(repository.GitExecutable);
+        TaskCompletionSource<bool> discovery = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        module.GetSubmodulesLocalPaths().Returns(_ =>
+        {
+            discovery.TrySetResult(Dispatcher.UIThread.CheckAccess());
+            return [];
+        });
+
+        using ImpactLoader loader = new(module) { ShowSubmodules = true };
+        TaskCompletionSource<bool> published = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        loader.CommitLoaded += _ => published.TrySetResult(Dispatcher.UIThread.CheckAccess());
+
+        loader.Execute();
+        (await discovery.Task.WaitAsync(TimeSpan.FromSeconds(10))).Should().BeFalse();
+        (await published.Task.WaitAsync(TimeSpan.FromSeconds(10))).Should().BeTrue();
+    }
+
+    [AvaloniaTest]
+    public async Task ImpactLoader_should_publish_the_main_repository_while_submodule_discovery_is_pending()
+    {
+        GitModule repository = CreateRepository();
+        IGitModule module = Substitute.For<IGitModule>();
+        module.WorkingDir.Returns(repository.WorkingDir);
+        module.GitExecutable.Returns(repository.GitExecutable);
+        TaskCompletionSource discovery = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        using ManualResetEventSlim releaseDiscovery = new();
+        module.GetSubmodulesLocalPaths().Returns(_ =>
+        {
+            discovery.TrySetResult();
+            if (!releaseDiscovery.Wait(TimeSpan.FromSeconds(20)))
+            {
+                throw new TimeoutException("Submodule discovery was not released.");
+            }
+
+            return [];
+        });
+
+        using ImpactLoader loader = new(module) { ShowSubmodules = true };
+        TaskCompletionSource<IList<ImpactLoader.Commit>> loaded = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource exited = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        loader.CommitLoaded += commits => loaded.TrySetResult(commits);
+        loader.Exited += (_, _) => exited.TrySetResult();
+
+        loader.Execute();
+        try
+        {
+            await discovery.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            IList<ImpactLoader.Commit> commits = await loaded.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            commits.Should().HaveCount(2);
+            exited.Task.IsCompleted.Should().BeFalse();
+        }
+        finally
+        {
+            releaseDiscovery.Set();
+        }
+
+        await exited.Task.WaitAsync(TimeSpan.FromSeconds(10));
+    }
+
+    [AvaloniaTest]
+    public async Task ImpactLoader_should_cancel_and_join_the_owned_Git_request_on_disposal()
+    {
+        IGitModule module = Substitute.For<IGitModule>();
+        IExecutable executable = Substitute.For<IExecutable>();
+        IProcess process = Substitute.For<IProcess>();
+        using StreamReader output = new(new MemoryStream());
+        TaskCompletionSource<CancellationToken> started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        module.WorkingDir.Returns("impact-repository");
+        module.GitExecutable.Returns(executable);
+        executable.Start(Arg.Any<ArgumentString>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<bool>(),
+            Arg.Any<System.Text.Encoding?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>()).Returns(process);
+        process.StandardOutput.Returns(output);
+        process.WaitForExitAsync(Arg.Any<CancellationToken>()).Returns(async call =>
+        {
+            CancellationToken token = call.Arg<CancellationToken>();
+            started.TrySetResult(token);
+            await Task.Delay(TimeSpan.FromSeconds(5), token);
+            return 0;
+        });
+
+        using ImpactLoader loader = new(module);
+        int publications = 0;
+        loader.CommitLoaded += _ => publications++;
+        loader.Exited += (_, _) => publications++;
+        loader.Execute();
+        CancellationToken request = await started.Task.WaitAsync(TimeSpan.FromSeconds(5));
+        request.IsCancellationRequested.Should().BeFalse();
+
+        loader.Dispose();
+
+        request.IsCancellationRequested.Should().BeTrue();
+        process.Received(1).Dispose();
+        publications.Should().Be(0);
     }
 
     [AvaloniaTest]

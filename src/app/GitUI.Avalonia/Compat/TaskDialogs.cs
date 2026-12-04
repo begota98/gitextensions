@@ -1,5 +1,4 @@
-﻿using Avalonia.Controls;
-using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Layout;
@@ -126,13 +125,10 @@ public static class TaskDialog
     // A native command that opens a storage picker needs the actual dialog as its portal owner.
     public static TaskDialogButton ShowDialog(WinFormsShims.IWin32Window? owner, TaskDialogPage page, Action<Window>? configureWindow)
     {
-        return DispatcherPump.Wait(ShowDialogAsync);
+        return ModalDialog.Show(owner, ShowDialogAsync, TaskDialogButton.Cancel);
 
-        async Task<TaskDialogButton> ShowDialogAsync()
+        async Task<TaskDialogButton> ShowDialogAsync(Window? ownerWindow)
         {
-            Window? ownerWindow = owner as Window
-                ?? (Avalonia.Application.Current?.ApplicationLifetime as IClassicDesktopStyleApplicationLifetime)?.MainWindow;
-
             Window dialog = new()
             {
                 Title = page.Caption ?? string.Empty,
@@ -282,20 +278,9 @@ public static class TaskDialog
             dialog.Content = root;
             configureWindow?.Invoke(dialog);
 
-            if (ownerWindow is not null && ownerWindow != dialog && ownerWindow.IsVisible)
-            {
-                await dialog.ShowDialog(ownerWindow);
-            }
-            else
-            {
-                // No owner window yet: emulate the modal loop by waiting for the close.
-                TaskCompletionSource closed = new();
-                dialog.Closed += (_, _) => closed.TrySetResult();
-                dialog.Show();
-                await closed.Task;
-            }
+            await ModalDialog.ShowAsync<object>(dialog, ownerWindow);
 
-            if (page.Verification is not null && verification is not null)
+            if (page.Verification is not null && verification is not null && ownerWindow is not { PlatformImpl: null })
             {
                 page.Verification.Checked = verification.IsChecked == true;
             }

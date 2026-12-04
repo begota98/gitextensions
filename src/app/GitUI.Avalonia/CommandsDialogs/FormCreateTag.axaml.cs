@@ -85,15 +85,22 @@ public sealed partial class FormCreateTag : GitModuleForm
 
     private void OkClick(object? sender, EventArgs e)
     {
+        if (HasClosed || !TryGetUICommands(out IGitUICommands? commands))
+        {
+            return;
+        }
+
+        IGitModule module = commands.Module;
         try
         {
+            bool pushRequested = pushTag.IsChecked == true;
             string tagName = CreateTag();
-            if (string.IsNullOrEmpty(tagName))
+            if (string.IsNullOrEmpty(tagName) || !OwnsCreation())
             {
                 return;
             }
 
-            if (pushTag.IsChecked == true)
+            if (pushRequested)
             {
                 PushTag(tagName);
             }
@@ -102,8 +109,14 @@ public sealed partial class FormCreateTag : GitModuleForm
         }
         catch (Exception ex)
         {
-            MessageBoxes.Show(this, ex.Message, TranslatedStrings.Error, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            if (OwnsCreation())
+            {
+                MessageBoxes.Show(this, ex.Message, TranslatedStrings.Error, MessageBoxButtons.OK, MessageBoxIcon.Error);
+            }
         }
+
+        // The tag controller notifies repository subscribers before returning from Git.
+        bool OwnsCreation() => HasRepositoryContext(commands, module);
     }
 
     private string CreateTag()
@@ -125,24 +138,29 @@ public sealed partial class FormCreateTag : GitModuleForm
         IGitTagController gitTagController = _gitTagController
             ?? throw new InvalidOperationException($"{nameof(FormCreateTag)} was constructed incorrectly.");
         return gitTagController.CreateTag(createTagArgs, this)
-            ? textBoxTagName.Text ?? string.Empty
+            ? createTagArgs.TagName
             : "";
     }
 
     private void PushTag(string tagName)
     {
-        ArgumentString pushCommand = Commands.PushTag(_currentRemote, tagName, false);
+        IGitUICommands commands = UICommands;
+        IGitModule module = commands.Module;
+        string remote = _currentRemote;
+        ArgumentString pushCommand = Commands.PushTag(remote, tagName, false);
+
+        // A before-push script can close the dialog or change its repository.
         bool success = ScriptsRunner.RunEventScripts(ScriptEvent.BeforePush, this);
-        if (!success)
+        if (!success || HasClosed || !ReferenceEquals(Module, module))
         {
             return;
         }
 
         bool remotePushSucceeded = false;
-        using FormRemoteProcess form = new(UICommands, pushCommand)
+        using FormRemoteProcess form = new(commands, pushCommand)
         {
-            Remote = _currentRemote,
-            Text = string.Format(_pushToCaption.Text, _currentRemote),
+            Remote = remote,
+            Text = string.Format(_pushToCaption.Text, remote),
 
             // The Avalonia progress dialog can close before the command reports its exit status.
             HandleOnExitCallback = (ref bool isError, FormProcess _) =>
@@ -153,7 +171,9 @@ public sealed partial class FormCreateTag : GitModuleForm
         };
         form.ShowDialog(this);
 
-        if (remotePushSucceeded && !Module.InTheMiddleOfAction() && !form.ErrorOccurred())
+        // Close all can arrive while the remote process runs.
+        if (remotePushSucceeded && !HasClosed && ReferenceEquals(Module, module)
+            && !module.InTheMiddleOfAction() && !form.ErrorOccurred())
         {
             ScriptsRunner.RunEventScripts(ScriptEvent.AfterPush, this);
         }

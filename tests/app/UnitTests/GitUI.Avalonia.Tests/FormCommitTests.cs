@@ -1,8 +1,10 @@
-using System.ComponentModel.Design;
+﻿using System.ComponentModel.Design;
 using System.Diagnostics;
+using System.Reflection;
 using System.Text;
 using Avalonia;
 using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Controls.Platform;
 using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
@@ -11,6 +13,7 @@ using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using AvaloniaEdit;
+using CommonTestUtils;
 using GitCommands;
 using GitCommands.Git;
 using GitCommands.Git.Extensions;
@@ -641,7 +644,7 @@ public sealed class FormCommitTests
     [TestCase(true)]
     public async Task Stage_button_should_complete_after_an_index_lock_failure_and_allow_retry(bool showErrors)
     {
-        AppSettings.ShowErrorsWhenStagingFiles = showErrors;
+        AppSettings.ShowErrorsWhenStagingFiles.Value = showErrors;
         GitModule module = CreateRepositoryWithTwoUnstagedChanges();
         string lockPath = Path.Combine(_workingDirectory, ".git", "index.lock");
         FormCommit form = new(new GitUICommands(_serviceContainer, module));
@@ -796,7 +799,7 @@ public sealed class FormCommitTests
     public async Task FormCommit_should_add_body_only_word_wrap_to_the_message_context_menu()
     {
         int originalLineLimit = AppSettings.CommitValidationMaxCntCharsPerLine;
-        AppSettings.CommitValidationMaxCntCharsPerLine = 12;
+        AppSettings.CommitValidationMaxCntCharsPerLine.Value = 12;
         FormCommit form = new(new GitUICommands(_serviceContainer, CreateRepositoryWithTwoUnstagedChanges()));
         try
         {
@@ -819,7 +822,7 @@ public sealed class FormCommitTests
         {
             form.Close();
             await form.WaitForClosePersistenceAsync();
-            AppSettings.CommitValidationMaxCntCharsPerLine = originalLineLimit;
+            AppSettings.CommitValidationMaxCntCharsPerLine.Value = originalLineLimit;
         }
     }
 
@@ -1034,10 +1037,56 @@ public sealed class FormCommitTests
             editable: true);
 
     [AvaloniaTest]
+    [TestCase(true, null)]
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    public async Task FormCommit_should_keep_Amend_changes_made_during_draft_recovery(bool saved, bool? selected)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.UseFormCommitMessage.Value = true;
+        GitModule module = CreateCleanRepository();
+        using FormCommit form = new(new GitUICommands(_serviceContainer, module));
+        FormCommit.TestAccessor controls = form.GetTestAccessor();
+        TaskCompletionSource requested = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<bool> restored = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        ICommitMessageManager manager = Substitute.For<ICommitMessageManager>();
+        manager.GetMergeOrCommitMessageAsync(Arg.Any<CancellationToken>()).Returns("Saved draft");
+        manager.GetAmendStateAsync(Arg.Do<CancellationToken>(_ => requested.TrySetResult())).Returns(restored.Task);
+        typeof(FormCommit).GetField("_commitMessageManager", BindingFlags.Instance | BindingFlags.NonPublic)!.SetValue(form, manager);
+        FieldInfo lifecycleField = typeof(FormCommit).GetField("_lifecycleTasks", BindingFlags.Instance | BindingFlags.NonPublic)!;
+
+        form.Show();
+        try
+        {
+            using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
+            await requested.Task.WaitAsync(deadline.Token);
+            if (selected is bool value)
+            {
+                controls.Message.Text = "Current draft";
+                controls.Amend.IsChecked = !value;
+                controls.Amend.IsChecked = value;
+            }
+
+            restored.TrySetResult(saved);
+            IEnumerable<Task> lifecycleTasks = (IEnumerable<Task>)lifecycleField.GetValue(form)!;
+            await Task.WhenAll(lifecycleTasks).WaitAsync(deadline.Token);
+
+            controls.Amend.IsChecked.Should().Be(selected ?? saved);
+            controls.Message.Text.Should().Be(selected is null ? "Saved draft" : "Current draft");
+        }
+        finally
+        {
+            restored.TrySetResult(saved);
+            form.Close();
+            await form.WaitForClosePersistenceAsync();
+        }
+    }
+
+    [AvaloniaTest]
     public async Task FormCommit_should_load_the_git_template_instead_of_the_recovery_message_when_the_editor_is_disabled()
     {
         bool useFormCommitMessage = AppSettings.UseFormCommitMessage;
-        AppSettings.UseFormCommitMessage = false;
+        AppSettings.UseFormCommitMessage.Value = false;
         GitModule module = CreateRepositoryWithTwoUnstagedChanges();
         string templatePath = Path.Combine(_workingDirectory, "commit-template.txt");
         File.WriteAllText(templatePath, "Configured template");
@@ -1057,7 +1106,7 @@ public sealed class FormCommitTests
         {
             form.Close();
             await form.WaitForClosePersistenceAsync();
-            AppSettings.UseFormCommitMessage = useFormCommitMessage;
+            AppSettings.UseFormCommitMessage.Value = useFormCommitMessage;
         }
     }
 
@@ -1114,7 +1163,7 @@ public sealed class FormCommitTests
     public void FormCommit_should_build_the_complete_commit_argument_contract()
     {
         bool useFormCommitMessage = AppSettings.UseFormCommitMessage;
-        AppSettings.UseFormCommitMessage = true;
+        AppSettings.UseFormCommitMessage.Value = true;
         GitModule module = CreateRepositoryWithTwoUnstagedChanges();
         FormCommit form = new(new GitUICommands(_serviceContainer, module));
         try
@@ -1139,7 +1188,7 @@ public sealed class FormCommitTests
         }
         finally
         {
-            AppSettings.UseFormCommitMessage = useFormCommitMessage;
+            AppSettings.UseFormCommitMessage.Value = useFormCommitMessage;
             form.Close();
         }
     }
@@ -1238,12 +1287,12 @@ public sealed class FormCommitTests
     public async Task FormCommit_should_apply_the_original_message_from_the_history_flyout()
     {
         const string previous = "  Restored subject  \n\n  body \t  ";
-        AppSettings.CommitDialogShowOnlyMyMessages = false;
+        AppSettings.CommitDialogShowOnlyMyMessages.Value = false;
         FormCommit form = new(new GitUICommands(_serviceContainer, CreateCleanRepository()));
         try
         {
             form.Show();
-            AppSettings.LastCommitMessage = previous;
+            AppSettings.LastCommitMessage.Value = previous;
             DropDownButton history = form.FindControl<DropDownButton>("commitMessageToolStripMenuItem")!;
             form.UpdateLayout();
             Click(history);
@@ -1333,8 +1382,8 @@ public sealed class FormCommitTests
         try
         {
             form.Show();
-            AppSettings.LastCommitMessage = "Last message from another repository";
-            AppSettings.CommitDialogShowOnlyMyMessages = false;
+            AppSettings.LastCommitMessage.Value = "Last message from another repository";
+            AppSettings.CommitDialogShowOnlyMyMessages.Value = false;
             CommitTemplateItem.SaveToSettings([new CommitTemplateItem("Saved template", "Template body", icon: null, isRegex: false)]);
             MenuFlyout messageHistory = (MenuFlyout)form.FindControl<DropDownButton>("commitMessageToolStripMenuItem")!.Flyout!;
             MenuFlyout templates = (MenuFlyout)form.FindControl<DropDownButton>("commitTemplatesToolStripMenuItem")!.Flyout!;
@@ -1364,9 +1413,9 @@ public sealed class FormCommitTests
         }
         finally
         {
-            AppSettings.LastCommitMessage = lastCommitMessage;
-            AppSettings.CommitTemplates = commitTemplates;
-            AppSettings.CommitDialogShowOnlyMyMessages = showOnlyMyMessages;
+            AppSettings.LastCommitMessage.Value = lastCommitMessage;
+            AppSettings.CommitTemplates.Value = commitTemplates;
+            AppSettings.CommitDialogShowOnlyMyMessages.Value = showOnlyMyMessages;
             form.Close();
             await form.WaitForClosePersistenceAsync();
         }
@@ -1384,20 +1433,20 @@ public sealed class FormCommitTests
         FormCommit form = new(new GitUICommands(_serviceContainer, CreateRepositoryWithTwoUnstagedChanges()));
         try
         {
-            AppSettings.CommitValidationMaxCntCharsFirstLine = 5;
-            AppSettings.CommitValidationMaxCntCharsPerLine = 0;
-            AppSettings.CommitValidationSecondLineMustBeEmpty = false;
-            AppSettings.CommitValidationRegEx = string.Empty;
+            AppSettings.CommitValidationMaxCntCharsFirstLine.Value = 5;
+            AppSettings.CommitValidationMaxCntCharsPerLine.Value = 0;
+            AppSettings.CommitValidationSecondLineMustBeEmpty.Value = false;
+            AppSettings.CommitValidationRegEx.Value = string.Empty;
 
             form.IsCommitMessageValid("Too long").Should().BeFalse();
             stub.Messages.Should().ContainSingle(message => message.Contains("too many characters", StringComparison.Ordinal));
         }
         finally
         {
-            AppSettings.CommitValidationMaxCntCharsFirstLine = maxFirstLine;
-            AppSettings.CommitValidationMaxCntCharsPerLine = maxPerLine;
-            AppSettings.CommitValidationSecondLineMustBeEmpty = secondLineEmpty;
-            AppSettings.CommitValidationRegEx = validationRegex;
+            AppSettings.CommitValidationMaxCntCharsFirstLine.Value = maxFirstLine;
+            AppSettings.CommitValidationMaxCntCharsPerLine.Value = maxPerLine;
+            AppSettings.CommitValidationSecondLineMustBeEmpty.Value = secondLineEmpty;
+            AppSettings.CommitValidationRegEx.Value = validationRegex;
             WinFormsShims.ShimHost.MessageBoxHost = new StubMessageBoxHost { Result = WinFormsShims.DialogResult.Yes };
             form.Close();
         }
@@ -1416,11 +1465,11 @@ public sealed class FormCommitTests
         try
         {
             AppSettings.CommitFont = expectedFont;
-            AppSettings.CommitValidationMaxCntCharsFirstLine = 0;
-            AppSettings.CommitValidationMaxCntCharsPerLine = 20;
-            AppSettings.CommitValidationSecondLineMustBeEmpty = true;
-            AppSettings.CommitValidationAutoWrap = true;
-            AppSettings.CommitValidationIndentAfterFirstLine = true;
+            AppSettings.CommitValidationMaxCntCharsFirstLine.Value = 0;
+            AppSettings.CommitValidationMaxCntCharsPerLine.Value = 20;
+            AppSettings.CommitValidationSecondLineMustBeEmpty.Value = true;
+            AppSettings.CommitValidationAutoWrap.Value = true;
+            AppSettings.CommitValidationIndentAfterFirstLine.Value = true;
             FormCommit form = new(new GitUICommands(_serviceContainer, CreateRepositoryWithTwoUnstagedChanges()));
             try
             {
@@ -1443,11 +1492,11 @@ public sealed class FormCommitTests
         finally
         {
             AppSettings.CommitFont = commitFont;
-            AppSettings.CommitValidationMaxCntCharsFirstLine = maxFirstLine;
-            AppSettings.CommitValidationMaxCntCharsPerLine = maxPerLine;
-            AppSettings.CommitValidationSecondLineMustBeEmpty = secondLineEmpty;
-            AppSettings.CommitValidationAutoWrap = autoWrap;
-            AppSettings.CommitValidationIndentAfterFirstLine = indentAfterFirstLine;
+            AppSettings.CommitValidationMaxCntCharsFirstLine.Value = maxFirstLine;
+            AppSettings.CommitValidationMaxCntCharsPerLine.Value = maxPerLine;
+            AppSettings.CommitValidationSecondLineMustBeEmpty.Value = secondLineEmpty;
+            AppSettings.CommitValidationAutoWrap.Value = autoWrap;
+            AppSettings.CommitValidationIndentAfterFirstLine.Value = indentAfterFirstLine;
         }
     }
 
@@ -1455,7 +1504,7 @@ public sealed class FormCommitTests
     public async Task FormCommit_should_keep_a_matching_empty_term_in_selection_filter_history()
     {
         bool selectionFilterVisible = AppSettings.CommitDialogSelectionFilter;
-        AppSettings.CommitDialogSelectionFilter = true;
+        AppSettings.CommitDialogSelectionFilter.Value = true;
         try
         {
             FormCommit form = new(new GitUICommands(_serviceContainer, CreateRepositoryWithTwoUnstagedChanges()));
@@ -1506,7 +1555,7 @@ public sealed class FormCommitTests
         }
         finally
         {
-            AppSettings.CommitDialogSelectionFilter = selectionFilterVisible;
+            AppSettings.CommitDialogSelectionFilter.Value = selectionFilterVisible;
         }
     }
 
@@ -1519,10 +1568,10 @@ public sealed class FormCommitTests
         bool showCommitAndPush = AppSettings.ShowCommitAndPush;
         try
         {
-            AppSettings.CommitDialogSelectionFilter = true;
-            AppSettings.ShowResetAllChanges = false;
-            AppSettings.ShowResetWorkTreeChanges = false;
-            AppSettings.ShowCommitAndPush = false;
+            AppSettings.CommitDialogSelectionFilter.Value = true;
+            AppSettings.ShowResetAllChanges.Value = false;
+            AppSettings.ShowResetWorkTreeChanges.Value = false;
+            AppSettings.ShowCommitAndPush.Value = false;
             FormCommit form = new(new GitUICommands(_serviceContainer, CreateRepositoryWithTwoUnstagedChanges()));
             try
             {
@@ -1557,10 +1606,10 @@ public sealed class FormCommitTests
         }
         finally
         {
-            AppSettings.CommitDialogSelectionFilter = selectionFilterVisible;
-            AppSettings.ShowResetAllChanges = showResetAll;
-            AppSettings.ShowResetWorkTreeChanges = showResetWorkTree;
-            AppSettings.ShowCommitAndPush = showCommitAndPush;
+            AppSettings.CommitDialogSelectionFilter.Value = selectionFilterVisible;
+            AppSettings.ShowResetAllChanges.Value = showResetAll;
+            AppSettings.ShowResetWorkTreeChanges.Value = showResetWorkTree;
+            AppSettings.ShowCommitAndPush.Value = showCommitAndPush;
         }
     }
 
@@ -1569,8 +1618,8 @@ public sealed class FormCommitTests
     {
         using AppSettingsTestScope settings = new();
         using TranslationTestScope translation = new("");
-        AppSettings.CloseProcessDialog = true;
-        AppSettings.UseFormCommitMessage = true;
+        AppSettings.CloseProcessDialog.Value = true;
+        AppSettings.UseFormCommitMessage.Value = true;
         TestScriptEventRecorder.Install(_serviceContainer);
         GitModule module = CreateCleanRepository();
         module.SetSetting("core.hooksPath", Path.Combine(_workingDirectory, "unused-hooks"));
@@ -1634,11 +1683,143 @@ public sealed class FormCommitTests
     [AvaloniaTest]
     [TestCase(false)]
     [TestCase(true)]
+    public async Task FormCommit_should_keep_one_request_through_the_native_staging_confirmation(bool closeWhileConfirming)
+    {
+        using AppSettingsTestScope settings = new();
+        using TranslationTestScope translation = new("");
+        AppSettings.CloseProcessDialog.Value = true;
+        AppSettings.UseFormCommitMessage.Value = true;
+        TestScriptEventRecorder scripts = TestScriptEventRecorder.Install(_serviceContainer);
+        GitModule module = CreateCleanRepository();
+        module.SetSetting("core.hooksPath", Path.Combine(_workingDirectory, "unused-hooks"));
+        ObjectId initialCommit = module.GetCurrentCheckout();
+        File.AppendAllText(Path.Combine(_workingDirectory, "tracked.txt"), "work to retain\n");
+        using FormCommit form = new(new GitUICommands(_serviceContainer, module));
+
+        form.Show();
+        try
+        {
+            FileStatusList unstaged = form.FindControl<FileStatusList>("Unstaged")!;
+            FileStatusList staged = form.FindControl<FileStatusList>("Staged")!;
+            await WaitForCountsAsync(unstaged, 1, staged, 0);
+            Button commit = form.FindControl<Button>("Commit")!;
+            form.GetTestAccessor().Message.Text = "The approved commit";
+            await WaitUntilAsync(() => commit.IsEnabled);
+            int confirmCount = 0;
+            using UpstreamTaskDialogObserver dialogs = new(window =>
+            {
+                if (++confirmCount > 1)
+                {
+                    UpstreamTaskDialogObserver.Click(window, "Cancel");
+                    return;
+                }
+
+                if (closeWhileConfirming)
+                {
+                    UpstreamTaskDialogObserver.Click(window, "Stage and commit all unstaged files");
+                    form.Close();
+                }
+                else
+                {
+                    form.ClickControl(commit);
+                    UpstreamTaskDialogObserver.Click(window, "Stage and commit all unstaged files");
+                }
+            });
+            commit.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+
+            if (closeWhileConfirming)
+            {
+                await form.WaitForClosePersistenceAsync();
+                using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
+                await ThreadHelper.JoinPendingOperationsAsync(deadline.Token);
+                module.GitExecutable.GetOutput("diff --cached --name-only").Should().BeEmpty();
+                module.GetCurrentCheckout().Should().Be(initialCommit);
+                scripts.Events.Should().BeEmpty();
+            }
+            else
+            {
+                await WaitUntilAsync(() => module.GetCurrentCheckout() != initialCommit);
+                using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
+                await ThreadHelper.JoinPendingOperationsAsync(deadline.Token);
+                scripts.Events.Should().Equal(ScriptEvent.BeforeCommit, ScriptEvent.AfterCommit);
+            }
+
+            dialogs.Failure.Should().BeNull();
+            dialogs.Count.Should().Be(1);
+        }
+        finally
+        {
+            form.Close();
+            await form.WaitForClosePersistenceAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Commit_should_stop_invalid_message_validation_when_its_owner_closes()
+    {
+        using AppSettingsTestScope settings = new();
+        using TranslationTestScope translation = new("");
+        AppSettings.UseFormCommitMessage.Value = true;
+        AppSettings.CommitValidationMaxCntCharsFirstLine.Value = 5;
+        AppSettings.CommitValidationMaxCntCharsPerLine.Value = 5;
+        TestScriptEventRecorder scripts = TestScriptEventRecorder.Install(_serviceContainer);
+        GitModule module = CreateCleanRepository();
+        ObjectId initialCommit = module.GetCurrentCheckout();
+        File.AppendAllText(Path.Combine(_workingDirectory, "tracked.txt"), "staged work\n");
+        module.GitExecutable.RunCommand("add tracked.txt").Should().BeTrue();
+        using FormCommit form = new(new GitUICommands(_serviceContainer, module));
+        WinFormsShims.IMessageBoxHost? previousHost = WinFormsShims.ShimHost.MessageBoxHost;
+        form.Show();
+        try
+        {
+            WinFormsShims.ShimHost.MessageBoxHost = new AvaloniaMessageBoxHost(new ClassicDesktopStyleApplicationLifetime());
+            FileStatusList unstaged = form.FindControl<FileStatusList>("Unstaged")!;
+            FileStatusList staged = form.FindControl<FileStatusList>("Staged")!;
+            await WaitForCountsAsync(unstaged, 0, staged, 1);
+            form.GetTestAccessor().Message.Text = "An overlong subject";
+            Button commit = form.FindControl<Button>("Commit")!;
+            await WaitUntilAsync(() => commit.IsEnabled);
+            List<WindowBase?> promptOwners = [];
+            using IDisposable prompts = DialogTestSupport.OnMessageBoxOpened(dialog =>
+            {
+                promptOwners.Add(dialog.Owner);
+                if (promptOwners.Count == 1)
+                {
+                    form.Close();
+                }
+                else
+                {
+                    dialog.AnswerMessageBox(accept: false);
+                }
+            });
+
+            form.ClickControl(commit);
+            await form.WaitForClosePersistenceAsync();
+            using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
+            await ThreadHelper.JoinPendingOperationsAsync(deadline.Token);
+
+            promptOwners.Should().Equal(form);
+            form.IsVisible.Should().BeFalse();
+            module.GetCurrentCheckout().Should().Be(initialCommit);
+            module.GitExecutable.GetOutput("diff --cached --name-only").Trim().Should().Be("tracked.txt");
+            scripts.Events.Should().BeEmpty();
+        }
+        finally
+        {
+            WinFormsShims.ShimHost.MessageBoxHost = previousHost;
+            form.Close();
+            await form.WaitForClosePersistenceAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
     public async Task FormCommit_should_protect_the_commit_flow_while_staging_approved_files(bool closeWhileStaging)
     {
         using TranslationTestScope translation = new("");
-        AppSettings.CloseProcessDialog = true;
-        AppSettings.UseFormCommitMessage = true;
+        AppSettings.CloseProcessDialog.Value = true;
+        AppSettings.UseFormCommitMessage.Value = true;
         TestScriptEventRecorder.Install(_serviceContainer);
         GitModule module = CreateCleanRepository();
         module.SetSetting("core.hooksPath", Path.Combine(_workingDirectory, "unused-hooks"));
@@ -1721,7 +1902,7 @@ public sealed class FormCommitTests
     {
         bool closeProcessDialog = AppSettings.CloseProcessDialog;
         string lastCommitMessage = AppSettings.LastCommitMessage;
-        AppSettings.CloseProcessDialog = true;
+        AppSettings.CloseProcessDialog.Value = true;
         TestScriptEventRecorder scriptEvents = TestScriptEventRecorder.Install(_serviceContainer);
         GitModule module = CreateRepositoryWithTwoUnstagedChanges();
         ObjectId initialCommit = module.GetCurrentCheckout();
@@ -1770,12 +1951,97 @@ public sealed class FormCommitTests
         }
         finally
         {
-            AppSettings.CloseProcessDialog = closeProcessDialog;
-            AppSettings.LastCommitMessage = lastCommitMessage;
+            AppSettings.CloseProcessDialog.Value = closeProcessDialog;
+            AppSettings.LastCommitMessage.Value = lastCommitMessage;
             if (form.IsVisible)
             {
                 form.Close();
             }
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase("child", false, true)]
+    [TestCase("-child", false, true)]
+    [TestCase("child", true, true)]
+    [TestCase("child", true, false)]
+    public async Task Commit_should_stage_the_exact_gitlink_and_report_a_rejected_superproject_update(string submodulePath, bool indexLocked, bool showStageErrors)
+    {
+        using GitModuleTestHelper source = new("submodule-source");
+        using GitModuleTestHelper parent = new("submodule-parent");
+        File.WriteAllText(Path.Combine(source.Module.WorkingDir, "tracked.txt"), "original");
+        source.Module.GitExecutable.RunCommand(new GitArgumentBuilder("add") { "--", "tracked.txt" }).Should().BeTrue();
+        source.Module.GitExecutable.RunCommand(new GitArgumentBuilder("commit") { "--quiet", "-m", "initial child".Quote() }).Should().BeTrue();
+        const string initialPath = "child";
+        parent.Module.GitExecutable.RunCommand(new GitArgumentBuilder("submodule", gitOptions: "-c protocol.file.allow=always")
+        {
+            "add", "--quiet", "--", source.Module.WorkingDir.RemoveTrailingPathSeparator().Quote(), initialPath,
+        }).Should().BeTrue();
+        if (submodulePath != initialPath)
+        {
+            parent.Module.GitExecutable.RunCommand(new GitArgumentBuilder("mv") { "--", initialPath, submodulePath }).Should().BeTrue();
+        }
+
+        parent.Module.GitExecutable.RunCommand(new GitArgumentBuilder("commit") { "--quiet", "-m", "add child".Quote() }).Should().BeTrue();
+        ObjectId parentHead = parent.Module.GetCurrentCheckout();
+        IGitModule child = parent.Module.GetSubmodule(submodulePath);
+        child.SuperprojectModule.Should().NotBeNull();
+        child.SubmodulePath.Should().Be(submodulePath);
+        child.GitExecutable.RunCommand(new GitArgumentBuilder("config") { "--local", "user.name", "Avalonia Test".Quote() }).Should().BeTrue();
+        child.GitExecutable.RunCommand(new GitArgumentBuilder("config") { "--local", "user.email", "avalonia@example.invalid" }).Should().BeTrue();
+        ObjectId initialChild = child.GetCurrentCheckout();
+        File.WriteAllText(Path.Combine(child.WorkingDir, "tracked.txt"), "updated");
+        child.GitExecutable.RunCommand(new GitArgumentBuilder("add") { "--", "tracked.txt" }).Should().BeTrue();
+        if (indexLocked)
+        {
+            File.WriteAllText(Path.Combine(parent.Module.WorkingDirGitDir, "index.lock"), string.Empty);
+        }
+
+        AppSettings.CloseProcessDialog.Value = true;
+        AppSettings.CloseCommitDialogAfterCommit.Value = true;
+        AppSettings.UseFormCommitMessage.Value = true;
+        AppSettings.StageInSuperprojectAfterCommit.Value = true;
+        AppSettings.ShowErrorsWhenStagingFiles.Value = showStageErrors;
+        StubMessageBoxHost messageBoxes = new() { Result = WinFormsShims.DialogResult.OK };
+        WinFormsShims.ShimHost.MessageBoxHost = messageBoxes;
+        using FormCommit form = new(new GitUICommands(_serviceContainer, child));
+        try
+        {
+            form.Show();
+            FileStatusList staged = form.FindControl<FileStatusList>("Staged")!;
+            await WaitUntilAsync(() => staged.GitItemStatuses.Count == 1);
+            CheckBox stageInSuperproject = form.FindControl<CheckBox>("StageInSuperproject")!;
+            stageInSuperproject.IsVisible.Should().BeTrue();
+            stageInSuperproject.IsChecked.Should().BeTrue();
+            form.GetTestAccessor().Message.Text = "Update child";
+            Button commit = form.FindControl<Button>("Commit")!;
+            await WaitUntilAsync(() => commit.IsEnabled);
+            commit.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitUntilAsync(() => child.GetCurrentCheckout() != initialChild);
+            await WaitUntilAsync(() => !form.IsVisible || messageBoxes.Messages.Count > 0);
+
+            ObjectId childHead = child.GetCurrentCheckout();
+            parent.Module.GetCurrentCheckout().Should().Be(parentHead);
+            ExecutionResult index = parent.Module.GitExecutable.Execute(new GitArgumentBuilder("ls-files")
+            {
+                "--stage", "--", submodulePath.Quote(),
+            });
+            index.StandardOutput.Trim().Should().Be($"160000 {(indexLocked ? initialChild : childHead)} 0\t{submodulePath}");
+            if (indexLocked && showStageErrors)
+            {
+                messageBoxes.Messages.Should().ContainSingle(message => message.Contains("index.lock", StringComparison.Ordinal));
+            }
+            else
+            {
+                messageBoxes.Messages.Should().BeEmpty();
+            }
+
+            form.IsVisible.Should().BeFalse("the requested close follows the successful child commit");
+        }
+        finally
+        {
+            form.Close();
+            await form.WaitForClosePersistenceAsync();
         }
     }
 
@@ -1786,9 +2052,9 @@ public sealed class FormCommitTests
         bool closeCommitDialog = AppSettings.CloseCommitDialogAfterCommit;
         bool useFormCommitMessage = AppSettings.UseFormCommitMessage;
         string lastCommitMessage = AppSettings.LastCommitMessage;
-        AppSettings.CloseProcessDialog = true;
-        AppSettings.CloseCommitDialogAfterCommit = true;
-        AppSettings.UseFormCommitMessage = true;
+        AppSettings.CloseProcessDialog.Value = true;
+        AppSettings.CloseCommitDialogAfterCommit.Value = true;
+        AppSettings.UseFormCommitMessage.Value = true;
         GitModule module = CreateRepositoryWithTwoUnstagedChanges();
         ObjectId initialCommit = module.GetCurrentCheckout();
         string hookPath = Path.Combine(_workingDirectory, ".git", "hooks", "pre-commit");
@@ -1829,10 +2095,10 @@ public sealed class FormCommitTests
         }
         finally
         {
-            AppSettings.CloseProcessDialog = closeProcessDialog;
-            AppSettings.CloseCommitDialogAfterCommit = closeCommitDialog;
-            AppSettings.UseFormCommitMessage = useFormCommitMessage;
-            AppSettings.LastCommitMessage = lastCommitMessage;
+            AppSettings.CloseProcessDialog.Value = closeProcessDialog;
+            AppSettings.CloseCommitDialogAfterCommit.Value = closeCommitDialog;
+            AppSettings.UseFormCommitMessage.Value = useFormCommitMessage;
+            AppSettings.LastCommitMessage.Value = lastCommitMessage;
             if (form.IsVisible)
             {
                 form.Close();
@@ -1929,7 +2195,7 @@ public sealed class FormCommitTests
     [AvaloniaTest]
     public async Task FormCommit_reset_should_get_its_delete_choice_from_filtered_files()
     {
-        AppSettings.ShowResetWorkTreeChanges = true;
+        AppSettings.ShowResetWorkTreeChanges.Value = true;
         GitModule module = CreateRepositoryWithTwoUnstagedChanges();
         FormCommit form = new(new GitUICommands(_serviceContainer, module));
         try
@@ -2076,15 +2342,28 @@ public sealed class FormCommitTests
 
                 Point point = header.TranslatePoint(new Point(header.Bounds.Width / 2, header.Bounds.Height / 2), form)!.Value;
                 form.MouseMove(point, Avalonia.Input.RawInputModifiers.None);
-                form.MouseDown(point, Avalonia.Input.MouseButton.Left, Avalonia.Input.RawInputModifiers.None);
-                form.MouseUp(point, Avalonia.Input.MouseButton.Left, Avalonia.Input.RawInputModifiers.None);
+                using Avalonia.Input.Pointer pointer = new(Avalonia.Input.Pointer.GetNextFreeId(), PointerType.Mouse, isPrimary: true);
+                // Dispatch the two native click counts without including test host scheduling in the gesture.
+                Click(clickCount: 1, timestamp: 100);
                 unstaged.SelectedItems.Select(item => item.Item.Name).Should().Equal("selected/first.cs", "selected/second.cs");
-                form.MouseDown(point, Avalonia.Input.MouseButton.Left, Avalonia.Input.RawInputModifiers.None);
-                form.MouseUp(point, Avalonia.Input.MouseButton.Left, Avalonia.Input.RawInputModifiers.None);
+                Click(clickCount: 2, timestamp: 170);
 
                 doubleTaps.Should().Be(1);
                 await WaitForCountsAsync(unstaged, 0, staged, 2);
                 staged.GitItemStatuses.Select(item => item.Name).Should().Equal("selected/first.cs", "selected/second.cs");
+
+                void Click(int clickCount, ulong timestamp)
+                {
+                    IInputElement hit = form.InputHitTest(point) ?? throw new InvalidOperationException("The folder row is not hit-testable.");
+                    PointerPointProperties pressed = new(RawInputModifiers.LeftMouseButton, PointerUpdateKind.LeftButtonPressed);
+                    PointerPointProperties released = new(RawInputModifiers.None, PointerUpdateKind.LeftButtonReleased);
+                    pointer.Capture(hit);
+                    hit.RaiseEvent(new PointerPressedEventArgs(hit, pointer, form, point, timestamp, pressed, KeyModifiers.None, clickCount));
+                    IInputElement releaseSource = pointer.Captured ?? hit;
+                    releaseSource.RaiseEvent(new PointerReleasedEventArgs(
+                        releaseSource, pointer, form, point, timestamp + 10, released, KeyModifiers.None, MouseButton.Left));
+                    pointer.Capture(null);
+                }
             }
             finally
             {

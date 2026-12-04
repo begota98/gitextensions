@@ -14,8 +14,12 @@ dotnet run --project eng/tools/ParityInventory -- compare `
   --output eng/avalonia/parity-evidence/P0.4/functional-findings.json
 ```
 
-The report schema version is `8` (aggregate sweep schema `7`). It contains:
+The report schema version is `9` (aggregate sweep schema `7`). It contains:
 
+- Designer assignments from `InitializeComponent` and assignments from the matching twin source
+  and AXAML. Entries carry the target, authored value and source line. Application-control
+  properties are checked for missing assignments and literal Boolean differences. Layout and
+  other framework values are available for review alongside the native assignments;
 - recursive declared-member coverage of nested classes, structs, interfaces and records. A
   primary constructor and positional record properties are included; class primary parameters
   never become invented fields or properties. Explicit record properties are counted once. A
@@ -85,6 +89,24 @@ The report schema version is `8` (aggregate sweep schema `7`). It contains:
   matches a GDI brush, pen or font field or its resource-only cleanup, Windows interop, a
   WinForms `BindingSource` or `ToolTip` field, or a paint handler. The rationale names the native
   counterpart, and the result retains the reason with the accepted member;
+- the `nativeEquivalent` reason accepts an exact missing member, event, or partial, a member
+  accessibility or signature difference, a setting read or write difference, or a missing or
+  changed comment covered by an approved native route. In addition to
+  the pinned source fact, each entry gives a specific `rationale` and two
+  repository-relative `path#anchor` links. `nativeImplementation` resolves to a unique C#
+  declaration or AXAML name, key, or selector in an Avalonia project or native plugin twin.
+  Evidence for settings may point to the type that owns the implementation when that type
+  differs from the one that owned the setting access in WinForms.
+  `nativeTest` resolves to
+  a unique NUnit or Avalonia test method in the Avalonia unit tests. Review that the test runs
+  through the implementation for the source behavior named in the rationale. Missing or
+  ambiguous evidence fails the sweep, and accepted entries retain both links;
+- the `ownerDeferred` reason records an exact missing member or setting access with a stated
+  owner decision and the same evidence links. The report retains the deferral reason;
+- the Designer lifecycle category also accepts a `designerLifecycle` pin for an exact
+  missing private Designer field whose only uses are allocation, property initialization,
+  and paired `ISupportInitialize` calls within the generated `InitializeComponent`. A runtime
+  use, insertion, event subscription, or component-container allocation leaves a finding;
 - explicit `partial.missing` findings that name both the original partial and expected twin
   path.
 

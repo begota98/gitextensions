@@ -1,14 +1,17 @@
-﻿using System.ComponentModel.Design;
+using System.ComponentModel.Design;
 using System.Diagnostics;
 using System.Reflection;
 using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Headless.NUnit;
 using Avalonia.Interactivity;
+using Avalonia.LogicalTree;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using GitCommands;
 using GitCommands.Git;
 using GitCommands.UserRepositoryHistory;
+using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
 using GitExtensions.Extensibility.Translations;
 using GitExtUtils;
@@ -38,8 +41,8 @@ public sealed class CloneAndInitTests
         // The clone runs in the process dialog; it must close itself on success.
         _closeProcessDialog = AppSettings.CloseProcessDialog;
         _cloneInitializeAllSubmodules = AppSettings.CloneInitializeAllSubmodules;
-        AppSettings.CloneInitializeAllSubmodules = true;
-        AppSettings.CloseProcessDialog = true;
+        AppSettings.CloneInitializeAllSubmodules.Value = true;
+        AppSettings.CloseProcessDialog.Value = true;
 
         AvaloniaSynchronizationContext.InstallIfNeeded();
         ThreadHelper.JoinableTaskContext = new JoinableTaskContext();
@@ -66,8 +69,8 @@ public sealed class CloneAndInitTests
     [TearDown]
     public void TearDown()
     {
-        AppSettings.CloseProcessDialog = _closeProcessDialog;
-        AppSettings.CloneInitializeAllSubmodules = _cloneInitializeAllSubmodules;
+        AppSettings.CloseProcessDialog.Value = _closeProcessDialog;
+        AppSettings.CloneInitializeAllSubmodules.Value = _cloneInitializeAllSubmodules;
         _serviceContainer.Dispose();
         TestDirectory.Delete(_workingDirectory);
     }
@@ -145,6 +148,44 @@ public sealed class CloneAndInitTests
     }
 
     [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase("FromBrowse", "accepted")]
+    [TestCase("FromBrowse", "blocked edit")]
+    [TestCase("ToBrowse", "accepted")]
+    [TestCase("ToBrowse", "closed")]
+    public void Clone_folder_picker_should_block_an_edit_and_cancel_when_the_form_closes(string buttonName, string change)
+    {
+        using FormClone form = new(CreateCommands().Commands, url: null, openedFromProtocolHandler: false, gitModuleChanged: null);
+        string previousPath = Path.Combine(_workingDirectory, "previous repository");
+        string selectedPath = Path.Combine(_workingDirectory, "selected repository");
+        ComboBox input = form.FindControl<ComboBox>(buttonName == "FromBrowse" ? "_NO_TRANSLATE_From" : "_NO_TRANSLATE_To")!;
+        int requests = 0;
+        using IDisposable picker = DialogTestSupport.UseNativeFolderPicker(form, initialPath =>
+        {
+            requests++;
+            initialPath.Should().Be(previousPath);
+            if (change == "blocked edit")
+            {
+                form.TypeText(input, "blocked");
+                input.Text.Should().Be(previousPath);
+            }
+            else if (change == "closed")
+            {
+                form.Close();
+            }
+
+            return selectedPath;
+        });
+        form.Show();
+        input.Text = previousPath;
+        Dispatcher.UIThread.RunJobs();
+        form.ClickControl(form.FindControl<Button>(buttonName)!);
+
+        requests.Should().Be(1);
+        input.Text.Should().Be(change == "closed" ? previousPath : selectedPath);
+    }
+
+    [AvaloniaTest]
     public void FormInit_should_reject_a_relative_directory()
     {
         FormInit form = new(CreateCommands().Commands, dir: "", gitModuleChanged: null);
@@ -165,13 +206,30 @@ public sealed class CloneAndInitTests
     }
 
     [AvaloniaTest]
-    public async Task FormInit_should_initialize_a_repository()
+    [TestCase("ordinary")]
+    [TestCase("leading padding")]
+    [TestCase("literal trailing space")]
+    public async Task FormInit_should_initialize_a_repository(string input)
     {
-        string newRepoPath = Path.Combine(_workingDirectory, "new-repo");
+        bool literalTrailingSpace = input == "literal trailing space";
+        if (literalTrailingSpace && OperatingSystem.IsWindows())
+        {
+            Assert.Ignore("Windows normalizes trailing spaces in ordinary directory names.");
+        }
+
+        using AppSettingsTestScope settings = new();
+        string siblingPath = Path.Combine(_workingDirectory, "new-repo");
+        string newRepoPath = literalTrailingSpace ? siblingPath + " " : siblingPath;
+        if (literalTrailingSpace)
+        {
+            Directory.CreateDirectory(siblingPath);
+        }
+
         (IGitUICommands commands, _) = CreateCommands();
 
-        bool moduleChanged = false;
-        FormInit form = new(commands, newRepoPath, (_, _) => moduleChanged = true);
+        IGitModule? notifiedModule = null;
+        string enteredPath = input == "leading padding" ? "  " + newRepoPath : newRepoPath;
+        using FormInit form = new(commands, enteredPath, (_, e) => notifiedModule = e.GitModule);
         form.Show();
         try
         {
@@ -179,15 +237,196 @@ public sealed class CloneAndInitTests
 
             await WaitUntilAsync(() => !form.IsVisible);
 
-            GitModule initializedModule = new(_serviceContainer.GetRequiredService<IGitExecutorProvider>(), newRepoPath);
+            string workingDirectory = newRepoPath.EnsureTrailingPathSeparator();
+            Directory.Exists(Path.Combine(newRepoPath, ".git")).Should().BeTrue();
+            if (literalTrailingSpace)
+            {
+                Directory.Exists(Path.Combine(siblingPath, ".git")).Should().BeFalse();
+            }
+
+            GitModule initializedModule = new(_serviceContainer.GetRequiredService<IGitExecutorProvider>(), workingDirectory);
             initializedModule.IsValidGitWorkingDir().Should().BeTrue();
-            moduleChanged.Should().BeTrue();
+            notifiedModule.Should().NotBeNull();
+            notifiedModule!.WorkingDir.Should().Be(workingDirectory);
             _messageBoxes.Messages.Should().ContainSingle(message => message.Contains("Initialized empty Git repository"));
+            (await RepositoryHistoryManager.Locals.LoadRecentHistoryAsync()).Select(repository => repository.Path)
+                .Should().Equal(workingDirectory);
         }
         finally
         {
             form.Close();
-            await RepositoryHistoryManager.Locals.RemoveRecentAsync(newRepoPath);
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task FormInit_should_keep_the_destination_available_after_an_initialization_failure(bool gitRejectsDestination)
+    {
+        using AppSettingsTestScope settings = new();
+        string destination = gitRejectsDestination
+            ? Path.Combine(_workingDirectory, "new-repository")
+            : Path.Combine(_workingDirectory, "blocked-parent", "new-repository");
+        string obstacle;
+        if (gitRejectsDestination)
+        {
+            Directory.CreateDirectory(destination);
+            obstacle = Path.Combine(destination, ".git");
+        }
+        else
+        {
+            obstacle = Path.GetDirectoryName(destination)!;
+        }
+
+        const string originalContents = "independent file";
+        File.WriteAllText(obstacle, originalContents);
+        IGitModule? notified = null;
+        using FormInit form = new(CreateCommands().Commands, destination, (_, args) => notified = args.GitModule);
+        try
+        {
+            form.Show();
+            Button initialize = form.FindControl<Button>("Init")!;
+            initialize.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            form.IsVisible.Should().BeTrue();
+            form.GetTestAccessor().DirectoryCombo.Text.Should().Be(destination);
+            File.ReadAllText(obstacle).Should().Be(originalContents);
+            notified.Should().BeNull();
+            (await RepositoryHistoryManager.Locals.LoadRecentHistoryAsync()).Should().BeEmpty();
+            _messageBoxes.Messages.Should().ContainSingle(message => message.Contains(destination));
+
+            File.Delete(obstacle);
+            initialize.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            await WaitUntilAsync(() => !form.IsVisible);
+
+            notified.Should().NotBeNull();
+            notified!.IsValidGitWorkingDir().Should().BeTrue();
+            (await RepositoryHistoryManager.Locals.LoadRecentHistoryAsync()).Select(repository => repository.Path)
+                .Should().Equal(destination.EnsureTrailingPathSeparator());
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase("accepted")]
+    [TestCase("blocked edit")]
+    [TestCase("closed")]
+    public void FormInit_should_block_directory_edits_and_cancel_the_picker_when_closed(string outcome)
+    {
+        string current = Path.Combine(_workingDirectory, "current");
+        string selection = Path.Combine(_workingDirectory, "selected");
+        using FormInit form = new(CreateCommands().Commands, current, gitModuleChanged: null);
+        ComboBox input = form.GetTestAccessor().DirectoryCombo;
+        int requests = 0;
+        using IDisposable picker = DialogTestSupport.UseNativeFolderPicker(form, initialPath =>
+        {
+            requests++;
+            initialPath.Should().BeNull();
+            switch (outcome)
+            {
+                case "blocked edit":
+                    form.TypeText(input, "blocked");
+                    input.Text.Should().Be(current);
+                    break;
+                case "closed":
+                    form.Close();
+                    break;
+            }
+
+            return selection;
+        });
+
+        form.Show();
+        Dispatcher.UIThread.RunJobs();
+        FolderBrowserButton browse = form.FindControl<FolderBrowserButton>("Browse")!;
+        form.ClickControl(browse.FindControl<Button>("buttonBrowse")!);
+
+        requests.Should().Be(1);
+        input.Text.Should().Be(outcome == "closed" ? current : selection);
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task FormInit_should_only_create_the_approved_repository_during_its_success_message(bool close)
+    {
+        using AppSettingsTestScope settings = new();
+        string approved = Path.Combine(_workingDirectory, "approved");
+        string later = Path.Combine(_workingDirectory, "later");
+        List<string> activations = [];
+        using FormInit form = new(CreateCommands().Commands, approved, (_, args) => activations.Add(args.GitModule.WorkingDir));
+        form.Show();
+        Button init = form.FindControl<Button>("Init")!;
+        int successMessages = 0;
+        Control directory = form.GetTestAccessor().DirectoryCombo;
+        using IDisposable prompt = DialogTestSupport.OnMessageBoxOpened(dialog =>
+        {
+            try
+            {
+                successMessages++;
+                form.TypeText(directory, later);
+                form.ClickControl(init);
+                form.GetTestAccessor().DirectoryCombo.Text.Should().Be(approved);
+                if (close)
+                {
+                    form.Close();
+                }
+            }
+            finally
+            {
+                if (dialog.IsVisible)
+                {
+                    dialog.ClickControl(dialog.GetLogicalDescendants().OfType<Button>().Single());
+                }
+            }
+        });
+        WinFormsShims.ShimHost.MessageBoxHost = new AvaloniaMessageBoxHost(Substitute.For<IClassicDesktopStyleApplicationLifetime>());
+        try
+        {
+            form.ClickControl(init);
+        }
+        finally
+        {
+            WinFormsShims.ShimHost.MessageBoxHost = _messageBoxes;
+        }
+
+        Directory.Exists(Path.Combine(approved, ".git")).Should().BeTrue();
+        Directory.Exists(later).Should().BeFalse();
+        successMessages.Should().Be(1);
+        activations.Count.Should().Be(close ? 0 : 1);
+        activations.Should().OnlyContain(path => path == approved.EnsureTrailingPathSeparator());
+        (await RepositoryHistoryManager.Locals.LoadRecentHistoryAsync()).Select(repository => repository.Path)
+            .Should().Equal(approved.EnsureTrailingPathSeparator());
+        form.IsVisible.Should().BeFalse();
+    }
+
+    [AvaloniaTest]
+    public void FormInit_should_reject_a_drive_relative_directory()
+    {
+        if (!OperatingSystem.IsWindows())
+        {
+            Assert.Ignore("Drive-relative paths are a Windows path form.");
+        }
+
+        using AppSettingsTestScope settings = new();
+        const string path = "C:drive-relative";
+        using FormInit form = new(CreateCommands().Commands, dir: "", gitModuleChanged: null);
+        try
+        {
+            form.Show();
+            form.GetTestAccessor().IsRootedDirectoryPath(path).Should().BeFalse();
+            form.GetTestAccessor().DirectoryCombo.Text = path;
+            form.FindControl<Button>("Init")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            _messageBoxes.Messages.Should().ContainSingle(message => message == "Please choose a directory.");
+            form.IsVisible.Should().BeTrue();
+        }
+        finally
+        {
+            form.Close();
         }
     }
 
@@ -244,7 +483,7 @@ public sealed class CloneAndInitTests
     [TestCase(false)]
     public void FormClone_should_restore_the_initialize_submodules_preference(bool initializeSubmodules)
     {
-        AppSettings.CloneInitializeAllSubmodules = initializeSubmodules;
+        AppSettings.CloneInitializeAllSubmodules.Value = initializeSubmodules;
         FormClone form = new(CreateCommands().Commands, url: null, openedFromProtocolHandler: false, gitModuleChanged: null);
         try
         {
@@ -399,6 +638,39 @@ public sealed class CloneAndInitTests
 
             branch.SelectionStart.Should().Be(0);
             branch.SelectionEnd.Should().Be(0);
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase("relative", false)]
+    [TestCase("C:drive-relative", true)]
+    [TestCase(@"\root-relative", true)]
+    public void FormClone_should_report_that_the_destination_must_be_absolute(string destination, bool windowsPath)
+    {
+        if (windowsPath && !OperatingSystem.IsWindows())
+        {
+            Assert.Ignore("Drive- and root-relative paths are Windows path forms.");
+        }
+
+        using FormClone form = new(CreateCommands().Commands, url: null, openedFromProtocolHandler: false, gitModuleChanged: null);
+        ComboBox destinationCombo = form.FindControl<ComboBox>("_NO_TRANSLATE_To")!;
+        try
+        {
+            form.Show();
+            Dispatcher.UIThread.RunJobs();
+            destinationCombo.SelectedIndex = -1;
+            destinationCombo.Text = destination;
+            form.FindControl<TextBox>("_NO_TRANSLATE_NewDirectory")!.Text = "checkout";
+
+            form.FindControl<Button>("Ok")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            _messageBoxes.Messages.Should().ContainSingle(message => message == "Destination folder must be an absolute path.");
+            form.IsVisible.Should().BeTrue();
+            destinationCombo.Text.Should().Be(destination);
         }
         finally
         {
@@ -605,10 +877,18 @@ public sealed class CloneAndInitTests
     }
 
     [AvaloniaTest]
-    [TestCase(true, true)]
-    [TestCase(false, false)]
-    public async Task FormClone_should_clone_a_local_repository(bool initializeSubmodules, bool showInTaskbar)
+    [TestCase(true, true, false)]
+    [TestCase(false, false, false)]
+    [TestCase(false, false, true)]
+    public async Task FormClone_should_clone_a_local_repository(bool initializeSubmodules, bool showInTaskbar, bool literalTrailingSpace)
     {
+        if (literalTrailingSpace && OperatingSystem.IsWindows())
+        {
+            Assert.Ignore("Windows normalizes trailing spaces in ordinary directory names.");
+        }
+
+        using AppSettingsTestScope settings = new();
+        AppSettings.CloseProcessDialog.Value = true;
         string sourcePath = CreateSourceRepository();
         string destination = Path.Combine(_workingDirectory, "cloned");
         Directory.CreateDirectory(destination);
@@ -616,13 +896,14 @@ public sealed class CloneAndInitTests
         (IGitUICommands commands, _) = CreateCommands();
 
         string? switchedDirectory = null;
-        FormClone form = new(commands, url: null, openedFromProtocolHandler: false,
+        using FormClone form = new(commands, url: null, openedFromProtocolHandler: false,
             gitModuleChanged: (_, e) => switchedDirectory = Path.TrimEndingDirectorySeparator(e.GitModule.WorkingDir))
         {
             ShowInTaskbar = showInTaskbar,
         };
         form.Show();
-        string dirTo = Path.Combine(destination, "source");
+        string siblingPath = Path.Combine(destination, "source");
+        string dirTo = literalTrailingSpace ? siblingPath + " " : siblingPath;
         try
         {
             ComboBox from = form.FindControl<ComboBox>("_NO_TRANSLATE_From")!;
@@ -640,7 +921,12 @@ public sealed class CloneAndInitTests
 
             // Typing the source fills the subdirectory with the repository name.
             newDirectory.Text.Should().Be("source");
-            info.Text.Should().Contain(dirTo).And.Contain("(New directory)");
+            info.Text.Should().Contain(siblingPath).And.Contain("(New directory)");
+            if (literalTrailingSpace)
+            {
+                newDirectory.Text = "source ";
+                await WaitUntilAsync(() => info.Text?.Contains(dirTo, StringComparison.Ordinal) == true);
+            }
 
             form.FindControl<CheckBox>("cbIntializeAllSubmodules")!.IsChecked = initializeSubmodules;
 
@@ -648,30 +934,179 @@ public sealed class CloneAndInitTests
 
             await WaitUntilAsync(() => !form.IsVisible);
 
-            GitModule clonedModule = new(_serviceContainer.GetRequiredService<IGitExecutorProvider>(), dirTo);
+            string workingDirectory = dirTo.EnsureTrailingPathSeparator();
+            GitModule clonedModule = new(_serviceContainer.GetRequiredService<IGitExecutorProvider>(), workingDirectory);
             clonedModule.IsValidGitWorkingDir().Should().BeTrue();
             File.Exists(Path.Combine(dirTo, "readme.txt")).Should().BeTrue("the work tree should be checked out");
-            AppSettings.CloneInitializeAllSubmodules.Should().Be(initializeSubmodules);
+            if (literalTrailingSpace)
+            {
+                Directory.Exists(siblingPath).Should().BeFalse();
+            }
+
+            AppSettings.CloneInitializeAllSubmodules.Value.Should().Be(initializeSubmodules);
             _messageBoxes.Confirmations.Should().Be(showInTaskbar ? 0 : 1);
             switchedDirectory.Should().Be(showInTaskbar ? null : dirTo);
+            (await RepositoryHistoryManager.Locals.LoadRecentHistoryAsync()).Select(repository => repository.Path)
+                .Should().Equal(workingDirectory);
         }
         finally
         {
             form.Close();
-            await RepositoryHistoryManager.Locals.RemoveRecentAsync(dirTo);
-            await RepositoryHistoryManager.Remotes.RemoveRecentAsync(sourcePath);
         }
     }
 
-    private string CreateSourceRepository()
+    [AvaloniaTest]
+    [TestCase("exact source")]
+    [TestCase("active mail patch")]
+    [TestCase("bundle")]
+    [TestCase("exact bundle")]
+    public async Task FormClone_should_finish_the_selected_local_clone(string scenario)
     {
-        string sourcePath = Path.Combine(_workingDirectory, "source");
+        bool literalSource = scenario == "exact source";
+        bool applyingPatch = scenario == "active mail patch";
+        bool literalBundle = scenario == "exact bundle";
+        bool cloningBundle = literalBundle || scenario == "bundle";
+        if ((literalSource || literalBundle) && OperatingSystem.IsWindows())
+        {
+            Assert.Ignore("Windows normalizes trailing spaces in ordinary filesystem names.");
+        }
+
+        using AppSettingsTestScope settings = new();
+        AppSettings.CloseProcessDialog.Value = true;
+        string ordinarySource = CreateSourceRepository();
+        string repository = scenario switch
+        {
+            "exact source" => CreateSourceRepository("source ", "from the exact source\n"),
+            "exact bundle" => CreateSourceRepository("bundle-source", "from the exact bundle\n"),
+            _ => ordinarySource,
+        };
+        IGitExecutorProvider executors = _serviceContainer.GetRequiredService<IGitExecutorProvider>();
+        GitModule source = new(executors, repository.EnsureTrailingPathSeparator());
+        string sourcePath = repository;
+        if (cloningBundle)
+        {
+            string bundlePath = Path.Combine(_workingDirectory, "source.bundle");
+            GitModule ordinary = literalBundle ? new GitModule(executors, ordinarySource) : source;
+            ordinary.GitExecutable.RunCommand(new GitArgumentBuilder("bundle")
+            {
+                "create", bundlePath.Quote(), "HEAD", "refs/heads/main",
+            }).Should().BeTrue();
+            sourcePath = bundlePath;
+            if (literalBundle)
+            {
+                sourcePath += " ";
+                source.GitExecutable.RunCommand(new GitArgumentBuilder("bundle")
+                {
+                    "create", sourcePath.Quote(), "HEAD", "refs/heads/main",
+                }).Should().BeTrue();
+            }
+        }
+
+        if (literalSource)
+        {
+            source.GitExecutable.RunCommand(new GitArgumentBuilder("branch") { "exact-only" }).Should().BeTrue();
+        }
+
+        if (applyingPatch)
+        {
+            File.WriteAllText(Path.Combine(repository, "readme.txt"), "mail patch content\n");
+            source.GitExecutable.RunCommand(new GitArgumentBuilder("commit") { "--quiet", "-am", "mail patch".Quote() }).Should().BeTrue();
+            string mail = Path.Combine(_workingDirectory, "mail.patch");
+            File.WriteAllText(mail, source.GitExecutable.GetOutput(new GitArgumentBuilder("format-patch") { "--stdout", "-1", "HEAD" }));
+            GitModule active = new(executors, _workingDirectory);
+            active.Init(bare: false, shared: false);
+            active.SetSetting("user.name", "Avalonia Test");
+            active.SetSetting("user.email", "avalonia@example.com");
+            File.WriteAllText(Path.Combine(_workingDirectory, "readme.txt"), "conflicting start\n");
+            active.GitExecutable.RunCommand(new GitArgumentBuilder("add") { "--", "readme.txt" }).Should().BeTrue();
+            active.GitExecutable.RunCommand(new GitArgumentBuilder("commit") { "--quiet", "-m", "active revision".Quote() }).Should().BeTrue();
+            ExecutionResult applied = active.GitExecutable.Execute(new GitArgumentBuilder("am") { "--", mail.Quote() }, throwOnErrorExit: false);
+            applied.ExitedSuccessfully.Should().BeFalse();
+            active.InTheMiddleOfPatch().Should().BeTrue();
+        }
+
+        ObjectId expectedCommit = source.GetCurrentCheckout();
+        (IGitUICommands commands, IGitModule activeRepository) = CreateCommands();
+        activeRepository.InTheMiddleOfPatch().Should().Be(applyingPatch);
+        GitModuleEventArgs? notified = null;
+        using FormClone form = new(commands, url: null, openedFromProtocolHandler: false, gitModuleChanged: (_, e) => notified = e)
+        {
+            ShowInTaskbar = false,
+        };
+        FormRemoteProcess? progress = null;
+        using IDisposable opened = Window.WindowOpenedEvent.AddClassHandler<FormRemoteProcess>((dialog, _) =>
+        {
+            if (ReferenceEquals(dialog.Owner, form))
+            {
+                progress = dialog;
+            }
+        });
+        bool deadlineExpired = false;
+        DispatcherTimer deadline = new() { Interval = TimeSpan.FromSeconds(20) };
+        deadline.Tick += (_, _) =>
+        {
+            deadline.Stop();
+            deadlineExpired = true;
+            progress?.Close();
+        };
+        try
+        {
+            form.Show();
+            string destination = Path.Combine(_workingDirectory, "destination");
+            Directory.CreateDirectory(destination);
+            form.FindControl<ComboBox>("_NO_TRANSLATE_From")!.Text = sourcePath;
+            form.FindControl<ComboBox>("_NO_TRANSLATE_To")!.Text = destination;
+            WorkflowViewTestSupport.CloneAccessor accessor = form.GetCloneTestAccessor();
+            accessor.LoadBranches();
+            await WaitUntilAsync(() => accessor.Branches.Items.OfType<string>().Contains(literalSource ? "exact-only" : "main"));
+            if (cloningBundle)
+            {
+                accessor.Branches.SelectedItem = "main";
+            }
+
+            form.FindControl<TextBox>("_NO_TRANSLATE_NewDirectory")!.Text = "checkout";
+            string checkout = Path.Combine(destination, "checkout").EnsureTrailingPathSeparator();
+            await WaitUntilAsync(() => form.FindControl<TextBlock>("Info")!.Text?.Contains(Path.TrimEndingDirectorySeparator(checkout), StringComparison.Ordinal) == true);
+            deadline.Start();
+            form.FindControl<Button>("Ok")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            deadline.Stop();
+            deadlineExpired.Should().BeFalse();
+
+            GitModule cloned = new(executors, checkout);
+            cloned.GetCurrentCheckout().Should().Be(expectedCommit);
+            if (literalBundle)
+            {
+                ExecutionResult origin = cloned.GitExecutable.Execute(new GitArgumentBuilder("config")
+                {
+                    "--null", "--local", "--get", "remote.origin.url",
+                });
+                origin.StandardOutput.Should().Be(sourcePath + "\0");
+            }
+
+            form.IsVisible.Should().BeFalse();
+            notified.Should().NotBeNull();
+            notified!.GitModule.WorkingDir.Should().Be(checkout);
+            activeRepository.InTheMiddleOfPatch().Should().Be(applyingPatch);
+            (await RepositoryHistoryManager.Locals.LoadRecentHistoryAsync()).Select(repository => repository.Path).Should().Equal(checkout);
+            (await RepositoryHistoryManager.Remotes.LoadRecentHistoryAsync()).Select(repository => repository.Path).Should().Equal(sourcePath);
+        }
+        finally
+        {
+            deadline.Stop();
+            progress?.Close();
+            form.Close();
+        }
+    }
+
+    private string CreateSourceRepository(string directoryName = "source", string contents = "hello\n")
+    {
+        string sourcePath = Path.Combine(_workingDirectory, directoryName);
         Directory.CreateDirectory(sourcePath);
-        GitModule module = new(_serviceContainer.GetRequiredService<IGitExecutorProvider>(), sourcePath);
+        GitModule module = new(_serviceContainer.GetRequiredService<IGitExecutorProvider>(), sourcePath.EnsureTrailingPathSeparator());
         module.GitExecutable.RunCommand(new GitArgumentBuilder("init") { "--quiet", "-b", "main" }).Should().BeTrue();
         module.SetSetting("user.name", "Avalonia Test");
         module.SetSetting("user.email", "avalonia@example.com");
-        File.WriteAllText(Path.Combine(sourcePath, "readme.txt"), "hello\n");
+        File.WriteAllText(Path.Combine(sourcePath, "readme.txt"), contents);
         module.GitExecutable.RunCommand(new GitArgumentBuilder("add") { "--", "readme.txt" }).Should().BeTrue();
         module.GitExecutable.RunCommand(new GitArgumentBuilder("commit") { "--quiet", "-m", "initial" }).Should().BeTrue();
         return sourcePath;

@@ -53,7 +53,7 @@ public sealed class ClipboardTests
         services.AddService<IUpdateCheckService>(Substitute.For<IUpdateCheckService>());
         string directory = Path.Combine(Path.GetTempPath(), $"GitExtensions.Avalonia.Clipboard-{Guid.NewGuid():N}");
         Directory.CreateDirectory(directory);
-        IClassicDesktopStyleApplicationLifetime desktop = (IClassicDesktopStyleApplicationLifetime)Avalonia.Application.Current!.ApplicationLifetime!;
+        IClassicDesktopStyleApplicationLifetime desktop = TestAppBuilder.DesktopLifetime;
         FieldInfo[] fields = typeof(GitExtensions.Shims.WinForms.ShimHost).GetFields(BindingFlags.Static | BindingFlags.NonPublic);
         object?[] previousServices = fields.Select(field => field.GetValue(null)).ToArray();
         Window? mainWindow = null;
@@ -61,6 +61,7 @@ public sealed class ClipboardTests
         try
         {
             ShimServices.Install(desktop);
+            GitExtensions.Shims.WinForms.ShimHost.OsShell = GitTestIsolation.DesktopShell;
             desktop.MainWindow.Should().BeNull();
             GitUICommands commands = new(services, new GitModule(services.GetRequiredService<IGitExecutorProvider>(), directory));
             commands.StartBrowseDialog(owner: null).Should().BeTrue();

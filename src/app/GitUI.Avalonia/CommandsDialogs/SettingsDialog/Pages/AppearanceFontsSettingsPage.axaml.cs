@@ -57,7 +57,7 @@ public partial class AppearanceFontsSettingsPage : SettingsPageWithHeader
             ?? throw new InvalidOperationException("The commit font was not loaded.");
         AppSettings.MonospaceFont = _monospaceFont
             ?? throw new InvalidOperationException("The monospace font was not loaded.");
-        AppSettings.ShowEolMarkerAsGlyph = ShowEolMarkerAsGlyph.IsChecked == true;
+        AppSettings.ShowEolMarkerAsGlyph.Value = ShowEolMarkerAsGlyph.IsChecked == true;
 
         base.PageToSettings();
     }
@@ -106,7 +106,7 @@ public partial class AppearanceFontsSettingsPage : SettingsPageWithHeader
     {
         fontDialog.Text = GetTitle();
         WinFormsShims.DialogResult result = fontDialog.ShowDialog(
-            TopLevel.GetTopLevel(this) as WinFormsShims.IWin32Window);
+            ApplicationForms.FindTopLevel(this) as WinFormsShims.IWin32Window);
         return result is WinFormsShims.DialogResult.OK or WinFormsShims.DialogResult.Yes;
     }
 

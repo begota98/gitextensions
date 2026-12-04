@@ -80,7 +80,10 @@ public partial class FormGitAttributes : GitModuleForm
     private void SaveClick(object sender, EventArgs e)
     {
         // Keep the native editor open after a failed write so its draft can be retried.
-        if (SaveFile())
+        bool saved = false;
+        RunFileOperation(() => saved = SaveFile());
+
+        if (saved)
         {
             Close();
         }
@@ -130,33 +133,36 @@ public partial class FormGitAttributes : GitModuleForm
     // Avalonia exposes WindowClosingEventArgs at the original FormClosing event boundary.
     private void FormGitAttributesClosing(object sender, WindowClosingEventArgs e)
     {
-        bool needToClose = false;
-
-        if (!IsFileUpToDate())
+        RunFileOperation(() =>
         {
-            switch (MessageBoxes.Show(this, _saveFileQuestion.Text, _saveFileQuestionCaption.Text, WinFormsShims.MessageBoxButtons.YesNoCancel, WinFormsShims.MessageBoxIcon.Question))
+            bool needToClose = false;
+
+            if (!IsFileUpToDate())
             {
-                case WinFormsShims.DialogResult.Yes:
-                    if (SaveFile())
-                    {
+                switch (MessageBoxes.Show(this, _saveFileQuestion.Text, _saveFileQuestionCaption.Text, WinFormsShims.MessageBoxButtons.YesNoCancel, WinFormsShims.MessageBoxIcon.Question))
+                {
+                    case WinFormsShims.DialogResult.Yes:
+                        if (SaveFile())
+                        {
+                            needToClose = true;
+                        }
+
+                        break;
+                    case WinFormsShims.DialogResult.No:
                         needToClose = true;
-                    }
-
-                    break;
-                case WinFormsShims.DialogResult.No:
-                    needToClose = true;
-                    break;
+                        break;
+                }
             }
-        }
-        else
-        {
-            needToClose = true;
-        }
+            else
+            {
+                needToClose = true;
+            }
 
-        if (!needToClose)
-        {
-            e.Cancel = true;
-        }
+            if (!needToClose)
+            {
+                e.Cancel = true;
+            }
+        }, e);
     }
 
     private void FormGitAttributesLoad(object sender, EventArgs e)

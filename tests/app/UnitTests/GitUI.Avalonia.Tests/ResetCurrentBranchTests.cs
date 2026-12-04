@@ -1,6 +1,7 @@
 using System.ComponentModel.Design;
 using System.Reflection;
 using Avalonia.Controls;
+using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Controls.Primitives;
 using Avalonia.Headless.NUnit;
 using Avalonia.Interactivity;
@@ -14,6 +15,7 @@ using GitExtensions.Extensibility.Translations;
 using GitExtUtils;
 using GitUI;
 using GitUI.CommandsDialogs;
+using GitUI.Compat;
 using GitUI.ConsoleEmulation;
 using GitUI.ConsoleEmulation.PlainText;
 using GitUI.HelperDialogs;
@@ -167,8 +169,8 @@ public sealed class ResetCurrentBranchTests
     public void FormResetCurrentBranch_should_only_report_success_and_update_submodules_after_a_successful_reset(bool hasLocalChanges)
     {
         using AppSettingsTestScope settings = new();
-        AppSettings.CloseProcessDialog = true;
-        AppSettings.UpdateSubmodulesOnCheckout = true;
+        AppSettings.CloseProcessDialog.Value = true;
+        AppSettings.UpdateSubmodulesOnCheckout.Value = true;
         (GitModule module, GitRevision target) = CreateRepositoryWithResetTarget(hasLocalChanges);
         ObjectId originalCheckout = module.GetCurrentCheckout();
         string filePath = Path.Combine(module.WorkingDir, "content.txt");
@@ -218,8 +220,8 @@ public sealed class ResetCurrentBranchTests
     public void FormResetCurrentBranch_should_require_acceptance_of_the_branch_it_will_reset(bool switchDuringConfirmation)
     {
         using AppSettingsTestScope settings = new();
-        AppSettings.CloseProcessDialog = true;
-        AppSettings.UpdateSubmodulesOnCheckout = false;
+        AppSettings.CloseProcessDialog.Value = true;
+        AppSettings.UpdateSubmodulesOnCheckout.Value = false;
         (GitModule module, GitRevision target) = CreateRepositoryWithResetTarget();
         ObjectId originalCheckout = module.GetCurrentCheckout();
         const string otherBranch = "other";
@@ -294,10 +296,187 @@ public sealed class ResetCurrentBranchTests
     [AvaloniaTest]
     [TestCase(false)]
     [TestCase(true)]
+    public void FormResetCurrentBranch_should_own_one_hard_reset_while_the_warning_is_open(bool close)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.CloseProcessDialog.Value = true;
+        AppSettings.UpdateSubmodulesOnCheckout.Value = false;
+        (GitModule module, GitRevision target) = CreateRepositoryWithResetTarget();
+        ObjectId original = module.GetCurrentCheckout();
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        commands.GetService(typeof(IConsoleEmulatorsRegistry)).Returns(PlainTextConsoleEmulatorsRegistry.Instance);
+        using FormResetCurrentBranch form = FormResetCurrentBranch.Create(commands, target, FormResetCurrentBranch.ResetType.Hard);
+        List<FormProcess> processes = [];
+        using IDisposable opened = Window.WindowOpenedEvent.AddClassHandler<Window>((window, _) =>
+        {
+            if (window is FormProcess process)
+            {
+                processes.Add(process);
+            }
+        });
+        using IDisposable closeResult = CloseResetResultWhenReady(() => processes.LastOrDefault());
+        form.Show();
+        FormResetCurrentBranchTestSupport.Accessor controls = form.GetTestAccessor();
+        int prompts = 0;
+        WinFormsShims.ShimHost.MessageBoxHost = new AvaloniaMessageBoxHost(Substitute.For<IClassicDesktopStyleApplicationLifetime>());
+        using IDisposable modal = DialogTestSupport.OnMessageBoxOpened(dialog =>
+        {
+            prompts++;
+            if (!close)
+            {
+                form.ClickControl(controls.Ok);
+            }
+
+            dialog.AnswerMessageBox(accept: true);
+            if (close)
+            {
+                form.Close();
+            }
+        });
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            form.ClickControl(controls.Ok);
+        }
+        finally
+        {
+            WinFormsShims.ShimHost.MessageBoxHost = _messageBoxes;
+        }
+
+        prompts.Should().Be(1);
+        processes.Should().HaveCount(close ? 0 : 1);
+        module.GetCurrentCheckout().Should().Be(close ? original : target.ObjectId);
+        File.ReadAllText(Path.Combine(module.WorkingDir, "content.txt")).Should().Be(close ? "dirty" : "before");
+        commands.RepoChangedNotifier.Received(close ? 0 : 1).Notify();
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void FormResetAnotherBranch_should_use_the_approved_checkout_after_the_process_opens(bool checkout)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.CloseProcessDialog.Value = true;
+        AppSettings.CheckoutOtherBranchAfterReset.Value = checkout;
+        (GitModule module, GitRevision target) = CreateRepositoryWithResetTarget();
+        ObjectId original = module.GetCurrentCheckout();
+        module.GitExecutable.RunCommand("branch approved").Should().BeTrue();
+        module.GitExecutable.RunCommand("branch other").Should().BeTrue();
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        commands.GetService(typeof(IConsoleEmulatorsRegistry)).Returns(PlainTextConsoleEmulatorsRegistry.Instance);
+        using FormResetAnotherBranch form = FormResetAnotherBranch.Create(commands, target);
+        form.Show();
+        ResetAnotherBranchTestSupport.Accessor controls = form.GetTestAccessor();
+        controls.Branches.Text = "approved";
+        controls.ForceReset.IsChecked = true;
+        List<FormProcess> processes = [];
+        using IDisposable opened = Window.WindowOpenedEvent.AddClassHandler<Window>((window, _) =>
+        {
+            if (window is not FormProcess process)
+            {
+                return;
+            }
+
+            processes.Add(process);
+            if (processes.Count == 1)
+            {
+                form.ClickControl(form.FindControl<CheckBox>("cbxCheckoutBranch")!);
+                form.ClickControl(controls.Ok);
+            }
+        });
+        using IDisposable closeResult = CloseResetResultWhenReady(() => processes.LastOrDefault());
+
+        Dispatcher.UIThread.RunJobs();
+        form.ClickControl(controls.Ok);
+
+        processes.Should().ContainSingle().Which.ErrorOccurred().Should().BeFalse();
+        form.FindControl<CheckBox>("cbxCheckoutBranch")!.IsChecked.Should().Be(checkout);
+        commands.Received(checkout ? 1 : 0).StartCheckoutBranch(form, "approved");
+        commands.DidNotReceive().StartCheckoutBranch(form, "other");
+        module.RevParse("refs/heads/approved").Should().Be(target.ObjectId);
+        module.RevParse("refs/heads/other").Should().Be(original);
+        module.GetCurrentCheckout().Should().Be(original);
+    }
+
+    [AvaloniaTest]
+    public async Task FormResetAnotherBranch_should_cancel_an_inflight_validation_when_closed()
+    {
+        GitRevision revision = new(ObjectId.Random());
+        IGitRef branch = Substitute.For<IGitRef>();
+        branch.IsHead.Returns(true);
+        branch.Name.Returns("feature");
+        branch.LocalName.Returns("feature");
+        branch.CompleteName.Returns("refs/heads/feature");
+        branch.ObjectId.Returns(ObjectId.Random());
+
+        IProcess process = Substitute.For<IProcess>();
+        process.StandardOutput.Returns(StreamReader.Null);
+        process.StandardError.Returns(string.Empty);
+        using ManualResetEventSlim executing = new();
+        using CancellationTokenSource releaseProcess = new();
+        CancellationToken activeValidation = default;
+        process.WaitForExitAsync(Arg.Any<CancellationToken>()).Returns(async call =>
+        {
+            activeValidation = call.Arg<CancellationToken>();
+            executing.Set();
+            using CancellationTokenSource completion = CancellationTokenSource.CreateLinkedTokenSource(
+                activeValidation, releaseProcess.Token);
+            try
+            {
+                await Task.Delay(Timeout.InfiniteTimeSpan, completion.Token);
+            }
+            catch (OperationCanceledException) when (releaseProcess.IsCancellationRequested)
+            {
+            }
+
+            return 0;
+        });
+
+        IExecutable executable = Substitute.For<IExecutable>();
+        executable.Start(Arg.Any<ArgumentString>(), Arg.Any<bool>(), Arg.Any<bool>(),
+            Arg.Any<bool>(), Arg.Any<System.Text.Encoding?>(), Arg.Any<bool>(), Arg.Any<bool>(), Arg.Any<CancellationToken>())
+            .Returns(process);
+        IGitModule module = Substitute.For<IGitModule>();
+        module.GitExecutable.Returns(executable);
+        module.GetSelectedBranch().Returns("main");
+        module.GetRefs(RefsFilter.Heads).Returns([branch]);
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        using FormResetAnotherBranch form = FormResetAnotherBranch.Create(commands, revision);
+        try
+        {
+            form.Show();
+            ResetAnotherBranchTestSupport.Accessor controls = form.GetTestAccessor();
+            controls.Branches.Text = "feature";
+            using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+            while (!executing.IsSet)
+            {
+                await Task.Delay(20, deadline.Token);
+            }
+
+            controls.Ok.IsEnabled.Should().BeFalse();
+            form.Close();
+
+            activeValidation.IsCancellationRequested.Should().BeTrue();
+            await ThreadHelper.JoinPendingOperationsAsync(deadline.Token).WaitAsync(deadline.Token);
+            controls.Ok.IsEnabled.Should().BeFalse();
+        }
+        finally
+        {
+            await releaseProcess.CancelAsync();
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
     public void FormResetAnotherBranch_should_keep_a_branch_that_moved_after_loading(bool refMoved)
     {
         using AppSettingsTestScope settings = new();
-        AppSettings.CloseProcessDialog = true;
+        AppSettings.CloseProcessDialog.Value = true;
         AppSettings.CheckoutOtherBranchAfterReset.Value = true;
         (GitModule module, GitRevision target) = CreateRepositoryWithResetTarget();
         const string branch = "kept";
@@ -365,7 +544,7 @@ public sealed class ResetCurrentBranchTests
     public void FormResetAnotherBranch_should_preserve_a_branch_checked_out_after_loading()
     {
         using AppSettingsTestScope settings = new();
-        AppSettings.CloseProcessDialog = true;
+        AppSettings.CloseProcessDialog.Value = true;
         AppSettings.CheckoutOtherBranchAfterReset.Value = true;
         (GitModule module, GitRevision target) = CreateRepositoryWithResetTarget(hasLocalChanges: false);
         const string branch = "checked-out";
