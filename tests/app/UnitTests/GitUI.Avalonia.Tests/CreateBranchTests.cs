@@ -1,4 +1,4 @@
-using System.ComponentModel.Design;
+﻿using System.ComponentModel.Design;
 using System.Globalization;
 using Avalonia;
 using Avalonia.Controls;
@@ -6,6 +6,7 @@ using Avalonia.Headless.NUnit;
 using Avalonia.Interactivity;
 using Avalonia.Media;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using CommonTestUtils;
 using GitCommands;
 using GitCommands.Git;
@@ -49,6 +50,51 @@ public sealed class CreateBranchTests
         Button pickCommit = picker.FindControl<Button>("buttonPickCommit")
             ?? throw new InvalidOperationException("Pick-commit button was not created.");
         pickCommit.IsVisible.Should().BeTrue();
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void FormCreateBranch_should_keep_the_native_disabled_checked_indicator(bool dark)
+    {
+        using FormCreateBranch form = new() { RequestedThemeVariant = dark ? Avalonia.Styling.ThemeVariant.Dark : Avalonia.Styling.ThemeVariant.Light };
+        form.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            CheckBox clear = form.FindControl<CheckBox>("chkClearOrphan")!;
+            clear.IsEnabled.Should().BeFalse();
+            clear.IsChecked.Should().BeTrue();
+            clear.Background.Should().BeAssignableTo<ISolidColorBrush>().Which.Color.Should().Be(Color.Parse(dark ? "#4A4A4A" : "#C3C3C3"));
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void FormCreateBranch_should_show_the_native_group_frames_in_dark_theme()
+    {
+        using FormCreateBranch form = new() { RequestedThemeVariant = Avalonia.Styling.ThemeVariant.Dark };
+        form.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            form.TryFindResource("GitExtensionsNativeGroupBoxBorderBrush", form.ActualThemeVariant, out object? expected).Should().BeTrue();
+            Control summary = form.FindControl<CommitSummaryUserControl>("commitSummaryUserControl1")!
+                .FindControl<Control>("groupBox1")!;
+            Control orphan = form.FindControl<Control>("grpOrphan")!;
+            foreach (Control group in new[] { summary, orphan })
+            {
+                Border frame = group.GetVisualDescendants().OfType<Border>().Single(border => border.Name == "PART_GroupBoxFrame");
+                frame.BorderBrush.Should().BeSameAs(expected);
+            }
+        }
+        finally
+        {
+            form.Close();
+        }
     }
 
     [AvaloniaTest]

@@ -7,6 +7,7 @@ using Avalonia.Headless.NUnit;
 using Avalonia.Input;
 using Avalonia.Threading;
 using GitCommands;
+using GitCommands.Config;
 using GitCommands.Git;
 using GitCommands.Settings;
 using GitCommands.UserRepositoryHistory;
@@ -71,6 +72,129 @@ public sealed class FormEditorTests
         WinFormsShims.ShimHost.MessageBoxHost = new StubMessageBoxHost { Result = WinFormsShims.DialogResult.OK };
         _serviceContainer.Dispose();
         TestDirectory.Delete(_workingDirectory);
+    }
+
+    [AvaloniaTest]
+    public async Task GitIgnore_keyboard_input_should_activate_the_patterns_link_and_save_the_reopened_rules()
+    {
+        using AppSettingsTestScope settings = new();
+        string path = Path.Combine(_workingDirectory, ".gitignore");
+        File.WriteAllText(path, "# original ignore");
+        WinFormsShims.IOsShell previous = WinFormsShims.ShimHost.OsShell;
+        WinFormsShims.IOsShell shell = Substitute.For<WinFormsShims.IOsShell>();
+        shell.TryLaunch(Arg.Any<string>(), WinFormsShims.OsShellLaunchKind.OpenUri).Returns(true);
+        WinFormsShims.ShimHost.OsShell = shell;
+        using InitializedTestForm owner = new();
+        owner.Show();
+        try
+        {
+            using (FormGitIgnore form = new(_commands, localExclude: false))
+            {
+                form.Show(owner);
+                DialogTestSupport.GitIgnoreAccessor controls = form.GetTestAccessor();
+                await WaitUntilAsync(() => controls.Save.IsEnabled);
+                HyperlinkButton generator = form.FindControl<HyperlinkButton>("lnkGitIgnoreGenerate")!;
+                HyperlinkButton patterns = form.FindControl<HyperlinkButton>("lnkGitIgnorePatterns")!;
+                generator.Focus().Should().BeTrue();
+                form.PressKey(Key.Tab, PhysicalKey.Tab, RawInputModifiers.Shift);
+                patterns.IsFocused.Should().BeTrue();
+                form.PressKey(Key.Enter, PhysicalKey.Enter);
+                shell.Received(1).TryLaunch("https://github.com/github/gitignore", WinFormsShims.OsShellLaunchKind.OpenUri);
+
+                form.ClickControl(controls.Editor.TextEditor.TextArea);
+                form.PressKey(Key.End, PhysicalKey.End, RawInputModifiers.Control);
+                form.PressKey(Key.Enter, PhysicalKey.Enter);
+                form.KeyTextInput("*.parity-test");
+                controls.Editor.GetText().Should().Contain("*.parity-test");
+
+                controls.Cancel.Focus().Should().BeTrue();
+                form.PressKey(Key.Tab, PhysicalKey.Tab, RawInputModifiers.Shift);
+                controls.Save.IsFocused.Should().BeTrue($"the footer focus should move from Cancel to Save. Current focus: {form.FocusManager?.GetFocusedElement()}");
+                form.PressKey(Key.Enter, PhysicalKey.Enter);
+                await WaitUntilAsync(() => !form.IsVisible);
+            }
+
+            File.ReadAllText(path).Should().Contain("# original ignore").And.Contain("*.parity-test");
+            _commands.Module.GitExecutable.RunCommand("check-ignore --quiet candidate.parity-test").Should().BeTrue();
+            using FormGitIgnore reopened = new(_commands, localExclude: false);
+            reopened.Show(owner);
+            try
+            {
+                DialogTestSupport.GitIgnoreAccessor controls = reopened.GetTestAccessor();
+                await WaitUntilAsync(() => controls.Editor.GetText().Contains("*.parity-test", StringComparison.Ordinal));
+                reopened.PressKey(Key.Escape, PhysicalKey.Escape);
+                await WaitUntilAsync(() => !reopened.IsVisible);
+            }
+            finally
+            {
+                reopened.Close();
+            }
+        }
+        finally
+        {
+            owner.Close();
+            WinFormsShims.ShimHost.OsShell = previous;
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase("utf-8", false)]
+    [TestCase("utf-8", true)]
+    [TestCase("utf-16", true)]
+    [TestCase("utf-16BE", true)]
+    public async Task Editor_input_should_save_and_reopen_the_original_bom_and_line_format(string format, bool bom)
+    {
+        Encoding encoding = format == "utf-8" ? new UTF8Encoding(bom) : Encoding.GetEncoding(format);
+        if (encoding.CodePage != Encoding.UTF8.CodePage)
+        {
+            _commands.Module.SetSetting(SettingKeyString.FilesEncoding, encoding.WebName);
+        }
+
+        _commands.Module.FilesEncoding.CodePage.Should().Be(encoding.CodePage);
+        string filePath = Path.Combine(_workingDirectory, "format-fixture.txt");
+        const string initial = "first line\r\nsecond line\r\n";
+        const string addition = "café";
+        File.WriteAllBytes(filePath, [.. encoding.GetPreamble(), .. encoding.GetBytes(initial)]);
+
+        using (FormEditor form = new(_commands, filePath, showWarning: false, lineNumber: 2))
+        {
+            form.Show();
+            try
+            {
+                WorkflowViewTestSupport.EditorAccessor controls = form.GetEditorTestAccessor();
+                await WaitUntilAsync(() => controls.FileViewer.GetText() == initial);
+                controls.FileViewer.CurrentFileLine.Should().Be(2);
+                form.UpdateLayout();
+                form.ClickControl(controls.FileViewer.TextEditor.TextArea);
+                form.PressKey(Key.End, PhysicalKey.End, RawInputModifiers.Control);
+                form.KeyTextInput(addition);
+                controls.HasChanges.Should().BeTrue();
+                form.PressKey(Key.S, PhysicalKey.S, RawInputModifiers.Control);
+                controls.HasChanges.Should().BeFalse();
+                File.ReadAllBytes(filePath).Should().Equal([.. encoding.GetPreamble(), .. encoding.GetBytes(initial + addition)]);
+                form.PressKey(Key.Escape, PhysicalKey.Escape);
+                form.IsVisible.Should().BeFalse();
+            }
+            finally
+            {
+                form.Close();
+            }
+        }
+
+        using FormEditor reopened = new(_commands, filePath, showWarning: false, lineNumber: 2);
+        reopened.Show();
+        try
+        {
+            WorkflowViewTestSupport.EditorAccessor controls = reopened.GetEditorTestAccessor();
+            await WaitUntilAsync(() => controls.FileViewer.GetText() == initial + addition);
+            controls.FileViewer.CurrentFileLine.Should().Be(2);
+            controls.FileViewer.FilePreamble.Should().Equal(encoding.GetPreamble());
+            controls.IsSaveEnabled.Should().BeFalse();
+        }
+        finally
+        {
+            reopened.Close();
+        }
     }
 
     [AvaloniaTest]

@@ -1,9 +1,12 @@
+using System.Diagnostics;
 using System.Reflection;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Controls.Primitives;
 using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
+using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.LogicalTree;
 using Avalonia.Media;
@@ -87,6 +90,21 @@ public sealed class DiffPatchDialogTests
 
         requests.Should().Be(1);
         directory.Text.Should().Be(change == "closed" ? previousPath : selectedPath);
+    }
+
+    [AvaloniaTest]
+    public void FormDiff_should_open_with_focus_in_the_file_list()
+    {
+        (IGitUICommands commands, _) = CreateCommands();
+        ObjectId head = ObjectId.Parse(new string('a', 40));
+        using FormDiff form = new(commands, head, head, "BASE", "Compare");
+        FileStatusList files = form.FindControl<FileStatusList>("DiffFiles")!;
+
+        form.Show();
+        Dispatcher.UIThread.RunJobs();
+        form.UpdateLayout();
+
+        files.Focused.Should().BeTrue();
     }
 
     [AvaloniaTest]
@@ -287,14 +305,17 @@ public sealed class DiffPatchDialogTests
             swap.Bounds.Y.Should().Be(21);
             options.Bounds.X.Should().Be(3, "the options panel keeps the original left margin");
             options.Bounds.Y.Should().Be(53);
-            options.Bounds.Width.Should().Be(413);
+            double optionsWidth = Math.Max(413, options.Children.Sum(option => option.DesiredSize.Width));
+            options.Bounds.Width.Should().BeApproximately(optionsWidth, 0.00001,
+                "the source options row grows to its measured children while keeping its minimum allocation");
             options.Bounds.Height.Should().Be(25);
             split.Bounds.X.Should().Be(3, "the split panel keeps the original left margin");
             split.Bounds.Y.Should().Be(115);
-            split.Bounds.Height.Should().Be(602);
+            split.Bounds.Bottom.Should().Be(form.ClientSize.Height - split.Margin.Bottom,
+                "the original split container docks to the remaining client area");
             split.Margin.Top.Should().Be(3, "the split panel records the original table-layout margin");
             files.Bounds.Width.Should().Be(345);
-            files.Bounds.Height.Should().Be(602);
+            files.Bounds.Height.Should().Be(split.Bounds.Height);
             files.TabIndex.Should().Be(0);
             form.FindControl<Button>("btnAnotherFirstBranch")!.TabIndex.Should().Be(7);
             form.FindControl<Button>("btnAnotherFirstCommit")!.TabIndex.Should().Be(10);
@@ -308,6 +329,35 @@ public sealed class DiffPatchDialogTests
         {
             form.Close();
         }
+    }
+
+    [AvaloniaTest]
+    public void Diff_options_should_grow_to_fit_their_runtime_captions()
+    {
+        using FormDiff form = new() { Width = 1400 };
+        CheckBox compare = form.FindControl<CheckBox>("ckCompareToMergeBase")!;
+        Button diffTool = form.FindControl<Button>("btnCompareDirectoriesWithDiffTool")!;
+        StackPanel options = form.FindControl<StackPanel>("diffOptionsPanel")!;
+        compare.Content = "Compare to merge _base (e2b0f629)";
+        compare.FontSize = 16;
+        diffTool.FontSize = 16;
+
+        form.Show();
+        form.SetRenderScaling(1.5);
+        form.UpdateLayout();
+
+        foreach (ContentControl option in new ContentControl[] { compare, diffTool })
+        {
+            AccessText caption = option.GetVisualDescendants().OfType<AccessText>().Single();
+            string text = ((string)option.Content!).Replace("_", string.Empty, StringComparison.Ordinal);
+            FormattedText expected = new(text, System.Globalization.CultureInfo.CurrentUICulture, caption.FlowDirection,
+                new Typeface(caption.FontFamily, caption.FontStyle, caption.FontWeight), caption.FontSize, foreground: null);
+            double captionX = caption.TranslatePoint(default, option)!.Value.X;
+            (option.Bounds.Width - captionX).Should().BeGreaterThanOrEqualTo(expected.Width,
+                "the source autosized option keeps its full caption in the control");
+        }
+
+        options.Bounds.Width.Should().BeGreaterThanOrEqualTo(diffTool.Bounds.Right);
     }
 
     [AvaloniaTest]
@@ -378,6 +428,8 @@ public sealed class DiffPatchDialogTests
             revisions.Bounds.Should().Be(new Avalonia.Rect(3, 37, 818, 456));
             branch.Bounds.Should().Be(new Avalonia.Rect(3, 499, 672, 30));
             create.Bounds.Should().Be(new Avalonia.Rect(681, 504, 140, 25));
+            browse.HorizontalContentAlignment.Should().Be(Avalonia.Layout.HorizontalAlignment.Center);
+            create.HorizontalContentAlignment.Should().Be(Avalonia.Layout.HorizontalAlignment.Center);
             Label selectedBranch = form.FindControl<Label>("SelectedBranch")!;
             Label currentBranch = form.FindControl<Label>("CurrentBranch")!;
             selectedBranch.Bounds.X.Should().Be(3);
@@ -585,6 +637,52 @@ public sealed class DiffPatchDialogTests
             release.Set();
             await ThreadHelper.JoinPendingOperationsAsync(deadline.Token);
             form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void FormDiff_should_keep_both_panes_docked_as_the_window_and_splitter_move()
+    {
+        using FormDiff form = new() { Width = 1400, Height = 900 };
+        Grid split = form.FindControl<Grid>("splitContainer1")!;
+        FileStatusList files = form.GetDiffTestAccessor().DiffFiles;
+        FileViewer diff = form.GetDiffTestAccessor().DiffText;
+        GridSplitter divider = split.Children.OfType<GridSplitter>().Single();
+        form.Show();
+        try
+        {
+            AssertDocked();
+            double wideList = files.Bounds.Width;
+            form.Width = 1000;
+            form.Height = 585;
+            AssertDocked();
+            files.Bounds.Width.Should().BeLessThan(wideList);
+            files.Bounds.Width.Should().BeApproximately((split.Bounds.Width - divider.Bounds.Width) * 345 / 1032, 1);
+
+            double narrowList = files.Bounds.Width;
+            Point start = divider.TranslatePoint(new Rect(divider.Bounds.Size).Center, form)!.Value;
+            Point end = start + new Vector(55, 0);
+            form.MouseMove(start);
+            form.MouseDown(start, MouseButton.Left);
+            form.MouseMove(end, Avalonia.Input.RawInputModifiers.LeftMouseButton);
+            form.MouseUp(end, MouseButton.Left);
+            AssertDocked();
+            files.Bounds.Width.Should().BeApproximately(narrowList + 55, 1);
+        }
+        finally
+        {
+            form.Close();
+        }
+
+        void AssertDocked()
+        {
+            Dispatcher.UIThread.RunJobs();
+            form.UpdateLayout();
+            Point top = split.TranslatePoint(default, form)!.Value;
+            (top.Y + split.Bounds.Height).Should().Be(form.ClientSize.Height - 3);
+            files.Bounds.Height.Should().Be(split.Bounds.Height);
+            diff.Bounds.Height.Should().Be(split.Bounds.Height);
+            (files.Bounds.Width + divider.Bounds.Width + diff.Bounds.Width).Should().Be(split.Bounds.Width);
         }
     }
 
@@ -976,6 +1074,120 @@ public sealed class DiffPatchDialogTests
         string expected = change == "closed" ? previousPath : selectedPath;
         accessor.OutputPath.Text.Should().Be(expected);
         AppSettings.LastFormatPatchDir.Value.Should().Be(expected);
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    public async Task Format_patch_input_should_export_the_selected_range_and_remember_its_folder_on_reopen()
+    {
+        using AppSettingsTestScope settings = new();
+        using GitModuleTestHelper repository = new(nameof(DiffPatchDialogTests));
+        GitModule module = repository.Module;
+        repository.CreateRepoFile("work.txt", "base\n");
+        module.GitExecutable.RunCommand("add -- work.txt").Should().BeTrue();
+        module.GitExecutable.RunCommand("commit --quiet -m base").Should().BeTrue();
+        repository.CreateRepoFile("work.txt", "first\n");
+        module.GitExecutable.RunCommand("commit --quiet -am first").Should().BeTrue();
+        ObjectId first = module.GetCurrentCheckout();
+        repository.CreateRepoFile("work.txt", "second\n");
+        module.GitExecutable.RunCommand("commit --quiet -am second").Should().BeTrue();
+        ObjectId second = module.GetCurrentCheckout();
+        string previous = Directory.CreateDirectory(Path.Combine(repository.TemporaryPath, "previous")).FullName;
+        string destination = Directory.CreateDirectory(Path.Combine(repository.TemporaryPath, "patch destination")).FullName;
+        AppSettings.LastFormatPatchDir.Value = previous;
+        (IGitUICommands commands, _) = CreateCommands();
+        commands.Module.Returns(module);
+
+        using (FormFormatPatch form = new(commands) { Width = 950, Height = 560 })
+        {
+            using IDisposable boxes = DialogTestSupport.UseNativeMessageBoxes();
+            int prompts = 0;
+            using IDisposable approval = DialogTestSupport.OnMessageBoxOpened(dialog =>
+            {
+                try
+                {
+                    prompts++;
+                    dialog.Owner.Should().BeSameAs(form);
+                    dialog.Title.Should().Be("Patch result");
+                    Button ok = dialog.GetVisualDescendants().OfType<Button>().Single(button => Equals(button.Content, "OK"));
+                    dialog.ClickControl(ok);
+                }
+                finally
+                {
+                    if (dialog.IsVisible)
+                    {
+                        dialog.Close();
+                    }
+                }
+            });
+            int requests = 0;
+            using IDisposable picker = DialogTestSupport.UseNativeFolderPicker(form, _ => ++requests == 1 ? null : destination);
+            form.Show();
+            try
+            {
+                DialogTestSupport.FormatPatchAccessor controls = form.GetTestAccessor();
+                ListBox grid = controls.RevisionGrid._gridView;
+                Stopwatch stopwatch = Stopwatch.StartNew();
+                while ((grid.ItemCount < 3 || grid.ContainerFromIndex(0) is null) && stopwatch.Elapsed < TimeSpan.FromSeconds(15))
+                {
+                    Dispatcher.UIThread.RunJobs();
+                    await Task.Delay(10);
+                }
+
+                grid.ItemCount.Should().BeGreaterThanOrEqualTo(3);
+                controls.OutputPath.Text.Should().Be(previous);
+                form.ClickControl(controls.OutputPath);
+                form.PressKey(Key.Tab, PhysicalKey.Tab);
+                controls.Browse.IsFocused.Should().BeTrue();
+                form.PressKey(Key.Enter, PhysicalKey.Enter);
+                controls.OutputPath.Text.Should().Be(previous);
+                form.ClickControl(controls.Browse);
+                controls.OutputPath.Text.Should().Be(destination);
+                requests.Should().Be(2);
+
+                GitRevision latest = grid.Items.OfType<GitRevision>().Single(revision => revision.ObjectId == second);
+                GitRevision prior = grid.Items.OfType<GitRevision>().Single(revision => revision.ObjectId == first);
+                form.ClickControl(grid.ContainerFromItem(latest)!);
+                Control row = grid.ContainerFromItem(prior)!;
+                Point hit = row.TranslatePoint(new Rect(row.Bounds.Size).Center, form)!.Value;
+                form.MouseDown(hit, MouseButton.Left, RawInputModifiers.Control);
+                form.MouseUp(hit, MouseButton.Left, RawInputModifiers.Control);
+                controls.RevisionGrid.GetSelectedRevisions().Select(revision => revision.ObjectId).Should().BeEquivalentTo(new[] { first, second });
+                for (int step = 0; step < 12 && !controls.FormatPatch.IsFocused; step++)
+                {
+                    form.PressKey(Key.Tab, PhysicalKey.Tab);
+                }
+
+                controls.FormatPatch.IsFocused.Should().BeTrue();
+                form.PressKey(Key.Enter, PhysicalKey.Enter);
+                prompts.Should().Be(1);
+                form.IsVisible.Should().BeFalse();
+            }
+            finally
+            {
+                form.Close();
+            }
+        }
+
+        string[] patches = Directory.GetFiles(destination, "*.patch").Order(StringComparer.Ordinal).ToArray();
+        patches.Select(Path.GetFileName).Should().Equal("0001-first.patch", "0002-second.patch");
+        File.ReadAllText(patches[0]).Should().StartWith($"From {first} ").And.Contain("+first");
+        File.ReadAllText(patches[1]).Should().StartWith($"From {second} ").And.Contain("+second");
+        using FormFormatPatch reopened = new(commands);
+        reopened.Show();
+        try
+        {
+            reopened.GetTestAccessor().OutputPath.Text.Should().Be(destination);
+            reopened.PressKey(Key.Escape, PhysicalKey.Escape);
+            reopened.IsVisible.Should().BeFalse();
+        }
+        finally
+        {
+            reopened.Close();
+        }
+
+        Directory.GetFiles(destination, "*.patch").Should().BeEquivalentTo(patches);
+        module.GetCurrentCheckout().Should().Be(second);
     }
 
     [AvaloniaTest]

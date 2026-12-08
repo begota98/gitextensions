@@ -3,6 +3,7 @@ using Avalonia.Controls;
 using Avalonia.Media;
 using Avalonia.Styling;
 using GitExtUtils.GitUI.Theming;
+using GitUI.Theming;
 using DrawingColor = System.Drawing.Color;
 using MediaColor = Avalonia.Media.Color;
 
@@ -103,7 +104,9 @@ internal static class AvaloniaThemeResources
 
     public static void Apply(Application application, ThemeSettings settings)
     {
-        ColorHelper.ThemeSettings = settings;
+        // WinForms applies its color mode before ColorHelper resolves the system color pairs.
+        ThemeSettings adaptationSettings = CreatePortableAdaptationSettings(settings);
+        ColorHelper.ThemeSettings = adaptationSettings;
         bool isDark = settings.Theme.SystemColorMode == GitExtensions.Shims.WinForms.SystemColorMode.Dark;
         ResourceDictionary resources = GetThemeResources(application, isDark ? ThemeVariant.Dark : ThemeVariant.Light);
 
@@ -168,7 +171,7 @@ internal static class AvaloniaThemeResources
             ? DrawingColor.FromArgb(59, 59, 59)
             : DrawingColor.FromArgb(229, 229, 229);
         DrawingColor nativeTabSelectedBackground = isDark ? control : window;
-        DrawingColor nativeTabPageBackground = isDark ? control : DrawingColor.Transparent;
+        DrawingColor nativeTabPageBackground = isDark ? control : DrawingColor.FromArgb(246, 246, 246);
         DrawingColor highlight = ResolveSystemColor(settings, KnownColor.Highlight);
         DrawingColor highlightText = ResolveSystemColor(settings, KnownColor.HighlightText);
         DrawingColor dataGridViewSelectionBackground = highlight;
@@ -185,7 +188,6 @@ internal static class AvaloniaThemeResources
             ((separatorShadow.R * 70) + (separatorWindow.R * 30) + 50) / 100,
             ((separatorShadow.G * 70) + (separatorWindow.G * 30) + 50) / 100,
             ((separatorShadow.B * 70) + (separatorWindow.B * 30) + 50) / 100);
-        ThemeSettings adaptationSettings = CreatePortableAdaptationSettings(settings);
 
         // OtherColors uses AdaptBackColor for these invariant values. The resolved results
         // are published explicitly because Avalonia resources are produced per theme rather
@@ -267,6 +269,7 @@ internal static class AvaloniaThemeResources
         SetBrush(resources, "ThemeBorderLowBrush", sectionBorder);
         SetBrush(resources, "GitExtensionsPanelBackgroundBrush", panel);
         SetBrush(resources, "GitExtensionsWindowTextBrush", windowText);
+        SetBrush(resources, "GitExtensionsHotkeyAssignedForegroundBrush", DrawingColor.Red.AdaptForeColor(window));
         SetBrush(resources, "GitExtensionsWindowBackgroundBrush", window);
         SetBrush(resources, "GitExtensionsCommitEditorBackgroundBrush", commitEditorBackground);
         SetBrush(resources, "GitExtensionsTextInputBackgroundBrush", textInputBackground);
@@ -281,6 +284,7 @@ internal static class AvaloniaThemeResources
         SetBrush(resources, "GitExtensionsNativeTreeSearchForegroundBrush", ResolveNativeSystemColor(isDark, KnownColor.InfoText));
         SetBrush(resources, "GitExtensionsNativeTreeDefaultBackgroundBrush", ResolveNativeSystemColor(isDark, KnownColor.Window));
         SetBrush(resources, "GitExtensionsNativeDisabledGutterBackgroundBrush", ResolveNativeSystemColor(isDark, KnownColor.InactiveBorder));
+        SetBrush(resources, "GitExtensionsNativeDisabledEditBackgroundBrush", ResolveNativeSystemColor(isDark, isDark ? KnownColor.ControlLight : KnownColor.Control));
         SetBrush(resources, "GitExtensionsNativeGrayTextBrush", ResolveNativeSystemColor(isDark, KnownColor.GrayText));
         SetBrush(resources, "GitExtensionsNativeDiscussionSurfaceBrush", ResolveNativeSystemColor(isDark, KnownColor.Control));
         SetBrush(resources, "GitExtensionsNativeDiscussionTextBrush", ResolveNativeSystemColor(isDark, KnownColor.ControlText));
@@ -307,6 +311,14 @@ internal static class AvaloniaThemeResources
         SetBrush(resources, "GitExtensionsNativeFlatButtonDisabledBorderBrush", isDark ? nativeButtonDisabledBorder : DrawingColor.Transparent);
         SetBrush(resources, "GitExtensionsNativeFlatButtonFocusBrush", isDark ? DrawingColor.Black : ResolveSystemColor(settings, KnownColor.ControlDark));
         SetBrush(resources, "GitExtensionsNativeTabBorderBrush", nativeTabBorder);
+
+        // The Win32 tab overflow arrows are themed by the system up/down control.
+        // Browse's dark stylesheet changes the tab strip without recoloring that control.
+        SetBrush(application.Resources, "GitExtensionsNativeTabArrowBackgroundBrush", ResolveNativeSystemColor(false, KnownColor.Window));
+        SetBrush(application.Resources, "GitExtensionsNativeTabArrowBorderBrush", ResolveNativeSystemColor(false, KnownColor.ControlDark));
+        SetBrush(application.Resources, "GitExtensionsNativeTabArrowBrush", ResolveNativeSystemColor(false, KnownColor.ControlText));
+        SetBrush(application.Resources, "GitExtensionsNativeTabArrowDisabledBrush", ResolveNativeSystemColor(false, KnownColor.GrayText));
+        SetBrush(application.Resources, "GitExtensionsNativeTabArrowActiveBrush", ResolveNativeSystemColor(false, KnownColor.ControlLight));
         SetBrush(resources, "GitExtensionsNativeTabSelectedBackgroundBrush", nativeTabSelectedBackground);
         SetBrush(resources, "GitExtensionsNativeTabUnselectedBackgroundBrush", control);
         SetBrush(resources, "GitExtensionsNativeTabPageBackgroundBrush", nativeTabPageBackground);
@@ -320,6 +332,9 @@ internal static class AvaloniaThemeResources
         SetBrush(resources, "GitExtensionsMenuBackgroundBrush", menu);
         SetBrush(resources, "GitExtensionsMenuForegroundBrush", menuText);
         SetBrush(resources, "GitExtensionsDisabledForegroundBrush", grayText);
+        SetBrush(resources, "GitExtensionsNativeToggleSelectedBrush", isDark ? DrawingColor.FromArgb(96, 205, 255) : DrawingColor.FromArgb(0, 95, 184));
+        SetBrush(resources, "GitExtensionsNativeToggleDisabledFillBrush", isDark ? ResolveNativeSystemColor(isDark, KnownColor.ControlDark) : DrawingColor.FromArgb(195, 195, 195));
+        SetBrush(resources, "GitExtensionsNativeToggleDisabledGlyphBrush", isDark ? ResolveNativeSystemColor(isDark, KnownColor.GrayText) : DrawingColor.White);
         SetBrush(resources, "GitExtensionsHighlightBackgroundBrush", highlight);
         SetBrush(resources, "GitExtensionsHighlightForegroundBrush", highlightText);
         SetBrush(resources, "GitExtensionsDataGridViewSelectionBackgroundBrush", dataGridViewSelectionBackground);
@@ -446,21 +461,21 @@ internal static class AvaloniaThemeResources
         SetBrush(resources, "GitExtensionsResetMixedBackgroundBrush", resetMixed);
         SetBrush(resources, "GitExtensionsResetHardBackgroundBrush", resetHard);
         SetBrush(resources, "GitExtensionsInvalidSettingBackgroundBrush", resetHard);
-        SetBrush(resources, "GitExtensionsInvalidSettingForegroundBrush", resetHard.GetTextColor());
+        SetBrush(resources, "GitExtensionsInvalidSettingForegroundBrush", ResolveThemeTextColor(resetHard));
         SetBrush(resources, "GitExtensionsSettingReadOnlyBackgroundBrush", isDark ? textInputBackground : control);
-        SetBrush(resources, "GitExtensionsResetSoftForegroundBrush", resetSoft.GetTextColor());
-        SetBrush(resources, "GitExtensionsResetMixedForegroundBrush", resetMixed.GetTextColor());
-        SetBrush(resources, "GitExtensionsResetHardForegroundBrush", resetHard.GetTextColor());
+        SetBrush(resources, "GitExtensionsResetSoftForegroundBrush", ResolveThemeTextColor(resetSoft));
+        SetBrush(resources, "GitExtensionsResetMixedForegroundBrush", ResolveThemeTextColor(resetMixed));
+        SetBrush(resources, "GitExtensionsResetHardForegroundBrush", ResolveThemeTextColor(resetHard));
         SetBrush(resources, "GitExtensionsWarningPanelBackgroundBrush", warningPanel);
-        SetBrush(resources, "GitExtensionsWarningPanelForegroundBrush", warningPanel.GetTextColor());
+        SetBrush(resources, "GitExtensionsWarningPanelForegroundBrush", ResolveThemeTextColor(warningPanel));
         SetBrush(resources, "GitExtensionsInteractiveActionBackgroundBrush", interactiveAction);
-        SetBrush(resources, "GitExtensionsInteractiveActionForegroundBrush", interactiveAction.GetTextColor());
+        SetBrush(resources, "GitExtensionsInteractiveActionForegroundBrush", ResolveThemeTextColor(interactiveAction));
         SetBrush(resources, "GitExtensionsInteractiveConflictBackgroundBrush", interactiveConflict);
-        SetBrush(resources, "GitExtensionsInteractiveConflictForegroundBrush", interactiveConflict.GetTextColor());
+        SetBrush(resources, "GitExtensionsInteractiveConflictForegroundBrush", ResolveThemeTextColor(interactiveConflict));
         SetBrush(resources, "GitExtensionsCommitSummaryTagsBackgroundBrush", commitSummaryTags);
-        SetBrush(resources, "GitExtensionsCommitSummaryTagsForegroundBrush", commitSummaryTags.GetTextColor());
+        SetBrush(resources, "GitExtensionsCommitSummaryTagsForegroundBrush", ResolveThemeTextColor(commitSummaryTags));
         SetBrush(resources, "GitExtensionsCommitSummaryBranchesBackgroundBrush", commitSummaryBranches);
-        SetBrush(resources, "GitExtensionsCommitSummaryBranchesForegroundBrush", commitSummaryBranches.GetTextColor());
+        SetBrush(resources, "GitExtensionsCommitSummaryBranchesForegroundBrush", ResolveThemeTextColor(commitSummaryBranches));
         SetBrush(resources, "GitExtensionsDiffEditorBackgroundBrush", editor);
         SetBrush(resources, "GitExtensionsDiffTextBrush", windowText);
 
@@ -492,7 +507,12 @@ internal static class AvaloniaThemeResources
         {
             SetBrush(resources, $"GitExtensionsBlameAge{index}Brush", blameAges[index]);
         }
+
+        DrawingColor ResolveThemeTextColor(DrawingColor background) => windowText.AdaptForeColor(background);
     }
+
+    internal static DrawingColor ResolveTextColor(DrawingColor background)
+        => ResolveSystemColor(ThemeModule.Settings, KnownColor.WindowText).AdaptForeColor(background);
 
     private static ResourceDictionary GetThemeResources(Application application, ThemeVariant variant)
     {
@@ -691,10 +711,10 @@ internal static class AvaloniaThemeResources
             _ => DrawingColor.FromArgb(0xFF, 0xC8, 0xC8),
         };
 
-    private static void SetBrush(ResourceDictionary resources, string key, DrawingColor color)
+    private static void SetBrush(IResourceDictionary resources, string key, DrawingColor color)
         => SetBrush(resources, key, ToMediaColor(color));
 
-    private static void SetBrush(ResourceDictionary resources, string key, MediaColor color)
+    private static void SetBrush(IResourceDictionary resources, string key, MediaColor color)
         => resources[key] = new SolidColorBrush(color);
 
     internal static MediaColor ToMediaColor(DrawingColor color)

@@ -21,16 +21,16 @@
         TabIndex="0">
     <Grid x:Name="splitContainer1"
           Grid.Row="1"
-          Height="602"
           Margin="3"
           Background="{StaticResource GitExtensionsTransparentBrush}"
-          VerticalAlignment="Top"
-          ColumnDefinitions="345,6,*"
+          ColumnDefinitions="345*,4,687*"
           TabIndex="1">
       <gitui:FileStatusList x:Name="DiffFiles"
                             Background="{StaticResource GitExtensionsTransparentBrush}"
                             TabIndex="0" />
       <GridSplitter Grid.Column="1"
+                    Width="4"
+                    MinWidth="4"
                     ResizeDirection="Columns" />
       <editor:FileViewer x:Name="DiffText"
                          Grid.Column="2"
@@ -57,10 +57,11 @@
                Source="{x:Static properties:Images.Renamed}" />
       </Button>
 
+      <!-- The source options row and both controls grow with their complete captions. -->
       <StackPanel x:Name="diffOptionsPanel"
                   Grid.Row="1"
                   Grid.Column="0"
-                  Width="413"
+                  MinWidth="413"
                   Height="25"
                   Margin="3"
                   HorizontalAlignment="Left"
@@ -71,12 +72,12 @@
         <CheckBox x:Name="ckCompareToMergeBase"
                   compat:TranslationCompat.TranslateText="False"
                   Margin="3"
-                  Width="213"
+                  MinWidth="213"
                   TabIndex="9"
                   VerticalAlignment="Center"
                   Content="Compare to merge _base" />
         <Button x:Name="btnCompareDirectoriesWithDiffTool"
-                Width="194"
+                MinWidth="194"
                 Height="25"
                 Padding="0"
                 TabIndex="10"
@@ -84,7 +85,7 @@
       </StackPanel>
 
       <GroupBox x:Name="firstCommitGroup"
-                Classes="gitextensions-group-box"
+                Classes="gitextensions-native-group-box"
                 Grid.Column="0"
                 Height="50"
                 Padding="0"
@@ -129,7 +130,7 @@
       </GroupBox>
 
       <GroupBox x:Name="secondCommitGroup"
-                Classes="gitextensions-group-box"
+                Classes="gitextensions-native-group-box"
                 Grid.Column="2"
                 Height="50"
                 Padding="0"

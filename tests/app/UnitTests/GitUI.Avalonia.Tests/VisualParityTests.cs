@@ -438,7 +438,9 @@ public sealed class VisualParityTests
                 ItemsPresenter headerItems = form.CommitInfoTabControl.GetVisualDescendants()
                     .OfType<ItemsPresenter>()
                     .Single(presenter => presenter.Name == "PART_ItemsPresenter");
-                GetColor(((Border)headerItems.Parent!).Background).Should().Be(header);
+                NativeTabStrip headerStrip = headerItems.GetVisualAncestors().OfType<NativeTabStrip>().Single();
+                Border headerBackground = headerStrip.GetVisualAncestors().OfType<Border>().First();
+                GetColor(headerBackground.Background).Should().Be(header);
                 ContentPresenter contentHost = form.CommitInfoTabControl.GetVisualDescendants()
                     .OfType<ContentPresenter>()
                     .Single(presenter => presenter.Name == "PART_SelectedContentHost");
@@ -496,6 +498,14 @@ public sealed class VisualParityTests
                         ContentPresenter headerContent = sibling.GetVisualDescendants()
                             .OfType<ContentPresenter>()
                             .Single(presenter => presenter.Name == "PART_ContentPresenter");
+                        Visual[] headerVisuals = sibling.GetVisualDescendants().ToArray();
+                        Image icon = headerVisuals.OfType<Image>().Should().ContainSingle().Subject;
+                        icon.Source.Should().BeSameAs(sibling.Icon);
+                        icon.Bounds.Size.Should().Be(new Size(16, 16));
+                        TextBlock caption = headerVisuals.OfType<TextBlock>().Should().ContainSingle().Subject;
+                        caption.Text.Should().Be((string?)sibling.Header);
+                        icon.TranslatePoint(new Point(icon.Bounds.Width, 0), sibling)!.Value.X
+                            .Should().BeLessThan(caption.TranslatePoint(default, sibling)!.Value.X);
                         headerPositions[sibling].Add((
                             ReferenceEquals(sibling, page),
                             headerContent.TranslatePoint(default, form.CommitInfoTabControl)!.Value));
@@ -819,7 +829,7 @@ public sealed class VisualParityTests
                 .OfType<TextBlock>()
                 .Single(textBlock => textBlock.Name == "PART_InputGestureText");
             inputGesture.Text.Should().Be("Ctrl+Shift+B, Alt+LButton");
-            inputGesture.Margin.Should().Be(new Thickness(7, 0, 0, 0));
+            inputGesture.Margin.Should().Be(new Thickness(7, 0, 10, 0));
         }
         finally
         {
@@ -1820,11 +1830,11 @@ public sealed class VisualParityTests
         iconOffset.Y.Should().Be(0);
         TranslateTransform headerOffset = headerPresenter.RenderTransform
             .Should().BeOfType<TranslateTransform>().Subject;
-        headerOffset.X.Should().Be(9);
+        (headerPresenter.Margin.Left + headerOffset.X).Should().Be(9);
         headerOffset.Y.Should().Be(-1);
         TranslateTransform gestureOffset = inputGestureText.RenderTransform
             .Should().BeOfType<TranslateTransform>().Subject;
-        gestureOffset.X.Should().Be(-10);
+        (gestureOffset.X - inputGestureText.Margin.Right).Should().Be(-10);
         gestureOffset.Y.Should().Be(-1);
         NativeToolStripMenuArrow arrow = chevron.Should().BeOfType<NativeToolStripMenuArrow>().Subject;
         arrow.RenderTransform.Should().BeNull();

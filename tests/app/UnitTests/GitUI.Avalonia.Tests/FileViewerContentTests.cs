@@ -8,6 +8,7 @@ using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
 using Avalonia.Input;
+using Avalonia.Input.Platform;
 using Avalonia.Interactivity;
 using Avalonia.LogicalTree;
 using Avalonia.Media;
@@ -17,6 +18,7 @@ using Avalonia.Threading;
 using Avalonia.VisualTree;
 using AvaloniaEdit;
 using AvaloniaEdit.Document;
+using AvaloniaEdit.Folding;
 using AvaloniaEdit.Rendering;
 using CommonTestUtils;
 using GitCommands;
@@ -305,10 +307,7 @@ public sealed class FileViewerContentTests
             ScrollViewer scrollViewer = textView.FindAncestorOfType<ScrollViewer>()!;
             if (longPatch)
             {
-                double viewport = scrollViewer.Viewport.Height;
-                double lineHeight = textView.DefaultLineHeight;
-                int extraLines = (1 + (int)(viewport / lineHeight)) * 2 / 3;
-                double expectedOffset = textView.DocumentHeight + (extraLines * lineHeight) - viewport - 300;
+                double expectedOffset = scrollViewer.ScrollBarMaximum.Y - 300;
                 expectedOffset.Should().BePositive();
                 scrollViewer.Offset.Y.Should().BeApproximately(expectedOffset, 1);
                 textView.VisualLines.Should().Contain(line => line.FirstDocumentLine.LineNumber == textView.Document.LineCount - 1);
@@ -636,6 +635,146 @@ public sealed class FileViewerContentTests
     }
 
     [AvaloniaTest]
+    [TestCase("enter")]
+    [TestCase("ok")]
+    [TestCase("escape")]
+    [TestCase("cancel")]
+    public async Task Go_to_line_input_should_move_only_on_confirmation_and_reopen_at_the_effective_line(string route)
+    {
+        using FileViewer viewer = CreateViewer();
+        using InitializedTestForm owner = new() { Width = 560, Height = 320, Content = viewer };
+        owner.Show();
+        try
+        {
+            await viewer.ViewTextAsync("lines.txt", "first\nsecond\nthird\nfourth");
+            bool confirm = route is "enter" or "ok";
+            int opening = 0;
+            Exception? failure = null;
+            using IDisposable observer = Window.WindowOpenedEvent.AddClassHandler<FormGoToLine>((dialog, _) =>
+                Dispatcher.UIThread.Post(() =>
+                {
+                    try
+                    {
+                        dialog.Owner.Should().BeSameAs(owner);
+                        NumericUpDown number = dialog.FindControl<NumericUpDown>("_NO_TRANSLATE_LineNumberUpDown")!;
+                        Button accept = dialog.FindControl<Button>("okBtn")!;
+                        TextBox editor = number.GetVisualDescendants().OfType<TextBox>().Single();
+                        Button cancel = dialog.FindControl<Button>("cancelBtn")!;
+                        accept.IsDefault.Should().BeTrue();
+                        number.Value.Should().Be(1, "the original chooser starts at line one each time");
+                        if (opening++ == 0)
+                        {
+                            number.IsKeyboardFocusWithin.Should().BeTrue();
+                            editor.SelectedText.Should().Be("1");
+                            dialog.KeyTextInput("3");
+                            dialog.PressKey(Key.Tab, PhysicalKey.Tab);
+                            cancel.IsFocused.Should().BeTrue("focus after the number was {0}", (dialog.FocusManager?.GetFocusedElement() as Control)?.Name);
+                            dialog.PressKey(Key.Tab, PhysicalKey.Tab);
+                            accept.IsFocused.Should().BeTrue();
+                            dialog.ClickControl(editor);
+                            if (route is "ok" or "cancel")
+                            {
+                                dialog.ClickControl(confirm ? accept : cancel);
+                            }
+                            else
+                            {
+                                dialog.PressKey(confirm ? Key.Enter : Key.Escape, confirm ? PhysicalKey.Enter : PhysicalKey.Escape);
+                            }
+                        }
+                        else
+                        {
+                            dialog.PressKey(Key.Escape, PhysicalKey.Escape);
+                        }
+
+                        dialog.IsVisible.Should().BeFalse();
+                    }
+                    catch (Exception ex)
+                    {
+                        failure = ex;
+                        dialog.Close();
+                    }
+                }));
+            viewer.TextEditor.TextArea.Focus().Should().BeTrue();
+            owner.PressKey(Key.G, PhysicalKey.G, RawInputModifiers.Control);
+            failure.Should().BeNull();
+            viewer.CurrentFileLine.Should().Be(confirm ? 3 : 1);
+            viewer.TextEditor.TextArea.IsKeyboardFocusWithin.Should().BeTrue();
+            owner.PressKey(Key.G, PhysicalKey.G, RawInputModifiers.Control);
+            failure.Should().BeNull();
+            opening.Should().Be(2);
+            viewer.CurrentFileLine.Should().Be(confirm ? 3 : 1);
+        }
+        finally
+        {
+            owner.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task File_viewer_input_should_copy_selected_text_scroll_and_reset_for_a_different_document()
+    {
+        string first = Path.Combine(_workingDirectory, "many-lines.txt");
+        string second = Path.Combine(_workingDirectory, "short-file.txt");
+        const string lastLine = "final chosen line";
+        File.WriteAllText(first, string.Join('\n', Enumerable.Range(1, 80).Select(line => $"line {line}")) + "\n" + lastLine);
+        File.WriteAllText(second, "other file");
+        using FileViewer viewer = CreateViewer();
+        using InitializedTestForm owner = new() { Width = 565, Height = 320, Content = viewer };
+        using IDisposable clipboard = DialogTestSupport.UseNativeClipboard(owner);
+        owner.Show();
+        try
+        {
+            await viewer.ViewFileAsync(first);
+            owner.UpdateLayout();
+            owner.ClickControl(viewer.TextEditor.TextArea);
+            owner.PressKey(Key.End, PhysicalKey.End, RawInputModifiers.Control);
+            owner.PressKey(Key.Home, PhysicalKey.Home, RawInputModifiers.Shift);
+            viewer.TextEditor.SelectedText.Should().Be(lastLine);
+            owner.PressKey(Key.C, PhysicalKey.C, RawInputModifiers.Control);
+            (await owner.Clipboard!.TryGetTextAsync()).Should().Be(lastLine);
+
+            owner.PressKey(Key.Apps, PhysicalKey.ContextMenu);
+            MenuItem copy = viewer.FindControl<MenuItem>("copyToolStripMenuItem")!;
+            TopLevel popup = TopLevel.GetTopLevel(copy)!;
+            Point menuHit = copy.TranslatePoint(new Rect(copy.Bounds.Size).Center, popup)!.Value;
+            popup.MouseDown(menuHit, MouseButton.Left);
+            popup.MouseUp(menuHit, MouseButton.Left);
+            (await owner.Clipboard!.TryGetTextAsync()).Should().Be(lastLine);
+
+            TextView text = viewer.TextEditor.TextArea.TextView;
+            owner.PressKey(Key.Home, PhysicalKey.Home);
+            viewer.TextEditor.SelectedText.Should().BeEmpty();
+            Point start = AtColumn(1);
+            Point stop = AtColumn(6);
+            owner.MouseMove(start);
+            owner.MouseDown(start, MouseButton.Left);
+            owner.MouseMove(stop, RawInputModifiers.LeftMouseButton);
+            owner.MouseUp(stop, MouseButton.Left);
+            viewer.TextEditor.SelectedText.Should().Be("final");
+            double offset = text.ScrollOffset.Y;
+            offset.Should().BeGreaterThan(0);
+            Point wheel = text.TranslatePoint(new Rect(text.Bounds.Size).Center, owner)!.Value;
+            owner.MouseWheel(wheel, new Vector(0, 2));
+            Dispatcher.UIThread.RunJobs();
+            text.ScrollOffset.Y.Should().BeLessThan(offset);
+            await viewer.ViewFileAsync(second);
+            viewer.GetText().Should().Be("other file");
+            viewer.CurrentFileLine.Should().Be(1);
+            viewer.TextEditor.SelectedText.Should().BeEmpty();
+
+            Point AtColumn(int column)
+            {
+                Point document = text.GetVisualPosition(new TextViewPosition(81, column), VisualYPosition.LineMiddle);
+                return text.TranslatePoint(document - text.ScrollOffset, owner)!.Value;
+            }
+        }
+        finally
+        {
+            owner.Close();
+        }
+    }
+
+    [AvaloniaTest]
     [TestCase(true, true)]
     [TestCase(false, true)]
     [TestCase(true, false)]
@@ -828,6 +967,61 @@ public sealed class FileViewerContentTests
         finally
         {
             owner.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Diff_option_shortcuts_should_reload_the_same_context_and_whitespace_preferences(bool rememberContext)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.DiffDisplayAppearance.Value = DiffDisplayAppearance.Patch;
+        AppSettings.ShowEntireFile.Value = false;
+        AppSettings.RememberShowEntireFilePreference.Value = true;
+        AppSettings.IgnoreWhitespaceKind.Value = IgnoreWhitespaceKind.None;
+        AppSettings.RememberIgnoreWhiteSpacePreference.Value = true;
+        AppSettings.RememberNumberOfContextLines.Value = rememberContext;
+        AppSettings.NumberOfContextLines = 3;
+        const string patch = "diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1 +1 @@\n-old\n+new\n";
+        string arguments;
+        using (FileViewer viewer = CreateViewer())
+        using (InitializedTestForm owner = new() { Width = 590, Height = 320, Content = viewer })
+        {
+            owner.Show();
+            try
+            {
+                viewer.ViewPatch(patch);
+                viewer.TextEditor.TextArea.Focus().Should().BeTrue();
+                owner.PressKey(Key.OemPlus, PhysicalKey.Equal, RawInputModifiers.Control);
+                viewer.GetExtraDiffArguments().ToString().Should().Contain("--unified=4");
+                owner.PressKey(Key.W, PhysicalKey.W, RawInputModifiers.Control | RawInputModifiers.Shift);
+                viewer.GetExtraDiffArguments().ToString().Should().Contain("--ignore-all-space");
+                owner.PressKey(Key.E, PhysicalKey.E, RawInputModifiers.Control);
+                arguments = viewer.GetExtraDiffArguments().ToString();
+                arguments.Should().Contain("--unified=9000").And.Contain("--ignore-all-space");
+            }
+            finally
+            {
+                owner.Close();
+            }
+        }
+
+        using FileViewer reopened = CreateViewer();
+        using InitializedTestForm secondOwner = new() { Width = 590, Height = 320, Content = reopened };
+        secondOwner.Show();
+        try
+        {
+            reopened.ViewPatch(patch);
+            reopened.GetExtraDiffArguments().ToString().Should().Be(arguments);
+            reopened.TextEditor.TextArea.Focus().Should().BeTrue();
+            secondOwner.PressKey(Key.E, PhysicalKey.E, RawInputModifiers.Control);
+            reopened.GetExtraDiffArguments().ToString().Should()
+                .Contain(rememberContext ? "--unified=4" : "--unified=3").And.Contain("--ignore-all-space");
+        }
+        finally
+        {
+            secondOwner.Close();
         }
     }
 
@@ -1570,8 +1764,9 @@ public sealed class FileViewerContentTests
         {
             AppSettings.UseSystemVisualStyle.Value = false;
             ApplyTheme(ThemeId.DefaultDark, [ThemeVariations.Colorblind]);
-            Color colorblindColor = AvaloniaThemeResources.ToMediaColor(System.Drawing.Color.Red.AdaptBackColor(ThemeModule.Settings));
-            colorblindColor.Should().NotBe(Colors.Red);
+
+            // The WinForms summary marker resolves to #F963FF after the native dark color mode is applied.
+            Color colorblindColor = Color.FromRgb(249, 99, 255);
 
             window.Show();
             string summary = new('s', 51);
@@ -2210,6 +2405,56 @@ public sealed class FileViewerContentTests
         }
 
         viewer.GetText().Should().Be("previous selection");
+    }
+
+    [AvaloniaTest]
+    public async Task FileViewer_owner_close_input_should_cancel_pending_reads_and_release_command_subscriptions()
+    {
+        ObjectId blob = ObjectId.Random();
+        TaskCompletionSource<CancellationToken> imageRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        TaskCompletionSource<MemoryStream?> finishImageRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        IGitModule module = Substitute.For<IGitModule>();
+        module.WorkingDir.Returns(_workingDirectory);
+        module.GetFileText(blob, Arg.Any<Encoding>(), stripAnsiEscapeCodes: true).Returns("\0image bytes");
+        module.GetFileStreamAsync(blob.ToString(), Arg.Any<CancellationToken>())
+            .Returns(finishImageRead.Task)
+            .AndDoes(call => imageRead.SetResult(call.ArgAt<CancellationToken>(1)));
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(module);
+        commands.GetService(Arg.Any<Type>()).Returns(call => _commands.GetService(call.Arg<Type>()));
+        using FormEditor owner = new(commands, fileName: null, showWarning: false);
+        FileViewer viewer = owner.GetTestAccessor().FileViewer;
+        owner.Show();
+        await viewer.ViewTextAsync("previous.txt", "previous selection");
+        FieldInfo commandChanged = typeof(GitModuleForm).GetField(nameof(GitModuleForm.UICommandsChanged), BindingFlags.Instance | BindingFlags.NonPublic)!;
+        EventHandler<GitUIPostActionEventArgs>? settingsChanged = commands.ReceivedCalls()
+            .Where(call => call.GetMethodInfo().Name == "add_PostSettings")
+            .Select(call => call.GetArguments()[0]).OfType<EventHandler<GitUIPostActionEventArgs>>()
+            .Single(handler => ReferenceEquals(handler.Target, viewer));
+        GetCommandSubscriptions().Should().Contain(handler => ReferenceEquals(handler.Target, viewer));
+
+        FileStatusItem item = new(null, new GitRevision(ObjectId.Random()), new GitItemStatus("sample.ico") { TreeId = blob });
+        Task pending = viewer.ViewGitItemAsync(item, line: null, openWithDifftool: null);
+        try
+        {
+            CancellationToken token = await imageRead.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            owner.ClickControl(viewer.TextEditor.TextArea);
+            viewer.TextEditor.TextArea.IsKeyboardFocusWithin.Should().BeTrue();
+            owner.PressKey(Key.Escape, PhysicalKey.Escape);
+            await WaitUntilAsync(() => !owner.IsVisible && token.IsCancellationRequested);
+            GetCommandSubscriptions().Should().NotContain(handler => ReferenceEquals(handler.Target, viewer));
+            commands.Received(1).PostSettings -= settingsChanged;
+        }
+        finally
+        {
+            finishImageRead.TrySetResult(null);
+            await pending.WaitAsync(TimeSpan.FromSeconds(10));
+            owner.Close();
+        }
+
+        viewer.GetText().Should().Be("previous selection");
+
+        Delegate[] GetCommandSubscriptions() => (commandChanged.GetValue(owner) as Delegate)?.GetInvocationList() ?? [];
     }
 
     [AvaloniaTest]
@@ -3045,27 +3290,47 @@ public sealed class FileViewerContentTests
         FileStatusItem item = new(new GitRevision(first), new GitRevision(second) { ParentIds = [first] },
             new GitItemStatus(name) { IsTracked = true, IsChanged = true, Staged = StagedStatus.None });
         using FileViewer viewer = CreateViewer();
+        using InitializedTestForm owner = new() { Width = 720, Height = 480, Content = viewer };
         int applied = 0;
         viewer.PatchApplied += (_, _) => applied++;
-        await viewer.ViewChangesAsync(item, CancellationToken.None);
-        viewer.SupportLinePatching.Should().BeTrue();
-
-        string text = viewer.GetText();
-        int line = text.IndexOf(contextLine ? "\n kept" : "\n+apply this", StringComparison.Ordinal);
-        line.Should().BeGreaterThanOrEqualTo(0);
-        viewer.TextEditor.Select(line + 4, 0);
-        viewer.GetSelectionPosition().Should().Be(line + 4);
-        viewer.GetSelectionLength().Should().Be(0);
-        MenuItem action = viewer.FindControl<MenuItem>(reverse
-            ? "resetSelectedLinesToolStripMenuItem"
-            : "stageSelectedLinesToolStripMenuItem")!;
-        action.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
-
         string expected = contextLine ? original : reverse ? "one\nkept\nother addition\nlast\n" : "one\napply this\nkept\nlast\n";
-        File.ReadAllText(path).Replace("\r\n", "\n", StringComparison.Ordinal).Should().Be(expected);
+        owner.Show();
+        try
+        {
+            await viewer.ViewChangesAsync(item, CancellationToken.None);
+            viewer.SupportLinePatching.Should().BeTrue();
+            int offset = viewer.GetText().IndexOf(contextLine ? "\n kept" : "\n+apply this", StringComparison.Ordinal);
+            offset.Should().BeGreaterThanOrEqualTo(0);
+            TextView view = viewer.TextEditor.TextArea.TextView;
+            owner.UpdateLayout();
+            TextLocation location = viewer.TextEditor.Document.GetLocation(offset + 4);
+            Point position = view.GetVisualPosition(new TextViewPosition(location.Line, location.Column), VisualYPosition.LineMiddle);
+            Point hit = view.TranslatePoint(position - view.ScrollOffset, owner)!.Value;
+            owner.MouseDown(hit, MouseButton.Left);
+            owner.MouseUp(hit, MouseButton.Left);
+            viewer.GetSelectionPosition().Should().Be(offset + 4);
+            viewer.GetSelectionLength().Should().Be(0);
+
+            owner.PressKey(Key.Apps, PhysicalKey.ContextMenu);
+            MenuItem action = viewer.FindControl<MenuItem>(reverse
+                ? "resetSelectedLinesToolStripMenuItem"
+                : "stageSelectedLinesToolStripMenuItem")!;
+            TopLevel popup = TopLevel.GetTopLevel(action)!;
+            Point button = action.TranslatePoint(action.Bounds.Center - action.Bounds.Position, popup)!.Value;
+            popup.MouseDown(button, MouseButton.Left);
+            popup.MouseUp(button, MouseButton.Left);
+            applied.Should().Be(contextLine ? 0 : 1);
+        }
+        finally
+        {
+            owner.Close();
+        }
+
+        using FileViewer reopened = CreateViewer();
+        await reopened.ViewFileAsync(path);
+        reopened.GetText().Replace("\r\n", "\n", StringComparison.Ordinal).Should().Be(expected);
         _module.GitExecutable.GetOutput(new GitArgumentBuilder("show") { $":{name}" })
             .Replace("\r\n", "\n", StringComparison.Ordinal).TrimEnd('\n').Should().Be(expected.TrimEnd('\n'));
-        applied.Should().Be(contextLine ? 0 : 1);
     }
 
     [AvaloniaTest]
@@ -3364,6 +3629,50 @@ public sealed class FileViewerContentTests
         finally
         {
             owner.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void FileViewer_should_keep_document_lines_at_the_end_of_scroll_travel(bool foldToFit)
+    {
+        using FileViewer viewer = CreateViewer();
+        Window window = new() { Width = 480, Height = 260, Content = viewer };
+        try
+        {
+            window.Show();
+            viewer.ViewPatch("diff --git a/a.txt b/a.txt\n--- a/a.txt\n+++ b/a.txt\n@@ -1,102 +1,102 @@\n"
+                + string.Concat(Enumerable.Range(1, 100).Select(line => $" context {line}\n")) + "-before\n+after\n");
+            TextEditor editor = viewer.TextEditor;
+            TextView textView = editor.TextArea.TextView;
+            FoldingManager folds = FoldingManager.Install(editor.TextArea);
+            int lastFoldedLine = foldToFit ? editor.Document.LineCount - 4 : 50;
+            folds.CreateFolding(editor.Document.GetLineByNumber(6).Offset, editor.Document.GetLineByNumber(lastFoldedLine).EndOffset)
+                .IsFolded = true;
+            window.UpdateLayout();
+            Dispatcher.UIThread.RunJobs();
+
+            ScrollViewer scrollViewer = textView.FindAncestorOfType<ScrollViewer>()!;
+            if (foldToFit)
+            {
+                scrollViewer.ScrollBarMaximum.Y.Should().Be(0);
+                return;
+            }
+
+            Point wheelPoint = textView.TranslatePoint(new Point(40, 40), window)!.Value;
+            window.MouseWheel(wheelPoint, new Vector(0, -1000));
+            window.UpdateLayout();
+            Dispatcher.UIThread.RunJobs();
+
+            textView.ScrollOffset.Y.Should().BeApproximately(scrollViewer.ScrollBarMaximum.Y, 0.01);
+            double visibleDocumentHeight = textView.DocumentHeight - textView.ScrollOffset.Y;
+            visibleDocumentHeight.Should().BeGreaterThan(textView.DefaultLineHeight * 3);
+            visibleDocumentHeight.Should().BeLessThan(scrollViewer.Viewport.Height / 2);
+        }
+        finally
+        {
+            window.Close();
         }
     }
 

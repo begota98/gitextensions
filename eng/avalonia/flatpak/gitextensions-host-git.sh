@@ -14,6 +14,7 @@ fallback()
     esac
     shift
     printf '%s\n' "$message" >&2
+    if [[ -n ${askpass:-} ]]; then rm -f -- "$askpass"; fi
     export GITEXTENSIONS_HOST_GIT_FALLBACK=1
     exec "$prefix/bin/git" "$@"
 }
@@ -27,9 +28,27 @@ exec 9> "$state"
 rm -f -- "$state"
 trap - EXIT
 arguments=(--host --watch-bus --forward-fd=9 "--directory=$PWD")
+if [[ -n ${FLATPAK_ID:-} && ! -v GIT_ASKPASS ]]; then
+    # Host Git needs an executable it can reach outside the sandbox. The file contains
+    # only a trampoline back to the installed application and is removed after Git exits.
+    askpass=$(mktemp "$cache/askpass.XXXXXXXX") || fallback unavailable "$@"
+    trap 'rm -f -- "$askpass"' EXIT
+    if ! install -m700 "$prefix/bin/gitextensions-askpass" "$askpass"; then
+        rm -f -- "$askpass"
+        fallback unavailable "$@"
+    fi
+    arguments+=("--env=GIT_ASKPASS=$askpass" --env=GIT_TERMINAL_PROMPT=0 "--env=GITEXTENSIONS_ASKPASS_APP_ID=$FLATPAK_ID")
+fi
+if [[ -n ${FLATPAK_ID:-} ]]; then
+    # The built-in credential storage answers when it is selected or the host has no helper.
+    arguments+=("--env=GITEXTENSIONS_CREDENTIAL_APP_ID=$FLATPAK_ID" "--env=GITEXTENSIONS_CREDENTIAL_STORE=${GITEXTENSIONS_CREDENTIAL_STORE:-host}")
+fi
 while IFS= read -r name; do
     case "$name" in
         GIT_EXEC_PATH|GIT_TEMPLATE_DIR) continue;;
+        GIT_TERMINAL_PROMPT)
+            if [[ -n ${askpass:-} ]]; then continue; fi
+            ;;
         GIT_EDITOR)
             if [[ ${!name} = "$prefix/bin/gitextensions-editor" ]]; then
                 if [[ ${GITEXTENSIONS_ORIGINAL_GIT_EDITOR_SET:-0} = 1 ]]; then
@@ -111,6 +130,14 @@ if test "${SSH_ASKPASS:-}" = ssh-askpass && ! command -v ssh-askpass >/dev/null 
 fi
 # parity-scaffolding: records the actual host Git PID for the confined cancellation proof.
 export GITEXTENSIONS_HOST_GIT_PID=$$
+if test -n "${GITEXTENSIONS_CREDENTIAL_APP_ID:-}" && {
+    test "${GITEXTENSIONS_CREDENTIAL_STORE:-}" = builtin ||
+    ! git config --get-regexp "^credential\\..*helper$" 2>/dev/null | grep -q "^[^ ]* ."
+}; then
+    # The installed application runs again, inside its sandbox, as the credential helper.
+    set -- -c credential.helper= -c "credential.helper=!flatpak run --command=GitExtensions.Avalonia $GITEXTENSIONS_CREDENTIAL_APP_ID --git-credential" "$@"
+fi
+unset GITEXTENSIONS_CREDENTIAL_STORE
 exec git "$@"
 '\'' gitextensions-host-git-version "$@" <&3 3<&- &
 exec 3<&-

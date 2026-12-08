@@ -1,4 +1,4 @@
-using System.Reflection;
+﻿using System.Reflection;
 using System.Runtime.CompilerServices;
 using Avalonia;
 using Avalonia.Controls;
@@ -33,6 +33,18 @@ internal static class DialogTestSupport
             }
         });
 
+    public static IDisposable UseNativeMessageBoxes() => new MessageBoxHostScope();
+
+    public static IDisposable UseNativeClipboard(Window owner)
+    {
+        FieldInfo clipboard = typeof(WinFormsShims.ShimHost).GetField("_clipboard", BindingFlags.Static | BindingFlags.NonPublic)!;
+        object? previous = clipboard.GetValue(null);
+        IClassicDesktopStyleApplicationLifetime desktop = Substitute.For<IClassicDesktopStyleApplicationLifetime>();
+        desktop.MainWindow.Returns(owner);
+        WinFormsShims.ShimHost.Clipboard = new AvaloniaClipboard(desktop);
+        return System.Reactive.Disposables.Disposable.Create(() => clipboard.SetValue(null, previous));
+    }
+
     public static void AnswerMessageBox(this Window dialog, bool accept)
     {
         string caption = accept ? "Yes" : "No";
@@ -47,6 +59,15 @@ internal static class DialogTestSupport
         window.MouseUp(point, MouseButton.Left);
     }
 
+    public static void PressKey(this TopLevel window, Key key, PhysicalKey physical, RawInputModifiers modifiers = RawInputModifiers.None, string? symbol = null)
+    {
+        window.KeyPress(key, modifiers, physical, keySymbol: symbol);
+        if (window.IsVisible)
+        {
+            window.KeyRelease(key, modifiers, physical, keySymbol: symbol);
+        }
+    }
+
     public static void TypeText(this Window window, Control input, string text)
     {
         TextBox editor = input as TextBox ?? input.GetVisualDescendants().OfType<TextBox>().Single();
@@ -56,6 +77,21 @@ internal static class DialogTestSupport
 
     public static IDisposable UseNativeFolderPicker(Window owner, Func<string?, string?> selectPath)
         => new NativeFolderPickerScope(owner, selectPath);
+
+    private sealed class MessageBoxHostScope : IDisposable
+    {
+        private static readonly FieldInfo _hostField = typeof(WinFormsShims.ShimHost)
+            .GetField("_messageBoxHost", BindingFlags.Static | BindingFlags.NonPublic)!;
+
+        private readonly object? _previous = _hostField.GetValue(null);
+
+        public MessageBoxHostScope()
+        {
+            WinFormsShims.ShimHost.MessageBoxHost = new AvaloniaMessageBoxHost(new ClassicDesktopStyleApplicationLifetime());
+        }
+
+        public void Dispose() => _hostField.SetValue(null, _previous);
+    }
 
     public static FormatPatchAccessor GetTestAccessor(this FormFormatPatch form) => new(form);
 

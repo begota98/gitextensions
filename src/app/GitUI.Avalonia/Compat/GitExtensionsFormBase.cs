@@ -1,4 +1,4 @@
-using System.ComponentModel;
+﻿using System.ComponentModel;
 using System.Diagnostics.CodeAnalysis;
 using System.Runtime.CompilerServices;
 using Avalonia.Controls;
@@ -42,6 +42,14 @@ public class GitExtensionsFormBase : Window, ITranslate, WinFormsShims.IWin32Win
         Icon = Images.ApplicationIcon;
         Activated += GitExtensionsFormBase_Activated;
         Deactivated += (_, e) => OnDeactivate(e);
+        AddHandler(KeyDownEvent, (_, e) =>
+        {
+            // Avalonia activates a focused CheckBox on Enter before the form can invoke its default button.
+            if (e.Source is CheckBox && e.Key == Key.Enter && e.KeyModifiers == KeyModifiers.None && AcceptButton is { IsEnabled: true })
+            {
+                e.Handled = ProcessCmdKey(e.Key, e.KeyModifiers);
+            }
+        }, RoutingStrategies.Tunnel);
     }
 
     /// <summary>The window title, under its WinForms name so ported code compiles unchanged.</summary>
@@ -172,6 +180,8 @@ public class GitExtensionsFormBase : Window, ITranslate, WinFormsShims.IWin32Win
             OnRuntimeLoad(e);
             if (!HasClosed)
             {
+                // A control assigned before Show cannot receive Avalonia focus until it is attached.
+                ActiveControl?.Focus();
                 OnShown(e);
             }
         }
@@ -324,6 +334,9 @@ public class GitExtensionsFormBase : Window, ITranslate, WinFormsShims.IWin32Win
         return false;
     }
 
+    // AvaloniaEdit handles Escape at the editor before it can reach the dialog's key route.
+    internal void ProcessEditorEscape() => ProcessCmdKey(Key.Escape, KeyModifiers.None);
+
     protected WinFormsShims.Keys GetShortcutKeys<T>(T commandCode)
         where T : struct, Enum
         => _hotkeys.GetShortcutKey(commandCode);
@@ -412,6 +425,13 @@ public class GitExtensionsFormBase : Window, ITranslate, WinFormsShims.IWin32Win
     protected override void OnKeyDown(KeyEventArgs e)
     {
         if (ProcessCmdKey(e.Key, e.KeyModifiers))
+        {
+            e.Handled = true;
+            return;
+        }
+
+        // Avalonia's native IsCancel button ignores modifiers when it listens at the window.
+        if (e.Key == Key.Escape && (e.KeyModifiers & (KeyModifiers.Alt | KeyModifiers.Control | KeyModifiers.Meta)) != KeyModifiers.None)
         {
             e.Handled = true;
             return;

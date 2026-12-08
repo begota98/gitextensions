@@ -276,7 +276,12 @@ Process dialogs use the configured terminal when **Use Console Emulator for cons
 command dialogs** is enabled under **Advanced** settings. Choose Plain text in Console style or
 turn the option off to use redirected output. With the option off, the output uses the application's
 monospace font setting. Redirected output also takes over if a terminal cannot start.
-Flatpak keeps the configured Git executable selection. Other command-dialog
+Flatpak keeps the configured Git executable selection. For HTTPS Git operations, both
+bundled Git and host Git use the configured host credential helpers by default; **Settings →
+Paths → Credentials** can switch to built-in storage that the desktop's Secret portal unlocks.
+The built-in storage also answers when the host has no helper or cannot be reached. Git
+Extensions shows a prompt for the username and password or token if no store supplies credentials.
+Other command-dialog
 executables can use the host terminal when the host-shell option is enabled.
 
 
@@ -361,10 +366,23 @@ Script commands using `{gitextensions}` or `{gitex}` follow the current launch m
 application runs from a DLL, the script passes that DLL to `dotnet` before its own arguments.
 The built-in Git editor command also follows the current launch mode when Git opens a message file.
 
-On Linux, a session with `WAYLAND_DISPLAY` set uses Avalonia's native Wayland backend.
-An X11-only session, or an explicit launch with `WAYLAND_DISPLAY` unset, uses the X11
-backend. Both paths are exercised by the development runtime harness under `eng/avalonia`.
-The Flatpak release candidate is Wayland-only; it does not expose an X11 socket to the application.
+On Linux, Git Extensions prefers Avalonia's native Wayland backend when the named
+compositor provides the required protocol versions. If the Wayland check fails,
+Git Extensions logs the reason and uses X11 when it can open the display named by
+`DISPLAY`. An X11-only session also uses that display. If both checks fail,
+startup prints a diagnostic and exits. The development runtime harness exercises
+both backends.
+If the Wayland backend's private key-repeat hook is unavailable, startup logs a warning and
+modal dialogs continue to block owner input. The opening key may continue to repeat on dismissal.
+The Flatpak release candidate uses Wayland. On a desktop without a Wayland session it receives
+the X11 display instead (`--socket=fallback-x11`). Flatpak hides X11 whenever a Wayland socket
+exists, so a compositor that lacks the required protocol versions cannot fall back. Startup then
+names the per-user override that grants X11:
+`flatpak override --user --socket=x11 com.github.gitextensions.GitExtensions.Avalonia`.
+
+On Linux, the compositor draws the window frame when it offers server-side decorations.
+When the application draws its own frame, the title bar follows the desktop's button
+layout and color scheme if the Settings portal provides them.
 Avalonia uses the desktop file chooser portal when it can attach the chooser to its owner. On
 Wayland compositors without the xdg-foreign export protocol, Avalonia opens its own file picker.
 Opening files, folders and URLs through the desktop uses `org.freedesktop.portal.OpenURI`.
@@ -378,6 +396,9 @@ For a local Exit gate from Windows, `-PrivateRuntime` runs the Windows smoke on 
 Win32 desktop and the Linux smokes in private Xvfb and Weston sessions. If Xvfb is outside
 the WSL PATH, specify its Linux path with `-PrivateLinuxXvfb`. Add `-IncludeFlatpak` to
 include the confined smoke in the same receipt.
+The confined smoke uses Xvfb and xdotool to check credential helpers, the built-in storage,
+forgetting, the graphical prompt, and cancellation with bundled Git and with host Git, and the
+fallbacks without host permission or a Secret portal.
 
 The harness uses a temporary XDG profile and throwaway repository outside the working tree.
 The release-shaped Flatpak manifest and repeatable smoke/action commands are documented in

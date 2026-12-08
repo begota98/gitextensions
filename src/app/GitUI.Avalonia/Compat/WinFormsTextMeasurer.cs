@@ -51,15 +51,46 @@ internal static class WinFormsTextMeasurer
     public static AvaloniaSize MeasureSize(TextBlock owner, string value, bool singleLine = true)
         => MeasureSize(owner.FontFamily, owner.FontStyle, owner.FontWeight, owner.FontSize, value, singleLine);
 
-    public static AvaloniaSize MeasureTextRenderer(TextBlock owner, string value)
-        => MeasureSize(
+    public static AvaloniaSize MeasureTextRenderer(TextBlock owner, string value, double renderScaling = 1)
+    {
+        // Measure at the native output resolution before expressing the result in DIPs.
+        AvaloniaSize size = MeasureSize(
             owner.FontFamily,
             owner.FontStyle,
             owner.FontWeight,
-            owner.FontSize,
+            owner.FontSize * renderScaling,
             value,
             singleLine: true,
             useTextRendererPadding: true);
+        return new AvaloniaSize(size.Width / renderScaling, size.Height / renderScaling);
+    }
+
+    public static double GetRenderScaling(Control owner) => TopLevel.GetTopLevel(owner)?.RenderScaling ?? 1;
+
+    public static void ObserveRenderScaling(Control owner, Action update)
+    {
+        TopLevel? root = null;
+        owner.AttachedToVisualTree += (_, _) =>
+        {
+            root = TopLevel.GetTopLevel(owner);
+            if (root is not null)
+            {
+                root.ScalingChanged += OnScalingChanged;
+            }
+
+            update();
+        };
+        owner.DetachedFromVisualTree += (_, _) =>
+        {
+            if (root is not null)
+            {
+                root.ScalingChanged -= OnScalingChanged;
+                root = null;
+            }
+        };
+
+        void OnScalingChanged(object? sender, EventArgs e) => update();
+    }
 
     /// <summary>
     ///  Preserves the source TextRenderer allocation while reserving its overhang space for the actual shaped text.
@@ -78,15 +109,15 @@ internal static class WinFormsTextMeasurer
         return Math.Max(sourceWidth, Math.Ceiling(text.WidthIncludingTrailingWhitespace) + padding.Left + padding.Right);
     }
 
-    public static AvaloniaSize MeasureTextRenderer(TemplatedControl owner, string value)
+    public static AvaloniaSize MeasureTextRenderer(TemplatedControl owner, string value, double renderScaling = 1)
         => MeasureSize(
             owner.FontFamily,
             owner.FontStyle,
             owner.FontWeight,
-            owner.FontSize,
+            owner.FontSize * renderScaling,
             value,
             singleLine: true,
-            useTextRendererPadding: true);
+            useTextRendererPadding: true) / renderScaling;
 
     public static AvaloniaSize MeasureSize(TemplatedControl owner, string value)
         => MeasureSize(owner.FontFamily, owner.FontStyle, owner.FontWeight, owner.FontSize, value, singleLine: true);

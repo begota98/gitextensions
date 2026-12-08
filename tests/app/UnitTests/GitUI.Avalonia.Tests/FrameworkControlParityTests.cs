@@ -61,19 +61,22 @@ public sealed class FrameworkControlParityTests
                 Dispatcher.UIThread.RunJobs();
                 checkGlyph.IsVisible.Should().BeTrue();
                 radioGlyph.IsVisible.Should().BeTrue();
-                GetColor(checkIndicator.Background).Should().Be(GetResourceColor("GitExtensionsHighlightBackgroundBrush", themeVariant));
-                GetColor(radioIndicator.Background).Should().Be(GetResourceColor("GitExtensionsHighlightBackgroundBrush", themeVariant));
+                Color nativeSelected = Color.Parse(themeVariant == ThemeVariant.Light ? "#005FB8" : "#60CDFF");
+                GetColor(checkIndicator.Background).Should().Be(nativeSelected);
+                GetColor(radioIndicator.Background).Should().Be(nativeSelected);
 
                 checkBox.IsChecked = null;
                 Dispatcher.UIThread.RunJobs();
                 checkGlyph.IsVisible.Should().BeFalse();
                 indeterminateGlyph.IsVisible.Should().BeTrue();
+                GetColor(checkIndicator.Background).Should().Be(nativeSelected);
 
                 checkBox.IsEnabled = false;
                 radioButton.IsEnabled = false;
                 Dispatcher.UIThread.RunJobs();
                 GetColor(checkBox.Foreground).Should().Be(GetResourceColor("GitExtensionsDisabledForegroundBrush", themeVariant));
                 GetColor(radioButton.Foreground).Should().Be(GetResourceColor("GitExtensionsDisabledForegroundBrush", themeVariant));
+                GetColor(checkIndicator.Background).Should().Be(GetResourceColor("GitExtensionsNativeToggleDisabledFillBrush", themeVariant));
             }
             finally
             {
@@ -251,6 +254,36 @@ public sealed class FrameworkControlParityTests
     }
 
     [AvaloniaTest]
+    [TestCase(1.25)]
+    [TestCase(1.5)]
+    public void Native_dialog_button_should_fit_an_apply_patch_caption_at_Windows_scaling(double renderScaling)
+    {
+        Button button = new()
+        {
+            Classes = { "gitextensions-native-dialog-action" },
+            Content = "Apply patch",
+            Width = 125,
+            Height = 25,
+        };
+        Window window = Show(ThemeVariant.Light, button);
+        try
+        {
+            window.SetRenderScaling(renderScaling);
+            window.UpdateLayout();
+            Border chrome = Find<Border>(button, "PART_NativeButtonChrome");
+            AccessText caption = chrome.GetVisualDescendants().OfType<AccessText>().Single();
+            caption.Measure(Size.Infinity);
+            double contentHeight = chrome.Bounds.Height - chrome.Padding.Top - chrome.Padding.Bottom
+                - chrome.BorderThickness.Top - chrome.BorderThickness.Bottom;
+            contentHeight.Should().BeGreaterThanOrEqualTo(caption.DesiredSize.Height);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
     public void Native_combo_box_should_use_desktop_arrow_and_popup_selection_chrome()
     {
         ComboBox comboBox = new()
@@ -337,7 +370,7 @@ public sealed class FrameworkControlParityTests
         ToolTip toolTip = new() { Content = "Line one\nLine two" };
         Window window = Show(
             ThemeVariant.Light,
-            new StackPanel { Children = { vertical, horizontal, splitter, target, toolTip } });
+            new StackPanel { Children = { vertical, horizontal, splitter, target } });
         try
         {
             vertical.Width.Should().Be(17);
@@ -348,11 +381,51 @@ public sealed class FrameworkControlParityTests
             target.GetValue(ToolTip.ShowDelayProperty).Should().Be(500);
             target.GetValue(ToolTip.BetweenShowDelayProperty).Should().Be(100);
             target.GetValue(ToolTip.PlacementProperty).Should().Be(PlacementMode.Pointer);
+            ToolTip.SetTip(target, toolTip);
+            ToolTip.SetIsOpen(target, true);
+            Dispatcher.UIThread.RunJobs();
+            toolTip.IsAttachedToVisualTree().Should().BeTrue();
             toolTip.MaxWidth.Should().Be(500);
             toolTip.Padding.Should().Be(new Thickness(4, 2));
             toolTip.CornerRadius.Should().Be(new CornerRadius(0));
             GetColor(toolTip.Background).Should().Be(GetResourceColor("GitExtensionsToolTipBackgroundBrush", ThemeVariant.Light));
             GetColor(toolTip.Foreground).Should().Be(GetResourceColor("GitExtensionsToolTipForegroundBrush", ThemeVariant.Light));
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Settings_input_templates_should_use_native_disabled_colors(bool dark)
+    {
+        ThemeVariant theme = dark ? ThemeVariant.Dark : ThemeVariant.Light;
+        TextBox text = new() { Text = "ssh.exe", IsEnabled = false };
+        Button browse = new() { Content = "Browse", IsEnabled = false };
+        ContentControl page = new()
+        {
+            Classes = { "gitextensions-settings-scope" },
+            Content = new StackPanel { Children = { text, browse } },
+        };
+        Window window = Show(theme, page);
+        try
+        {
+            Border textBorder = Find<Border>(text, "PART_BorderElement");
+            ContentPresenter buttonFace = Find<ContentPresenter>(browse, "PART_ContentPresenter");
+            GetColor(textBorder.Background).Should().Be(GetResourceColor("GitExtensionsNativeDisabledEditBackgroundBrush", theme));
+            GetColor(textBorder.BorderBrush).Should().Be(GetResourceColor("GitExtensionsNativeDisabledEditBorderBrush", theme));
+            GetColor(buttonFace.Background).Should().Be(GetResourceColor("GitExtensionsNativeButtonDisabledBackgroundBrush", theme));
+            GetColor(buttonFace.BorderBrush).Should().Be(GetResourceColor("GitExtensionsNativeButtonDisabledBorderBrush", theme));
+            GetColor(buttonFace.Foreground).Should().Be(GetResourceColor("GitExtensionsNativeButtonDisabledForegroundBrush", theme));
+
+            text.IsEnabled = true;
+            browse.IsEnabled = true;
+            Dispatcher.UIThread.RunJobs();
+            GetColor(textBorder.Background).Should().Be(GetResourceColor("GitExtensionsTextInputBackgroundBrush", theme));
+            GetColor(buttonFace.Background).Should().NotBe(GetResourceColor("GitExtensionsNativeButtonDisabledBackgroundBrush", theme));
         }
         finally
         {

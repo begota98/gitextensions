@@ -8,6 +8,7 @@
     "--share=ipc",
     "--share=network",
     "--socket=wayland",
+    "--socket=fallback-x11",
     "--socket=ssh-auth",
     "--device=dri",
     "--filesystem=host",
@@ -76,6 +77,14 @@
         {
           "type": "file",
           "path": "gitextensions-host-git.sh"
+        },
+        {
+          "type": "file",
+          "path": "gitextensions-credential.sh"
+        },
+        {
+          "type": "file",
+          "path": "gitextensions-askpass.sh"
         },
         {
           "type": "file",

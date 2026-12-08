@@ -1,8 +1,9 @@
-﻿using System.ComponentModel.Design;
+using System.ComponentModel.Design;
 using System.Reflection;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
+using Avalonia.Controls.Primitives;
 using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
 using Avalonia.Input;
@@ -191,7 +192,13 @@ public sealed class FormPushTests
             form.CheckForceWithLease();
 
             forceWithLease.IsChecked.Should().BeTrue();
-            form.CaptureRenderedFrame().Should().NotBeNull("the reduced push dialog should render headlessly");
+            using IDisposable? initialFrame = form.CaptureRenderedFrame();
+            initialFrame.Should().NotBeNull();
+            Image pushImage = push.GetVisualDescendants().OfType<Image>().Single();
+            AccessText pushCaption = push.GetVisualDescendants().OfType<AccessText>().Single();
+            pushImage.TranslatePoint(default, push)!.Value.X.Should().BeLessThan(8);
+            (pushCaption.TranslatePoint(default, push)!.Value.X + (pushCaption.Bounds.Width / 2))
+                .Should().BeApproximately(push.Bounds.Width / 2, 1);
 
             Control groupBox2 = form.FindControl<Control>("groupBox2")!;
             TabControl tabs = form.FindControl<TabControl>("TabControlTagBranch")!;
@@ -208,10 +215,30 @@ public sealed class FormPushTests
             tabs.Margin.Should().Be(new Avalonia.Thickness(0, 6));
             branchTab.Should().BeOfType<GitUI.Compat.WinFormsControls.TabPage>();
             ToolTip.GetTip(branchTab).Should().Be("Push branches and commits to remote repository.");
-            branchLayout.Bounds.Size.Should().Be(new Avalonia.Size(416, 23));
+            branchLayout.Bounds.Width.Should().BeApproximately(417, 1);
+            branchLayout.Bounds.Height.Should().Be(23);
             branchDestinationLabel.Bounds.Y.Should().Be(3);
-            remoteBranchControl.Bounds.Width.Should().Be(196);
+            remoteBranchControl.Bounds.Width.Should().BeApproximately(branch.Bounds.Width, 1);
             pull.Bounds.Size.Should().Be(new Avalonia.Size(101, 25));
+            groupBox2.GetVisualDescendants().OfType<Border>().Should().Contain(border =>
+                border.Margin == new Thickness(0, 8, 0, 0) && border.BorderThickness == new Thickness(1, 0, 1, 1));
+
+            ComboBox url = form.FindControl<ComboBox>("PushDestination")!;
+            Button manageRemotes = form.FindControl<Button>("AddRemote")!;
+            double oldGroupWidth = groupBox2.Bounds.Width;
+            double oldRemoteWidth = remotes.Bounds.Width;
+            double oldUrlWidth = url.Bounds.Width;
+            double oldBranchWidth = branch.Bounds.Width;
+            double oldRemoteBranchWidth = remoteBranchControl.Bounds.Width;
+            double oldManagePosition = manageRemotes.TranslatePoint(default, form)!.Value.X;
+            form.Width += 120;
+            using IDisposable? frame = form.CaptureRenderedFrame();
+            groupBox2.Bounds.Width.Should().BeApproximately(oldGroupWidth + 120, 1);
+            remotes.Bounds.Width.Should().BeApproximately(oldRemoteWidth + 120, 1);
+            url.Bounds.Width.Should().BeApproximately(oldUrlWidth + 120, 1);
+            branch.Bounds.Width.Should().BeApproximately(oldBranchWidth + 60, 1);
+            remoteBranchControl.Bounds.Width.Should().BeApproximately(oldRemoteBranchWidth + 60, 1);
+            manageRemotes.TranslatePoint(default, form)!.Value.X.Should().BeApproximately(oldManagePosition + 120, 1);
         }
         finally
         {
@@ -229,12 +256,20 @@ public sealed class FormPushTests
         {
             ComboBox remotes = form.FindControl<ComboBox>("_NO_TRANSLATE_Remotes")!;
             RadioButton pushToUrl = form.FindControl<RadioButton>("PushToUrl")!;
-            remotes.Focus(Avalonia.Input.NavigationMethod.Tab).Should().BeTrue();
+            GitUI.UserControls.FolderBrowserButton browser = form.FindControl<GitUI.UserControls.FolderBrowserButton>("folderBrowserButton1")!;
+            IconButton browse = browser.FindControl<IconButton>("buttonBrowse")!;
+            Dispatcher.UIThread.RunJobs();
+            Image image = browse.GetVisualDescendants().OfType<Image>().Single();
+            browse.IsEffectivelyEnabled.Should().BeFalse();
+            image.Source.Should().NotBeSameAs(browse.Icon);
+            remotes.Focus(NavigationMethod.Tab).Should().BeTrue();
 
             pushToUrl.IsChecked = true;
-            Avalonia.Threading.Dispatcher.UIThread.RunJobs();
+            Dispatcher.UIThread.RunJobs();
 
             pushToUrl.IsKeyboardFocusWithin.Should().BeTrue();
+            browse.IsEffectivelyEnabled.Should().BeTrue();
+            image.Source.Should().BeSameAs(browse.Icon);
         }
         finally
         {
@@ -252,18 +287,36 @@ public sealed class FormPushTests
         form.Show();
         try
         {
-            form.FindControl<RadioButton>("PushToUrl")!.IsChecked = true;
-            form.FindControl<ComboBox>("PushDestination")!.Text = string.Empty;
+            RadioButton pushToUrl = form.FindControl<RadioButton>("PushToUrl")!;
+            Click(pushToUrl);
+            pushToUrl.IsChecked.Should().BeTrue();
+
+            ComboBox destination = form.FindControl<ComboBox>("PushDestination")!;
+            TextBox editor = destination.GetVisualDescendants().OfType<TextBox>()
+                .Single(part => part.Name == "PART_EditableTextBox");
+            Click(editor);
+            form.PressKey(Key.A, PhysicalKey.A, RawInputModifiers.Control);
+            form.PressKey(Key.Back, PhysicalKey.Backspace);
+            destination.Text.Should().BeNullOrEmpty();
+
             Button push = form.FindControl<Button>("Push")!;
-            Point point = push.TranslatePoint(new Rect(push.Bounds.Size).Center, form)!.Value;
-            form.MouseDown(point, MouseButton.Left);
-            form.MouseUp(point, MouseButton.Left);
+            Click(push);
 
             messages.Messages.Should().Contain("Please select a destination directory");
         }
         finally
         {
             form.Close();
+        }
+
+        void Click(Control control)
+        {
+            using IDisposable? frame = form.CaptureRenderedFrame();
+            Point point = control.TranslatePoint(new Rect(control.Bounds.Size).Center, form)!.Value;
+            Visual hit = form.InputHitTest(point).Should().BeAssignableTo<Visual>().Subject;
+            hit.GetSelfAndVisualAncestors().Should().Contain(control);
+            form.MouseDown(point, MouseButton.Left);
+            form.MouseUp(point, MouseButton.Left);
         }
     }
 

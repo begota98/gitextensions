@@ -43,6 +43,235 @@ public sealed class FileStatusListTests
 {
     [AvaloniaTest]
     [NonParallelizable]
+    [TestCase("lstFiles", false)]
+    [TestCase("lstFiles", true)]
+    [TestCase("tvDiffFiles", false)]
+    [TestCase("tvDiffFiles", true)]
+    [TestCase("tvFiles", false)]
+    [TestCase("tvFiles", true)]
+    public void File_range_drag_should_backtrack_to_the_pressed_row_and_stop_on_release(string viewName, bool reverse)
+    {
+        using FileStatusList control = new() { SelectionMode = SelectionMode.Multiple };
+        GitItemStatus[] files = Enumerable.Range(0, 6)
+            .Select(index => new GitItemStatus($"{index}.txt") { IsChanged = true, IsTracked = true }).ToArray();
+        GitRevision revision = new(ObjectId.IndexId);
+        DiffListSortType previousSort = DiffListSortService.Instance.DiffListSorting;
+        Window window = new() { Width = 600, Height = 360, Content = control };
+        try
+        {
+            DiffListSortService.Instance.DiffListSorting = viewName == "tvDiffFiles" ? DiffListSortType.FilePath : DiffListSortType.FilePathFlat;
+            control.SetDiffs([new FileStatusWithDescription(null, revision, string.Empty, files)], isFileTreeMode: viewName == "tvFiles");
+            window.Show();
+            control.SelectedGitItems = [files[0]];
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+
+            ItemsControl view = control.FindControl<ItemsControl>(viewName)!;
+            view.IsEffectivelyVisible.Should().BeTrue();
+            int start = reverse ? 4 : 1;
+            int end = reverse ? 1 : 4;
+            Point origin = GetFileRowPoint(window, view, start);
+            Point target = GetFileRowPoint(window, view, end);
+            window.MouseDown(origin, MouseButton.Left);
+            window.MouseMove(target, RawInputModifiers.LeftMouseButton);
+            control.SelectedGitItems.Should().BeEquivalentTo(files[1..5]);
+            Control targetRow = view.ContainerFromIndex(end)!;
+            targetRow.IsKeyboardFocusWithin.Should().BeTrue();
+
+            window.MouseMove(origin, RawInputModifiers.LeftMouseButton);
+            control.SelectedGitItems.Should().Equal(files[start]);
+            window.MouseUp(origin, MouseButton.Left);
+            window.MouseMove(target, RawInputModifiers.None);
+            control.SelectedGitItems.Should().Equal(files[start]);
+
+            window.MouseDown(target, MouseButton.Left, RawInputModifiers.Control);
+            window.MouseMove(new Point(target.X, view.TranslatePoint(default, window)!.Value.Y + view.Bounds.Height - 5),
+                RawInputModifiers.LeftMouseButton | RawInputModifiers.Control);
+            window.MouseUp(target, MouseButton.Left, RawInputModifiers.Control);
+            control.SelectedGitItems.Should().BeEquivalentTo(files[end..].Append(files[start]).Distinct());
+
+            Point anchor = GetFileRowPoint(window, view, 0);
+            Point shiftStart = GetFileRowPoint(window, view, 2);
+            Point shiftEnd = GetFileRowPoint(window, view, 4);
+            window.MouseDown(anchor, MouseButton.Left);
+            window.MouseUp(anchor, MouseButton.Left);
+            window.MouseDown(shiftStart, MouseButton.Left, RawInputModifiers.Shift);
+            window.MouseMove(shiftEnd, RawInputModifiers.LeftMouseButton | RawInputModifiers.Shift);
+            control.SelectedGitItems.Should().BeEquivalentTo(files[..5]);
+            window.MouseMove(shiftStart, RawInputModifiers.LeftMouseButton | RawInputModifiers.Shift);
+            window.MouseUp(shiftStart, MouseButton.Left, RawInputModifiers.Shift);
+            control.SelectedGitItems.Should().BeEquivalentTo(files[..3]);
+        }
+        finally
+        {
+            window.Close();
+            DiffListSortService.Instance.DiffListSorting = previousSort;
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void File_tree_range_drag_should_skip_collapsed_children_and_end_at_the_last_shown_row(bool isFileTreeMode)
+    {
+        using AppSettingsTestScope settings = new();
+        using FileStatusList control = new() { SelectionMode = SelectionMode.Multiple };
+        string[] paths = ["a.txt", "folder/b.txt", "folder/c.txt", "z.txt"];
+        GitItemStatus[] files = paths.Select(path => new GitItemStatus(path) { IsChanged = true, IsTracked = true }).ToArray();
+        GitRevision revision = new(ObjectId.IndexId);
+        DiffListSortType previousSort = DiffListSortService.Instance.DiffListSorting;
+        Window window = new() { Width = 600, Height = 360, Content = control };
+        try
+        {
+            DiffListSortService.Instance.DiffListSorting = DiffListSortType.FilePath;
+            AppSettings.FileStatusMergeSingleItemWithFolder.Value = false;
+            control.SetDiffs([new FileStatusWithDescription(null, revision, string.Empty, files)], isFileTreeMode);
+            window.Show();
+            control.SelectedGitItems = [files[3]];
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+
+            TreeView view = control.FindControl<TreeView>(isFileTreeMode ? "tvFiles" : "tvDiffFiles")!;
+            view.IsEffectivelyVisible.Should().BeTrue();
+            TreeViewItem[] rows = Enumerable.Range(0, view.Items.Count).Select(index => (TreeViewItem)view.ContainerFromIndex(index)!).ToArray();
+            TreeViewItem folder = rows.Single(row => row.Items.Count == 2);
+            ToggleButton chevron = folder.GetVisualDescendants().OfType<ToggleButton>()
+                .Single(button => button.TemplatedParent == folder && button.Name == "PART_ExpandCollapseChevron");
+            chevron.IsVisible.Should().Be(isFileTreeMode, "the native diff tree has no root expander");
+            if (folder.IsExpanded)
+            {
+                Control clickTarget = isFileTreeMode ? chevron : folder.GetVisualDescendants().OfType<ContentPresenter>()
+                    .Single(presenter => presenter.TemplatedParent == folder && presenter.Name == "PART_HeaderPresenter");
+                Point center = clickTarget.TranslatePoint(new Rect(clickTarget.Bounds.Size).Center, window)!.Value;
+                window.MouseDown(center, MouseButton.Left);
+                window.MouseUp(center, MouseButton.Left);
+                if (!isFileTreeMode)
+                {
+                    window.KeyPress(Key.Left, RawInputModifiers.None, PhysicalKey.ArrowLeft, keySymbol: null);
+                    window.KeyRelease(Key.Left, RawInputModifiers.None, PhysicalKey.ArrowLeft, keySymbol: null);
+                }
+
+                Dispatcher.UIThread.RunJobs();
+                window.UpdateLayout();
+            }
+
+            folder.IsExpanded.Should().BeFalse();
+            if (!isFileTreeMode)
+            {
+                window.KeyPress(Key.Right, RawInputModifiers.None, PhysicalKey.ArrowRight, keySymbol: null);
+                window.KeyRelease(Key.Right, RawInputModifiers.None, PhysicalKey.ArrowRight, keySymbol: null);
+                folder.IsExpanded.Should().BeTrue();
+                window.KeyPress(Key.Left, RawInputModifiers.None, PhysicalKey.ArrowLeft, keySymbol: null);
+                window.KeyRelease(Key.Left, RawInputModifiers.None, PhysicalKey.ArrowLeft, keySymbol: null);
+                folder.IsExpanded.Should().BeFalse();
+                ((DiffTreeNode)folder.DataContext!).IsExpanded.Should().BeFalse();
+                window.UpdateLayout();
+
+                Point lastShown = GetFileRowPoint(window, view, rows.Length - 1);
+                window.MouseMove(lastShown);
+                window.MouseDown(lastShown, MouseButton.Left);
+                window.MouseUp(lastShown, MouseButton.Left);
+                Dispatcher.UIThread.RunJobs();
+                control.SelectedGitItems.Should().Equal(files[3]);
+            }
+
+            Point origin = GetFileRowPoint(window, view, 0);
+            Point below = new(origin.X, window.ClientSize.Height + 10);
+            window.MouseMove(origin);
+            window.MouseDown(origin, MouseButton.Left);
+            window.MouseMove(below, RawInputModifiers.LeftMouseButton);
+            window.MouseUp(below, MouseButton.Left);
+            TreeViewItem[] selected = rows.Where(row => row.IsSelected).ToArray();
+            selected.Should().Contain(folder);
+            control.SelectedGitItems.Should().BeEquivalentTo(new[] { files[0], files[3] });
+            selected.Last().IsKeyboardFocusWithin.Should().BeTrue();
+            folder.IsExpanded.Should().BeFalse();
+        }
+        finally
+        {
+            window.Close();
+            DiffListSortService.Instance.DiffListSorting = previousSort;
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    public async Task Dragging_a_selected_file_row_should_offer_the_existing_group_for_file_drop()
+    {
+        using AppSettingsTestScope settings = new();
+        using JoinableTaskContextTestScope context = new();
+        using GitModuleTestHelper repository = new(nameof(FileStatusListTests));
+        using ServiceContainer services = new();
+        GitExtensions.ServiceContainerRegistry.RegisterServices(services);
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(new GitUICommands(services, repository.Module));
+        GitItemStatus[] files = [new("a.txt"), new("b.txt"), new("c.txt")];
+        IStorageProvider storage = Substitute.For<IStorageProvider>();
+        IStorageProviderFactory factory = Substitute.For<IStorageProviderFactory>();
+        factory.CreateProvider(Arg.Any<TopLevel>()).Returns(storage);
+        List<string> dragPaths = [];
+        storage.TryGetFileFromPathAsync(Arg.Any<Uri>()).Returns(call =>
+        {
+            dragPaths.Add(call.Arg<Uri>().LocalPath);
+            return Task.FromResult<IStorageFile?>(null);
+        });
+        using IDisposable locator = FileRevealTests.InstallStorageFactory(factory);
+
+        using FileStatusList control = new() { UICommandsSource = source, SelectionMode = SelectionMode.Multiple };
+        DiffListSortType previousSort = DiffListSortService.Instance.DiffListSorting;
+        Window window = new() { Width = 600, Height = 360, Content = control };
+        try
+        {
+            DiffListSortService.Instance.DiffListSorting = DiffListSortType.FilePathFlat;
+            GitRevision revision = new(ObjectId.IndexId);
+            control.SetDiffs([new FileStatusWithDescription(null, revision, string.Empty, files)], isFileTreeMode: false);
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+
+            ListBox view = control.FindControl<ListBox>("lstFiles")!;
+            Point first = GetFileRowPoint(window, view, 0);
+            Point second = GetFileRowPoint(window, view, 1);
+            Point third = GetFileRowPoint(window, view, 2);
+            window.MouseDown(first, MouseButton.Left);
+            window.MouseUp(first, MouseButton.Left);
+            window.MouseDown(second, MouseButton.Left, RawInputModifiers.Control);
+            window.MouseUp(second, MouseButton.Left, RawInputModifiers.Control);
+            control.SelectedGitItems.Should().BeEquivalentTo(files[..2]);
+
+            window.MouseDown(second, MouseButton.Left);
+            control.SelectedGitItems.Should().BeEquivalentTo(files[..2]);
+            window.MouseMove(third, RawInputModifiers.LeftMouseButton);
+            window.MouseUp(third, MouseButton.Left);
+            await Dispatcher.UIThread.InvokeAsync(() => { }, DispatcherPriority.Background);
+            dragPaths.Should().BeEquivalentTo(files[..2].Select(file => Path.Combine(repository.Module.WorkingDir, file.Name)));
+            control.SelectedGitItems.Should().BeEquivalentTo(files[..2]);
+
+            window.MouseDown(second, MouseButton.Left);
+            control.SelectedGitItems.Should().BeEquivalentTo(files[..2]);
+            window.MouseUp(second, MouseButton.Left);
+            control.SelectedGitItems.Should().Equal(files[1]);
+        }
+        finally
+        {
+            window.Close();
+            DiffListSortService.Instance.DiffListSorting = previousSort;
+        }
+    }
+
+    private static Point GetFileRowPoint(Window window, ItemsControl view, int index)
+    {
+        Control row = view.ContainerFromIndex(index)!;
+        Control hit = row is TreeViewItem
+            ? row.GetVisualDescendants().OfType<ContentPresenter>()
+                .First(presenter => presenter.Name == "PART_HeaderPresenter")
+            : row;
+        return hit.TranslatePoint(new Point(hit.Bounds.Width / 2, hit.Bounds.Height / 2), window)!.Value;
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
     [TestCase("lstFiles", true)]
     [TestCase("lstFiles", false)]
     [TestCase("tvDiffFiles", true)]
@@ -2448,24 +2677,51 @@ public sealed class FileStatusListTests
         GitItemStatus first = new("src/first.cs") { IsChanged = true, IsTracked = true };
         GitItemStatus second = new("readme.md") { IsChanged = true, IsTracked = true };
 
-        control.SetDiffs(
-            [new FileStatusWithDescription(null, revision, "Diff with parent", [first, second])],
-            isFileTreeMode: false);
+        Window host = new() { Width = 320, Height = 220, Content = control };
+        host.Show();
+        try
+        {
+            control.SetDiffs(
+                [new FileStatusWithDescription(null, revision, "Diff with parent", [first, second])],
+                isFileTreeMode: false);
+            Dispatcher.UIThread.RunJobs();
+            host.UpdateLayout();
 
-        TreeView diffTree = control.FindControl<TreeView>("tvDiffFiles")!;
-        DiffTreeNode header = diffTree.Items.Cast<DiffTreeNode>().Single();
-        header.Text.Should().Be("(2) Diff with parent");
-        header.IsGroupHeader.Should().BeTrue();
-        header.Item.Should().BeNull();
-        header.IsExpanded.Should().BeTrue();
-        header.Children.SelectMany(Flatten).Count(node => node.Item is not null).Should().Be(2);
-        diffTree.IsVisible.Should().BeTrue();
-        control.FindControl<ListBox>("lstFiles")!.IsVisible.Should().BeFalse();
-        control.SelectedGitItem.Should().Be(first);
+            TreeView diffTree = control.FindControl<TreeView>("tvDiffFiles")!;
+            DiffTreeNode header = diffTree.Items.Cast<DiffTreeNode>().Single();
+            header.Text.Should().Be("(2) Diff with parent");
+            header.IsGroupHeader.Should().BeTrue();
+            header.Item.Should().BeNull();
+            header.IsExpanded.Should().BeTrue();
+            header.Children.SelectMany(Flatten).Count(node => node.Item is not null).Should().Be(2);
+            diffTree.IsVisible.Should().BeTrue();
+            control.FindControl<ListBox>("lstFiles")!.IsVisible.Should().BeFalse();
+            control.SelectedGitItem.Should().Be(first);
 
-        diffTree.SelectedItem = header;
+            TreeViewItem headerRow = diffTree.TreeContainerFromItem(header).Should().BeOfType<TreeViewItem>().Which;
+            Control headerPresenter = GetHeaderPresenter(headerRow);
+            TreeViewItem file = diffTree.GetVisualDescendants().OfType<TreeViewItem>()
+                .Single(row => row.DataContext is DiffTreeNode node && node.Item?.Item == second);
+            Control filePresenter = GetHeaderPresenter(file);
 
-        control.SelectedGitItem.Should().BeNull("a revision summary is not a file selection");
+            headerPresenter.TranslatePoint(default, diffTree)!.Value.X.Should().Be(6,
+                "the original diff tree omits the root-level expander slot");
+            filePresenter.TranslatePoint(default, diffTree)!.Value.X.Should().Be(20,
+                "child rows keep the source File Status indent");
+            Point click = headerPresenter.TranslatePoint(new Rect(headerPresenter.Bounds.Size).Center, host)!.Value;
+            host.MouseDown(click, MouseButton.Left);
+            host.MouseUp(click, MouseButton.Left);
+            Dispatcher.UIThread.RunJobs();
+            control.SelectedGitItem.Should().BeNull("a revision summary is not a file selection");
+        }
+        finally
+        {
+            host.Close();
+        }
+
+        static Control GetHeaderPresenter(Control row)
+            => row.GetVisualDescendants().OfType<Control>()
+                .Single(control => control.Name == "PART_HeaderPresenter" && control.FindAncestorOfType<TreeViewItem>() == row);
     }
 
     [AvaloniaTest]

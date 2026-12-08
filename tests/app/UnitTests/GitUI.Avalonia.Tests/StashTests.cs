@@ -134,6 +134,8 @@ public sealed class StashTests
             message.Focus();
             Dispatcher.UIThread.RunJobs();
 
+            Label caption = form.FindControl<Label>("messageLabel")!;
+            caption.Padding.Should().Be(default(Thickness));
             Border border = message.GetVisualDescendants()
                 .OfType<Border>().Single(item => item.Name == "PART_BorderElement");
             border.Background.Should().BeOfType<SolidColorBrush>().Which.Color
@@ -686,6 +688,8 @@ public sealed class StashTests
                 && form.View.TextEditor.Text.Contains("stashed line", StringComparison.Ordinal));
 
             form.StashMessage.Text.Should().Contain("saved work");
+            form.StashMessage.VerticalContentAlignment.Should().Be(Avalonia.Layout.VerticalAlignment.Top);
+            form.StashMessage.Padding.Should().Be(default(Thickness));
             form.Stashed.GitItemStatuses.Should().ContainSingle(item => item.Name == "tracked.txt");
             form.CaptureRenderedFrame().Should().NotBeNull("the real stash-management dialog should render headlessly");
         }

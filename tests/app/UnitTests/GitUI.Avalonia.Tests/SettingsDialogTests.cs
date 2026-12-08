@@ -7,9 +7,11 @@ using Avalonia.Controls.Platform;
 using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
 using Avalonia.Input;
+using Avalonia.Input.Raw;
 using Avalonia.Interactivity;
 using Avalonia.LogicalTree;
 using Avalonia.Media;
+using Avalonia.Media.Imaging;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
@@ -210,6 +212,9 @@ public sealed class SettingsDialogTests
             TreeView pages = tree.FindControl<TreeView>("treeView1")!;
             search.Bounds.Should().Be(new Avalonia.Rect(0, 8, 200, 23));
             pages.Bounds.Should().Be(new Avalonia.Rect(0, 39, 200, 181));
+            pages.BorderThickness.Should().Be(new Thickness(1));
+            pages.TryFindResource("GitExtensionsWindowBackgroundBrush", pages.ActualThemeVariant, out object? background).Should().BeTrue();
+            pages.Background.Should().BeSameAs(background);
         }
         finally
         {
@@ -574,6 +579,31 @@ public sealed class SettingsDialogTests
         SettingsPageHeader header = accessor.CurrentPage.Should().BeOfType<SettingsPageHeader>().Subject;
         header.GetTestAccessor().Page.Should().BeSameAs(page);
         page.GetTitle().Should().Be("Colors");
+    }
+
+    [AvaloniaTest]
+    public void Colors_settings_should_keep_the_native_checkbox_spacing_and_theme_controls()
+    {
+        using FormSettings form = new();
+        form.Show();
+        try
+        {
+            form.GotoPage(ColorsSettingsPage.GetPageReference());
+            Dispatcher.UIThread.RunJobs();
+            form.UpdateLayout();
+
+            SettingsPageHeader header = form.GetTestAccessor().CurrentPage.Should().BeOfType<SettingsPageHeader>().Which;
+            ColorsSettingsPage page = header.GetTestAccessor().Page.Should().BeOfType<ColorsSettingsPage>().Which;
+            StackPanel options = page.FindControl<StackPanel>("tlpnlRevisionGraph")!;
+            options.Children.OfType<CheckBox>().Select(check => check.Bounds.Top).Should().Equal(3, 28, 53, 78, 103, 128);
+            GroupBox group = page.FindControl<GroupBox>("gbRevisionGraph")!;
+            group.GetVisualDescendants().OfType<Border>().First().CornerRadius.Should().Be(default(CornerRadius));
+            page.FindControl<ComboBox>("_NO_TRANSLATE_cbSelectTheme")!.Bounds.Width.Should().Be(213);
+        }
+        finally
+        {
+            form.Close();
+        }
     }
 
     [AvaloniaTest]
@@ -981,6 +1011,60 @@ public sealed class SettingsDialogTests
     }
 
     [AvaloniaTest]
+    [TestCase(1.25)]
+    [TestCase(1.5)]
+    public void Browse_settings_tables_should_fit_the_output_history_caption_and_help_icon(double renderScaling)
+    {
+        using FormBrowseRepoSettingsPage page = new();
+        Grid general = page.FindControl<Grid>("tlpnlGeneral")!;
+        Grid tabs = page.FindControl<Grid>("tlpnlTabs")!;
+        SettingsCheckBox outputHistory = page.FindControl<SettingsCheckBox>("chkShowOutputHistoryAsTab")!;
+        Window window = new() { Content = page.GuiControl, Width = 780, Height = 710 };
+        window.SetRenderScaling(renderScaling);
+        window.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+            outputHistory.Measure(Avalonia.Size.Infinity);
+            tabs.ColumnDefinitions[0].ActualWidth.Should().BeGreaterThanOrEqualTo(outputHistory.DesiredSize.Width - 1);
+            general.ColumnDefinitions[0].ActualWidth.Should().BeApproximately(tabs.ColumnDefinitions[0].ActualWidth, 1);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(1.25)]
+    [TestCase(1.5)]
+    public void Shell_extension_settings_should_fill_the_page_and_keep_the_context_list_inside_it(double renderScaling)
+    {
+        using ShellExtensionSettingsPage page = new();
+        Grid layout = page.FindControl<Grid>("tlpnlMain")!;
+        GroupBox integration = page.FindControl<GroupBox>("gbExplorerIntegration")!;
+        ListBox entries = page.FindControl<ListBox>("_NO_TRANSLATE_chlMenuEntries")!;
+        Window window = new() { Content = page.GuiControl, Width = 890, Height = 655 };
+        window.SetRenderScaling(renderScaling);
+        window.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+            integration.TranslatePoint(default, page)!.Value.Y.Should().BeApproximately(page.Padding.Top + integration.Margin.Top, 1);
+            page.FindControl<Button>("RegisterButton")!.Padding.Should().Be(default(Thickness));
+            page.FindControl<Button>("UnregisterButton")!.Padding.Should().Be(default(Thickness));
+            double listBottom = entries.TranslatePoint(default, layout)!.Value.Y + entries.Bounds.Height;
+            listBottom.Should().BeLessThanOrEqualTo(layout.Bounds.Height);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
     public void General_tables_should_align_the_privacy_link_with_the_clone_destination()
     {
         using GeneralSettingsPage page = new();
@@ -1357,6 +1441,41 @@ public sealed class SettingsDialogTests
         header.GetTestAccessor().Page.Should().BeSameAs(appearance);
         accessor.SettingsTreeView.SettingsPages.OfType<ColorsSettingsPage>().Should().ContainSingle();
         appearance.GetTitle().Should().Be("Appearance");
+    }
+
+    [AvaloniaTest]
+    public void Appearance_settings_should_align_fields_with_the_widest_spanning_caption()
+    {
+        using FormSettings form = new();
+        form.Show();
+        try
+        {
+            form.GotoPage(AppearanceSettingsPage.GetPageReference());
+            Dispatcher.UIThread.RunJobs();
+            form.UpdateLayout();
+
+            SettingsPageHeader header = form.GetTestAccessor().CurrentPage.Should().BeOfType<SettingsPageHeader>().Which;
+            AppearanceSettingsPage page = header.GetTestAccessor().Page.Should().BeOfType<AppearanceSettingsPage>().Which;
+            ComboBox truncate = page.FindControl<ComboBox>("truncatePathMethod")!;
+            ComboBox avatar = page.FindControl<ComboBox>("AvatarProvider")!;
+            ComboBox language = page.FindControl<ComboBox>("Language")!;
+            double valueLeft = truncate.TranslatePoint(default, page)!.Value.X;
+            avatar.TranslatePoint(default, page)!.Value.X.Should().Be(valueLeft);
+            language.TranslatePoint(default, page)!.Value.X.Should().Be(valueLeft);
+            avatar.Bounds.Width.Should().Be(truncate.Bounds.Width);
+            language.Bounds.Width.Should().Be(truncate.Bounds.Width);
+
+            CheckBox showBranchName = page.FindControl<CheckBox>("chkShowRepoCurrentBranch")!;
+            Grid.GetColumnSpan(showBranchName).Should().Be(2);
+            showBranchName.Measure(Size.Infinity);
+            Grid general = page.FindControl<Grid>("tlpnlGeneral")!;
+            (general.ColumnDefinitions[0].ActualWidth + general.ColumnDefinitions[1].ActualWidth)
+                .Should().BeGreaterThanOrEqualTo(showBranchName.DesiredSize.Width);
+        }
+        finally
+        {
+            form.Close();
+        }
     }
 
     [AvaloniaTest]
@@ -2875,6 +2994,127 @@ public sealed class SettingsDialogTests
     }
 
     [AvaloniaTest]
+    [NonParallelizable]
+    public async Task Script_icon_input_should_replace_both_sources_and_reopen_the_escaped_script_name()
+    {
+        using AppSettingsTestScope settings = new();
+        using GitModuleTestHelper repository = new("script icon");
+        string iconPath = Path.Combine(repository.TemporaryPath, "custom icon.png");
+        using (RenderTargetBitmap icon = new(new PixelSize(9, 11)))
+        {
+            icon.Save(iconPath, PngBitmapEncoderOptions.Default);
+        }
+
+        ScriptsManager manager = new();
+        manager.GetScripts().Clear();
+        ScriptInfo script = new() { Name = "Initial", Icon = "EditFile", Command = "git", Arguments = "version" };
+        manager.GetScripts().Add(script);
+        IImage original = script.GetIcon()!;
+        string? selectedName = null;
+        await EditAsync(manager, (window, page) =>
+        {
+            TextBox name = page.FindControl<TextBox>("txtName")!;
+            Enter(window, name, "&Build && Test");
+            ComboBox picker = page.FindControl<ComboBox>("cbxIcon")!;
+            object embedded = picker.Items[picker.SelectedIndex + 1]!;
+            selectedName = (((string? Name, IImage? Image))embedded).Name;
+            selectedName.Should().NotBeNullOrEmpty().And.NotBe("EditFile");
+            picker.BringIntoView();
+            picker.Focus().Should().BeTrue();
+            window.PressKey(Key.Down, PhysicalKey.ArrowDown);
+            picker.SelectedItem.Should().Be(embedded);
+            ListBox rowList = page.FindControl<ListBox>("lvScripts")!;
+            IImage? namedIcon = GetPreview();
+            namedIcon.Should().NotBeSameAs(original).And.NotBeNull();
+            TextBox iconFile = page.FindControl<TextBox>("txtIconFilePath")!;
+            if (OperatingSystem.IsWindows())
+            {
+                string associatedFile = Path.Combine(repository.TemporaryPath, "associated.txt");
+                File.WriteAllText(associatedFile, "local association fixture");
+                WinFormsShims.IIconExtractor? previous = WinFormsShims.ShimHost.IconExtractor;
+                WinFormsShims.ShimHost.IconExtractor = new AssociatedFileIconExtractor();
+                try
+                {
+                    Enter(window, iconFile, associatedFile);
+                    GetPreview().Should().NotBeSameAs(namedIcon).And.BeAssignableTo<Bitmap>()
+                        .Which.PixelSize.Should().Be(new PixelSize(16, 16));
+                }
+                finally
+                {
+                    WinFormsShims.ShimHost.IconExtractor = previous;
+                }
+            }
+
+            Enter(window, iconFile, iconPath);
+            GetPreview()!.Size.Should().Be(new Size(9, 11));
+            return Task.CompletedTask;
+
+            IImage? GetPreview()
+            {
+                using IDisposable? current = window.CaptureRenderedFrame();
+                return rowList.ContainerFromIndex(0)!.GetVisualDescendants().OfType<Image>().Single().Source;
+            }
+        });
+
+        new ScriptsManager().GetScripts().Should().ContainSingle().Which.GetIcon()!.Size.Should().Be(new Size(9, 11));
+        ScriptsManager reopened = new();
+        ScriptInfo persisted = reopened.GetScripts().Single();
+        persisted.Icon.Should().Be(selectedName);
+        persisted.IconFilePath.Should().Be(iconPath);
+        persisted.GetDisplayName().Should().Be("Build & Test");
+        await EditAsync(reopened, (window, page) =>
+        {
+            TextBox path = page.FindControl<TextBox>("txtIconFilePath")!;
+            path.Text.Should().Be(iconPath);
+            window.ClickControl(path);
+            window.PressKey(Key.A, PhysicalKey.A, RawInputModifiers.Control);
+            window.PressKey(Key.Back, PhysicalKey.Backspace);
+            return Task.CompletedTask;
+        });
+        ScriptInfo restored = new ScriptsManager().GetScripts().Single();
+        restored.IconFilePath.Should().BeNullOrEmpty();
+        restored.GetIcon()!.Size.Should().NotBe(new Size(9, 11));
+
+        static void Enter(Window window, TextBox input, string text)
+        {
+            window.ClickControl(input);
+            window.PressKey(Key.A, PhysicalKey.A, RawInputModifiers.Control);
+            window.KeyTextInput(text);
+        }
+
+        static async Task EditAsync(ScriptsManager scripts, Func<Window, ScriptsSettingsPage, Task> change)
+        {
+            IServiceProvider services = Substitute.For<IServiceProvider>();
+            services.GetService(typeof(IScriptsManager)).Returns(scripts);
+            ScriptsSettingsPage page = new(services);
+            page.LoadSettings();
+            Button save = new() { Content = "OK" };
+            DockPanel layout = new();
+            DockPanel.SetDock(save, Dock.Bottom);
+            layout.Children.Add(save);
+            layout.Children.Add(page);
+            using InitializedTestForm window = new() { Width = 1000, Height = 830, Content = layout, AcceptButton = save };
+            save.Click += (_, _) =>
+            {
+                page.SaveSettings();
+                window.Close();
+            };
+            window.Show();
+            try
+            {
+                using IDisposable? frame = window.CaptureRenderedFrame();
+                await change(window, page);
+                window.ClickControl(save);
+                window.IsVisible.Should().BeFalse();
+            }
+            finally
+            {
+                window.Close();
+            }
+        }
+    }
+
+    [AvaloniaTest]
     public void Scripts_settings_should_roundtrip_every_serialized_field()
     {
         ScriptInfo original = new()
@@ -3075,6 +3315,19 @@ public sealed class SettingsDialogTests
             try
             {
                 page.LoadSettings();
+                Dispatcher.UIThread.RunJobs();
+                window.UpdateLayout();
+                settings.BorderThickness.Should().Be(new Thickness(1));
+                Color initialForeground = hotkey.Foreground.Should().BeAssignableTo<ISolidColorBrush>().Which.Color;
+                initialForeground.R.Should().BeGreaterThan(initialForeground.G);
+                initialForeground.R.Should().BeGreaterThan(initialForeground.B);
+                settings.Items.Cast<HotkeySettings>().Select(item => item.Name).Should().ContainInOrder(
+                    GitUI.Editor.FileViewer.HotkeySettingsName,
+                    FormResolveConflicts.HotkeySettingsName,
+                    RevisionDiffControl.HotkeySettingsName,
+                    FormStash.HotkeySettingsName);
+                settings.ContainerFromIndex(0)!.Bounds.Height.Should().BeInRange(15, 16);
+
                 int browseIndex = settings.Items.Cast<HotkeySettings>()
                     .Select((setting, index) => (setting, index))
                     .Single(item => item.setting.Name == FormBrowse.HotkeySettingsName)
@@ -3240,26 +3493,24 @@ public sealed class SettingsDialogTests
             CheckBox useLocalChangesAction = page.FindControl<CheckBox>("chkUseLocalChangesAction")!;
             CheckBox dontShowHelpImages = page.FindControl<CheckBox>("chkDontSHowHelpImages")!;
             CheckBox alwaysShowAdvancedOptions = page.FindControl<CheckBox>("chkAlwaysShowAdvOpt")!;
-            CheckBox autoNormaliseBranchName = page.FindControl<CheckBox>("chkAutoNormaliseBranchName")!;
+            SettingsCheckBox autoNormaliseBranchName = page.FindControl<SettingsCheckBox>("chkAutoNormaliseBranchName")!;
             ComboBox autoNormaliseSymbol = page.FindControl<ComboBox>("cboAutoNormaliseSymbol")!;
             Control updatesGroup = page.FindControl<Control>("grpUpdates")!;
-            Control consoleEmulatorRow = page.FindControl<Control>("_NO_TRANSLATE_ConsoleEmulatorRow")!;
-            CheckBox consoleEmulator = page.FindControl<CheckBox>("chkConsoleEmulator")!;
+            SettingsCheckBox consoleEmulator = page.FindControl<SettingsCheckBox>("chkConsoleEmulator")!;
             CheckBox checkForUpdates = page.FindControl<CheckBox>("chkCheckForUpdates")!;
-            CheckBox checkForReleaseCandidates = page.FindControl<CheckBox>("chkCheckForRCVersions")!;
+            SettingsCheckBox checkForReleaseCandidates = page.FindControl<SettingsCheckBox>("chkCheckForRCVersions")!;
             CheckBox commitAndPushForcedWhenAmend = page.FindControl<CheckBox>("chkCommitAndPushForcedWhenAmend")!;
 
             alwaysShowCheckoutDialog.IsChecked.Should().BeTrue();
             useLocalChangesAction.IsChecked.Should().BeFalse();
             dontShowHelpImages.IsChecked.Should().BeTrue();
             alwaysShowAdvancedOptions.IsChecked.Should().BeFalse();
-            autoNormaliseBranchName.IsChecked.Should().BeFalse();
+            autoNormaliseBranchName.Checked.Should().BeFalse();
             autoNormaliseSymbol.IsEnabled.Should().BeFalse();
             autoNormaliseSymbol.SelectedItem!.ToString().Should().Be("-");
             updatesGroup.IsVisible.Should().BeTrue();
-            consoleEmulatorRow.IsVisible.Should().BeTrue();
             consoleEmulator.IsVisible.Should().BeTrue();
-            consoleEmulator.IsChecked.Should().BeTrue();
+            consoleEmulator.Checked.Should().BeTrue();
             checkForUpdates.IsVisible.Should().BeTrue();
             checkForReleaseCandidates.IsVisible.Should().BeTrue();
 
@@ -3267,12 +3518,12 @@ public sealed class SettingsDialogTests
             useLocalChangesAction.IsChecked = true;
             dontShowHelpImages.IsChecked = false;
             alwaysShowAdvancedOptions.IsChecked = true;
-            autoNormaliseBranchName.IsChecked = true;
+            autoNormaliseBranchName.Checked = true;
             autoNormaliseSymbol.IsEnabled.Should().BeTrue();
             autoNormaliseSymbol.SelectedItem = autoNormaliseSymbol.Items
                 .Cast<object>()
                 .Single(item => item.ToString() == "(none)");
-            consoleEmulator.IsChecked = false;
+            consoleEmulator.Checked = false;
             commitAndPushForcedWhenAmend.IsChecked = true;
             page.SaveSettings();
 
@@ -3400,7 +3651,7 @@ public sealed class SettingsDialogTests
             page.SaveSettings();
 
             AppSettings.DontConfirmAmend.Value.Should().BeTrue();
-            AppSettings.DontConfirmUndoLastCommit.Value.Should().BeTrue();
+            AppSettings.DontConfirmUndoLastCommit.Value.Should().BeFalse("the original Checked getter treats Indeterminate as checked");
             AppSettings.DontConfirmCommitIfNoBranch.Value.Should().BeTrue();
             AppSettings.DontConfirmRebase.Value.Should().BeFalse();
             AppSettings.DontConfirmFetchAndPruneAll.Value.Should().BeTrue();

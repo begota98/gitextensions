@@ -3,6 +3,8 @@
         xmlns:compat="using:GitUI.Compat"
         xmlns:properties="using:GitUI.Properties"
         xmlns:usercontrols="clr-namespace:GitUI.UserControls"
+        CanMinimize="False"
+        CanMaximize="False"
         x:Class="GitUI.CommandsDialogs.FormCreateBranch"
         Width="570" Height="386"
         MinWidth="570" MinHeight="386"
@@ -61,7 +63,7 @@
                                                Margin="2" MinWidth="293" Height="150" />
 
         <HeaderedContentControl x:Name="grpOrphan"
-                                Classes="gitextensions-group-box"
+                                Classes="gitextensions-group-box gitextensions-native-group-border"
                                 Grid.Row="4" Grid.ColumnSpan="2"
                                 Margin="3" Height="57"
                                 Header="Orphan">

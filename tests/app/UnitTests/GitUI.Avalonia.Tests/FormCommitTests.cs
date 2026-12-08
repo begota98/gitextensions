@@ -1,4 +1,4 @@
-﻿using System.ComponentModel.Design;
+using System.ComponentModel.Design;
 using System.Diagnostics;
 using System.Reflection;
 using System.Text;
@@ -6,6 +6,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Controls.Platform;
+using Avalonia.Controls.Primitives;
 using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
 using Avalonia.Input;
@@ -50,6 +51,144 @@ public sealed class FormCommitTests
     private AppSettingsTestScope _settingsScope = null!;
     private ServiceContainer _serviceContainer = null!;
     private string _workingDirectory = null!;
+
+    [AvaloniaTest]
+    public async Task Commit_input_should_amend_the_committed_tree_and_reopen_its_message_history()
+    {
+        const string originalMessage = "Input-driven initial commit";
+        const string amendedMessage = "Input-driven amended commit";
+        AppSettings.CloseProcessDialog.Value = true;
+        AppSettings.CommitDialogShowOnlyMyMessages.Value = false;
+        GitModule module = CreateRepositoryWithTwoUnstagedChanges();
+        ObjectId baseCommit = module.GetCurrentCheckout();
+        ObjectId? firstCommit = null;
+
+        using (FormCommit form = new(new GitUICommands(_serviceContainer, module)))
+        {
+            form.Show();
+            try
+            {
+                FileStatusList unstaged = form.FindControl<FileStatusList>("Unstaged")!;
+                FileStatusList staged = form.FindControl<FileStatusList>("Staged")!;
+                Button stageAll = form.FindControl<Button>("toolStageAllItem")!;
+                await WaitForCountsAsync(unstaged, 2, staged, 0);
+                form.UpdateLayout();
+                form.ClickControl(stageAll);
+                await WaitForCountsAsync(unstaged, 0, staged, 2);
+                await WriteCommitAsync(form, originalMessage, baseCommit);
+                firstCommit = module.GetCurrentCheckout();
+            }
+            finally
+            {
+                form.Close();
+                await form.WaitForClosePersistenceAsync();
+            }
+        }
+
+        using (FormCommit form = new(new GitUICommands(_serviceContainer, module)))
+        {
+            form.Show();
+            try
+            {
+                CheckBox amend = form.GetTestAccessor().Amend;
+                await WaitUntilAsync(() => amend.IsEnabled);
+                form.UpdateLayout();
+                form.ClickControl(amend);
+                amend.IsChecked.Should().BeTrue();
+                await WaitUntilAsync(() => form.GetTestAccessor().Message.Text.Contains(originalMessage, StringComparison.Ordinal));
+                using IDisposable confirmation = Window.WindowOpenedEvent.AddClassHandler<Window>((dialog, _) =>
+                {
+                    if (dialog.Classes.Contains("gitextensions-task-dialog"))
+                    {
+                        Dispatcher.UIThread.Post(() =>
+                        {
+                            Button yes = dialog.GetVisualDescendants().OfType<Button>().Single(button =>
+                                button.Content is AccessText label && label.Text == "Yes");
+                            dialog.ClickControl(yes);
+                        });
+                    }
+                });
+                await WriteCommitAsync(form, amendedMessage, firstCommit);
+                module.GetRevision(module.GetCurrentCheckout(), shortFormat: true, loadRefs: false)
+                    .Subject.Should().Be(amendedMessage);
+                module.RevParse("HEAD^").Should().Be(baseCommit);
+                module.GetAllChangedFilesWithSubmodulesStatus().Should().BeEmpty();
+            }
+            finally
+            {
+                form.Close();
+                await form.WaitForClosePersistenceAsync();
+            }
+        }
+
+        const string templateCaption = "Parity input template";
+        const string templateText = "Template subject\n\nTemplate body";
+        CommitTemplateItem.SaveToSettings([new CommitTemplateItem(templateCaption, templateText, icon: null, isRegex: false)]);
+        using FormCommit reopened = new(new GitUICommands(_serviceContainer, module)) { Width = 1200, Height = 820 };
+        reopened.Show();
+        try
+        {
+            DropDownButton history = reopened.FindControl<DropDownButton>("commitMessageToolStripMenuItem")!;
+            reopened.UpdateLayout();
+            reopened.ClickControl(history);
+            MenuFlyout flyout = (MenuFlyout)history.Flyout!;
+            await WaitUntilAsync(() => flyout.IsOpen && flyout.Items.OfType<MenuItem>().Any(item => Equals(item.Tag, amendedMessage)));
+            MenuItem entry = flyout.Items.OfType<MenuItem>().First(item => Equals(item.Tag, amendedMessage));
+            ClickMenuItem(entry);
+            reopened.GetTestAccessor().Message.Text.Should().Be(amendedMessage);
+        }
+        finally
+        {
+            reopened.Close();
+            await reopened.WaitForClosePersistenceAsync();
+        }
+
+        using FormCommit templateForm = new(new GitUICommands(_serviceContainer, module)) { Width = 1200, Height = 820 };
+        templateForm.Show();
+        try
+        {
+            DropDownButton templates = templateForm.FindControl<DropDownButton>("commitTemplatesToolStripMenuItem")!;
+            templateForm.UpdateLayout();
+            templateForm.ClickControl(templates);
+            MenuFlyout templateFlyout = (MenuFlyout)templates.Flyout!;
+            await WaitUntilAsync(() => templateFlyout.IsOpen);
+            MenuItem template = templateFlyout.Items.OfType<MenuItem>().Single(item => Equals(item.Header, templateCaption));
+            await WaitUntilAsync(() => TopLevel.GetTopLevel(template) is TopLevel popup
+                && template.TranslatePoint(template.Bounds.Center - template.Bounds.Position, popup) is not null,
+                () => $"the saved template should be realized in the open menu, focus: {templateForm.FocusManager?.GetFocusedElement()}, item parent: {template.Parent}");
+            ClickMenuItem(template);
+            templateForm.GetTestAccessor().Message.Text.Replace("\r\n", "\n", StringComparison.Ordinal).Should().Be(templateText);
+        }
+        finally
+        {
+            templateForm.Close();
+            await templateForm.WaitForClosePersistenceAsync();
+        }
+
+        return;
+
+        static void ClickMenuItem(MenuItem item)
+        {
+            TopLevel popup = TopLevel.GetTopLevel(item)!;
+            Point point = item.TranslatePoint(item.Bounds.Center - item.Bounds.Position, popup)!.Value;
+            popup.MouseDown(point, MouseButton.Left);
+            popup.MouseUp(point, MouseButton.Left);
+        }
+
+        async Task WriteCommitAsync(FormCommit form, string message, ObjectId? previous)
+        {
+            EditNetSpell editor = form.GetTestAccessor().Message;
+            TextBox input = editor.GetVisualDescendants().OfType<TextBox>().Single();
+            form.ClickControl(input);
+            form.PressKey(Key.A, PhysicalKey.A, RawInputModifiers.Control);
+            form.KeyTextInput(message);
+            editor.Text.Should().Be(message);
+            Button commit = form.FindControl<Button>("Commit")!;
+            await WaitUntilAsync(() => commit.IsEnabled);
+            form.ClickControl(commit);
+            await WaitUntilAsync(() => !form.IsVisible && module.GetCurrentCheckout() != previous);
+        }
+    }
 
     [SetUp]
     public void SetUp()
@@ -888,6 +1027,12 @@ public sealed class FormCommitTests
             Grid.GetColumn(form.FindControl<Button>("toolUnstageItem")!).Should().Be(3);
             Grid.GetColumn(form.FindControl<Button>("toolStageItem")!).Should().Be(5);
             Grid.GetColumn(form.FindControl<Button>("toolStageAllItem")!).Should().Be(7);
+            foreach (string name in new[] { "toolUnstageAllItem", "toolUnstageItem", "toolStageItem", "toolStageAllItem" })
+            {
+                Button button = form.FindControl<Button>(name)!;
+                (button.Background as Avalonia.Media.ISolidColorBrush)?.Color.A.Should().Be(0,
+                    "the source stage and unstage commands are flat ToolStrip items");
+            }
 
             Grid.GetColumn(flowCommitButtons).Should().Be(0);
             Grid.GetRowSpan(flowCommitButtons).Should().Be(2);
@@ -899,8 +1044,32 @@ public sealed class FormCommitTests
             DropDownButton templatesMenu = form.FindControl<DropDownButton>("commitTemplatesToolStripMenuItem")!;
             Grid.GetColumn(messageMenu).Should().Be(0);
             Grid.GetColumn(optionsMenu).Should().Be(2);
+            IconDropDownButton messageTool = messageMenu.Should().BeOfType<IconDropDownButton>().Which;
+            messageTool.GetVisualDescendants().OfType<Image>().Should().Contain(image => image.Source == messageTool.Icon);
+            optionsMenu.Should().BeOfType<IconDropDownButton>().Which.Icon.Should().BeNull();
+            AssertMenuCaptionFits(messageMenu, "Commit message");
+            AssertMenuCaptionFits(optionsMenu, "Options");
             templatesMenu.GetVisualAncestors().Should().Contain(toolbarCommit);
             optionsMenu.Bounds.Width.Should().BeGreaterThan(0, "Options must remain visible before toolbar overflow items");
+
+            static void AssertMenuCaptionFits(DropDownButton button, string expected)
+            {
+                TextBlock caption = button.GetVisualDescendants().OfType<TextBlock>()
+                    .Single(text => text.Text?.Replace("_", string.Empty, StringComparison.Ordinal) == expected);
+                TextBlock measured = new()
+                {
+                    Text = expected,
+                    FontFamily = caption.FontFamily,
+                    FontSize = caption.FontSize,
+                    FontStyle = caption.FontStyle,
+                    FontWeight = caption.FontWeight,
+                    UseLayoutRounding = false,
+                };
+                measured.Measure(Size.Infinity);
+                caption.Bounds.Width.Should().BeGreaterThanOrEqualTo(measured.DesiredSize.Width,
+                    "the ToolStrip caption must fit before the dropdown arrow");
+            }
+
             form.FindControl<StackPanel>("toolbarCommitInlineItems")!.IsVisible.Should().BeFalse(
                 "the source ToolStrip overflows templates at the 324-DIP Designer width");
             form.FindControl<DropDownButton>("toolbarCommitOverflow")!.IsVisible.Should().BeTrue();
@@ -2193,7 +2362,9 @@ public sealed class FormCommitTests
     }
 
     [AvaloniaTest]
-    public async Task FormCommit_reset_should_get_its_delete_choice_from_filtered_files()
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task FormCommit_reset_should_keep_the_untracked_file_and_reopen_the_selected_result(bool confirm)
     {
         AppSettings.ShowResetWorkTreeChanges.Value = true;
         GitModule module = CreateRepositoryWithTwoUnstagedChanges();
@@ -2219,7 +2390,7 @@ public sealed class FormCommitTests
                         dialogCount++;
                         canDelete = dialog.cbDeleteNewFilesAndDirectories.IsEnabled;
                         deleteSelected = dialog.cbDeleteNewFilesAndDirectories.IsChecked;
-                        Dispatcher.UIThread.Post(dialog.Close);
+                        Dispatcher.UIThread.Post(() => dialog.ClickControl(dialog.FindControl<Button>(confirm ? "btnReset" : "btnCancel")!));
                     };
                 }
             });
@@ -2237,11 +2408,31 @@ public sealed class FormCommitTests
             canDelete.Should().BeFalse();
             deleteSelected.Should().BeFalse();
             File.Exists(Path.Combine(_workingDirectory, "untracked.txt")).Should().BeTrue();
+            await WaitForCountsAsync(unstaged, confirm ? 1 : 2, staged, 0);
         }
         finally
         {
             form.Close();
             await form.WaitForClosePersistenceAsync();
+        }
+
+        using FormCommit reopened = new(new GitUICommands(_serviceContainer, module));
+        reopened.Show();
+        try
+        {
+            FileStatusList unstaged = reopened.FindControl<FileStatusList>("Unstaged")!;
+            FileStatusList staged = reopened.FindControl<FileStatusList>("Staged")!;
+            await WaitUntilAsync(() => unstaged.GitItemStatuses.Any(item => item.Name == "untracked.txt"));
+            staged.GitItemStatuses.Should().BeEmpty();
+            unstaged.GitItemStatuses.Select(item => item.Name).Should().Contain("untracked.txt");
+            unstaged.GitItemStatuses.Any(item => item.Name == "tracked.txt").Should().Be(!confirm);
+            string tracked = File.ReadAllText(Path.Combine(_workingDirectory, "tracked.txt")).ReplaceLineEndings("\n");
+            tracked.Should().Be(confirm ? "initial line\n" : "initial line\nmodified line\n");
+        }
+        finally
+        {
+            reopened.Close();
+            await reopened.WaitForClosePersistenceAsync();
         }
     }
 
@@ -2407,20 +2598,20 @@ public sealed class FormCommitTests
             ClickFileRow(form, staged, staged.GitItemStatuses[0].Name, doubleClick: true);
             await WaitForCountsAsync(unstaged, 2, staged, 0);
 
-            unstaged.SelectedGitItems = [unstaged.GitItemStatuses[0]];
+            ClickFileRow(form, unstaged, unstaged.GitItemStatuses[0].Name);
             await WaitUntilAsync(() => stageSelected.IsEnabled);
-            stageSelected.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            form.ClickControl(stageSelected);
             await WaitForCountsAsync(unstaged, 1, staged, 1);
 
-            staged.SelectedGitItems = [staged.GitItemStatuses[0]];
+            ClickFileRow(form, staged, staged.GitItemStatuses[0].Name);
             await WaitUntilAsync(() => unstageSelected.IsEnabled);
-            unstageSelected.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            form.ClickControl(unstageSelected);
             await WaitForCountsAsync(unstaged, 2, staged, 0);
 
-            stageAll.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            form.ClickControl(stageAll);
             await WaitForCountsAsync(unstaged, 0, staged, 2);
 
-            unstageAll.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            form.ClickControl(unstageAll);
             await WaitForCountsAsync(unstaged, 2, staged, 0);
 
             module.GetAllChangedFilesWithSubmodulesStatus().Should().OnlyContain(item => item.Staged == StagedStatus.WorkTree);

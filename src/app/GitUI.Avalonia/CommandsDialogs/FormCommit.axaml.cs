@@ -444,6 +444,8 @@ public sealed partial class FormCommit : GitModuleForm
 
     protected override void OnLoad(EventArgs e)
     {
+        CanMinimize = Owner is null;
+
         base.OnLoad(e);
 
         // Keep the progress bar within the height of the other status items.
@@ -607,8 +609,8 @@ public sealed partial class FormCommit : GitModuleForm
         createBranchToolStripButton.Measure(Avalonia.Size.Infinity);
         double inlineWidth = commitTemplatesToolStripMenuItem.DesiredSize.Width + createBranchToolStripButton.DesiredSize.Width;
         double availableInlineWidth = toolbarCommit.Bounds.Width
-            - commitMessageToolStripMenuItem.Width
-            - tsmiOptions.Width
+            - commitMessageToolStripMenuItem.DesiredSize.Width
+            - tsmiOptions.DesiredSize.Width
             - toolbarCommitOverflow.Width;
         bool showInline = availableInlineWidth >= inlineWidth;
         toolbarCommitInlineItems.IsVisible = showInline;
