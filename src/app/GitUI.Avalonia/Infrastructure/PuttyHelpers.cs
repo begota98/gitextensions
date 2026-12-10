@@ -1,7 +1,7 @@
-using System.Diagnostics;
 using System.Runtime.InteropServices;
 using GitCommands;
 using GitExtensions.Extensibility;
+using GitExtensions.Platform.Ssh;
 
 namespace GitUI.Infrastructure;
 
@@ -18,17 +18,14 @@ public static class PuttyHelpers
     /// <exception cref="COMException">The method was not called on the UI thread.</exception>
     public static void StartPageant(string workingDirectory)
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         // Exceptions must be thrown from the UI thread, otherwise we'll crash the app.
-        ThreadHelper.ThrowIfNotOnUIThread();
-
-        ThrowIfFileNotFound(AppSettings.Pageant, $"'{AppSettings.Pageant}'\r\n\r\n{TranslatedStrings.ErrorSshPuTTYInstalled}");
-
-        new Executable(AppSettings.Pageant, workingDirectory).Start();
+        PuttyTools.StartUtility(() =>
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            string path = AppSettings.Pageant;
+            ThrowIfFileNotFound(path, $"'{path}'\r\n\r\n{TranslatedStrings.ErrorSshPuTTYInstalled}");
+            return path;
+        }, workingDirectory);
     }
 
     /// <summary>
@@ -39,17 +36,14 @@ public static class PuttyHelpers
     /// <exception cref="COMException">The method was not called on the UI thread.</exception>
     public static void StartPuttygen(string workingDirectory)
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return;
-        }
-
         // Exceptions must be thrown from the UI thread, otherwise we'll crash the app.
-        ThreadHelper.ThrowIfNotOnUIThread();
-
-        ThrowIfFileNotFound(AppSettings.Puttygen, $"'{AppSettings.Puttygen}'\r\n\r\n{TranslatedStrings.ErrorSshPuTTYInstalled}");
-
-        new Executable(AppSettings.Puttygen, workingDirectory).Start();
+        PuttyTools.StartUtility(() =>
+        {
+            ThreadHelper.ThrowIfNotOnUIThread();
+            string path = AppSettings.Puttygen;
+            ThrowIfFileNotFound(path, $"'{path}'\r\n\r\n{TranslatedStrings.ErrorSshPuTTYInstalled}");
+            return path;
+        }, workingDirectory);
     }
 
     /// <summary>
@@ -67,15 +61,14 @@ public static class PuttyHelpers
     /// <exception cref="COMException">The method was not called on the UI thread.</exception>
     public static bool StartPageantIfConfigured(Func<string?> sshKeyFileLoader)
     {
-        if (!OperatingSystem.IsWindows())
+        // Exceptions must be thrown from the UI thread, otherwise we'll crash the app.
+        PuttyAgentMode agent = PuttyTools.GetAgentMode(() => ThreadHelper.ThrowIfNotOnUIThread());
+        if (agent == PuttyAgentMode.Unavailable)
         {
             return false;
         }
 
-        // Exceptions must be thrown from the UI thread, otherwise we'll crash the app.
-        ThreadHelper.ThrowIfNotOnUIThread();
-
-        if (!GitSshHelpers.IsPlink)
+        if (agent != PuttyAgentMode.Configured)
         {
             throw new UserExternalOperationException(TranslatedStrings.ErrorSshPuTTYWhereConfigure,
                 new ExternalOperationException(innerException: new Exception(TranslatedStrings.ErrorSshPuTTYNotConfigured)));
@@ -90,8 +83,7 @@ public static class PuttyHelpers
         if (!IsPageantRunning())
         {
             // NOTE we leave the process to dangle here
-            IProcess process = pageantExecutable.Start();
-            process.WaitForInputIdle();
+            PuttyTools.StartAgent(pageantExecutable);
         }
 
         string? sshKeyFile = sshKeyFileLoader();
@@ -102,20 +94,9 @@ public static class PuttyHelpers
 
         ThrowIfFileNotFound(sshKeyFile, $"'{sshKeyFile}'", TranslatedStrings.ErrorSshKeyNotFound);
 
-        return pageantExecutable.RunCommand(sshKeyFile.Quote(), throwOnErrorExit: false);
+        return PuttyTools.LoadKey(pageantExecutable, sshKeyFile);
 
-        static bool IsPageantRunning()
-        {
-            string pageantProcName = Path.GetFileNameWithoutExtension(AppSettings.Pageant);
-            Process[] processes = Process.GetProcessesByName(pageantProcName);
-            bool running = processes.Length != 0;
-            foreach (Process p in processes)
-            {
-                p.Dispose();
-            }
-
-            return running;
-        }
+        static bool IsPageantRunning() => PuttyTools.IsAgentRunning(AppSettings.Pageant);
     }
 
     private static void ThrowIfFileNotFound(string filePath, string errorMessage, string? heading = null)

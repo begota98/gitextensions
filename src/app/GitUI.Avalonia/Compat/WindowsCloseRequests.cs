@@ -1,6 +1,6 @@
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using Avalonia.Controls;
+using GitExtensions.Platform.Desktop;
 using ResourceManager;
 
 namespace GitUI.Compat;
@@ -14,9 +14,6 @@ internal static class WindowsCloseRequests
     // Win32 reserves the low four bits of WM_SYSCOMMAND for system use.
     internal const int SystemCommandMask = 0xfff0;
 
-    private const nint BroadcastWindow = 0xffff;
-
-    private const string CloseAllMessageName = "Global.GitExtensions.CloseAllInstances";
     private static readonly ConditionalWeakTable<TopLevel, List<Win32Properties.CustomWndProcHookCallback>> InstalledHooks = new();
 
     // parity-scaffolding: substitute native message registration and hook I/O, never form or modal state.
@@ -32,8 +29,7 @@ internal static class WindowsCloseRequests
     private static Action<uint>? _broadcastForTesting;
 
     internal static uint RegisterMessage()
-        => _registerForTesting?.Invoke(CloseAllMessageName)
-            ?? (OperatingSystem.IsWindows() ? RegisterWindowMessageW(CloseAllMessageName) : 0);
+        => _registerForTesting?.Invoke(WindowsDesktopMessages.CloseAllMessageName) ?? WindowsDesktopMessages.RegisterCloseAll();
 
     /// <summary>
     /// Posts the close-all request to every top-level window, so every running instance closes.
@@ -44,15 +40,9 @@ internal static class WindowsCloseRequests
         {
             _broadcastForTesting(message);
         }
-        else if (OperatingSystem.IsWindows())
-        {
-            PostMessageW(BroadcastWindow, message, 0, 0);
-        }
         else
         {
-            // Cross-platform constraint: other platforms have no broadcast window message, so the request
-            // reaches the windows of this instance only.
-            CloseInstalledWindows();
+            WindowsDesktopMessages.BroadcastCloseAll(message, CloseInstalledWindows);
         }
     }
 
@@ -109,13 +99,6 @@ internal static class WindowsCloseRequests
     /// </summary>
     internal static IReadOnlyList<GitExtensionsFormBase> GetOpenForms()
         => [.. ApplicationForms.GetWindows().OfType<GitExtensionsFormBase>()];
-
-    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
-    private static extern uint RegisterWindowMessageW(string name);
-
-    [DllImport("user32.dll", ExactSpelling = true)]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool PostMessageW(nint window, uint message, nint wordParameter, nint longParameter);
 
     // parity-scaffolding: observes only the external registration boundary supplied by the real Browse constructor.
     internal readonly struct TestAccessor

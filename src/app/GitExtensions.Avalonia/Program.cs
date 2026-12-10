@@ -10,6 +10,11 @@ using GitCommands.Git;
 using GitExtensions.Compat;
 using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
+using GitExtensions.Platform;
+using GitExtensions.Platform.Credentials;
+using GitExtensions.Platform.Desktop;
+using GitExtensions.Platform.Git;
+using GitExtensions.Platform.Host;
 using GitExtUtils;
 using GitUI;
 using GitUI.CommandsDialogs.SettingsDialog.Pages;
@@ -38,25 +43,32 @@ internal static class Program
     [STAThread]
     private static int Main(string[] args)
     {
+        if (GitAskPass.GetPrompt(args) is { } askPassPrompt)
+        {
+            return StartDesktop(() => CreateAvaloniaAppBuilder(() => new GitCredentialPromptApplication(askPassPrompt)), args) ?? 1;
+        }
+
         if (args.FirstOrDefault() == AvaloniaBugReportProcess.Command)
         {
             return StartDesktop(BuildBugReportApp, args) ?? 1;
         }
 
-        if (args is [GitCredentialPromptApplication.Command, string prompt] && FlatpakEnvironment.IsFlatpak())
+        if (args is [GitCredentialPromptApplication.Command, string prompt] && AppPlatform.IsFlatpak)
         {
             return StartDesktop(() => CreateAvaloniaAppBuilder(() => new GitCredentialPromptApplication(prompt)), args) ?? 1;
         }
 
-        if (args is [FlatpakCredentialStore.Command, string credentialAction] && FlatpakEnvironment.IsFlatpak())
+        if (args is [CredentialService.Command, string credentialAction])
         {
-            return FlatpakCredentialStore.Run(credentialAction);
+            return GitStartupEnvironment.RunCredentialHelper(credentialAction);
         }
 
-        if (OperatingSystem.IsLinux() && args is [LinuxLauncherActions.Argument, string desktopAction])
+        if (LinuxLauncherNative.GetDesktopAction(args) is { } desktopAction)
         {
             return LinuxLauncherShell.RunDesktopAction(desktopAction);
         }
+
+        GitAskPass.Initialize();
 
         // is this exception caused by the configuration?
         if (StartupSettingsRepair.Detect() is { } settingsRepair)
@@ -103,7 +115,7 @@ internal static class Program
         AppBuilder builder = AppBuilder.Configure(createApplication)
             .UsePlatformDetect();
 
-        if (OperatingSystem.IsLinux())
+        if (AppPlatform.IsLinux)
         {
             (LinuxDesktopBackend.Backend backend, string? diagnostic) = LinuxDesktopBackend.Select();
             if (backend == LinuxDesktopBackend.Backend.Unavailable)
@@ -187,7 +199,7 @@ internal static class Program
     {
         try
         {
-            if (OperatingSystem.IsWindows())
+            if (AppPlatform.IsWindows)
             {
                 FormFixHome.CheckHomePath();
             }
@@ -289,7 +301,7 @@ internal static class Program
             // while parsing command line arguments, it unescapes " incorrectly
             // https://github.com/gitextensions/gitextensions/issues/3489
             // On Unix a trailing quote in argv belongs to the repository path.
-            string dirArg = OperatingSystem.IsWindows() ? args[2].TrimEnd('"') : args[2];
+            string dirArg = FileSystemPath.FromCommandLineArgument(args[2]);
             if (!string.IsNullOrWhiteSpace(dirArg))
             {
                 if (!Directory.Exists(dirArg))
@@ -327,15 +339,12 @@ internal static class Program
             workingDir = FindWorkingDirectory(Environment.CurrentDirectory);
         }
 
-        return OperatingSystem.IsWindows() ? workingDir : workingDir.EnsureTrailingPathSeparator();
+        return FileSystemPath.EnsureWorkingDirectorySeparator(workingDir);
 
         static string? FindWorkingDirectory(string? path)
         {
             // The shared Windows-oriented Git lookup trims a terminal space on Unix.
-            if (!OperatingSystem.IsWindows() && Directory.Exists(path))
-            {
-                path = Path.GetFullPath(path).EnsureTrailingPathSeparator();
-            }
+            path = FileSystemPath.ProtectWorkingDirectory(path, normalizeExistingUnixPath: true);
 
             return GitModule.TryFindGitWorkingDir(path);
         }
@@ -398,13 +407,9 @@ internal static class Program
             FilePickerOpenOptions options = new()
             {
                 AllowMultiple = false,
-                FileTypeFilter = OperatingSystem.IsWindows()
-                    ?
-                    [
-                        new FilePickerFileType("git.exe") { Patterns = ["git.exe"] },
-                        new FilePickerFileType("git.cmd") { Patterns = ["git.cmd"] },
-                    ]
-                    : [new FilePickerFileType("git") { Patterns = ["git"] }],
+                FileTypeFilter = ExecutableFilePatterns.For("git", includeWindowsCommandScript: true)
+                    .Select(pattern => new FilePickerFileType(pattern) { Patterns = [pattern] })
+                    .ToArray(),
             };
             return NativePicker.PickPathAsync(owner, options, initialDirectory: null);
         }

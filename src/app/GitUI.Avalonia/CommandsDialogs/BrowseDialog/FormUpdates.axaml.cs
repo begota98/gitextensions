@@ -8,6 +8,8 @@ using Avalonia.Input;
 using Avalonia.Threading;
 using GitCommands;
 using GitExtensions.Extensibility.Translations;
+using GitExtensions.Platform;
+using GitExtensions.Platform.Update;
 using GitExtUtils;
 using GitUI.Compat;
 using GitUI.UserControls.Settings;
@@ -230,7 +232,7 @@ public partial class FormUpdates : GitExtensionsDialog
         linkChangeLog.IsVisible = true;
         linkDirectDownload.IsVisible = true;
 
-        if (OperatingSystem.IsWindows()
+        if (AppPlatform.IsWindows
             && UpdateRequired(
                 _requiredNetRuntimeVersion,
                 UserEnvironmentInformation.GetDotnetDesktopRuntimeVersions()))
@@ -238,7 +240,7 @@ public partial class FormUpdates : GitExtensionsDialog
             DisplayNetRuntimeLink(linkRequiredDotNetRuntime.Text!, _requiredNetRuntimeVersion!);
         }
 
-        if (CanInstallUpdate(OperatingSystem.IsWindows(), AppSettings.IsPortable()))
+        if (UpdateInstaller.CanInstallUpdate(AppSettings.IsPortable()))
         {
             btnUpdateNow.IsVisible = true;
             btnUpdateNow.Focus();
@@ -289,7 +291,7 @@ public partial class FormUpdates : GitExtensionsDialog
 
     private void DisplayNetRuntimeLink(string format, Version requiredNetRuntimeVersion)
     {
-        if (requiredNetRuntimeVersion is null || !OperatingSystem.IsWindows())
+        if (requiredNetRuntimeVersion is null || !AppPlatform.IsWindows)
         {
             linkRequiredDotNetRuntime.IsVisible = false;
             return;
@@ -318,7 +320,7 @@ public partial class FormUpdates : GitExtensionsDialog
         string? url = launchType switch
         {
             LaunchType.ChangeLog => releases,
-            LaunchType.DirectDownload when OperatingSystem.IsWindows() && !AppSettings.IsPortable()
+            LaunchType.DirectDownload when UpdateInstaller.CanInstallUpdate(AppSettings.IsPortable())
                 => _updateUrl,
             LaunchType.DirectDownload => releases,
             LaunchType.DotNetRuntime => _netRuntimeDownloadUrl,
@@ -347,7 +349,7 @@ public partial class FormUpdates : GitExtensionsDialog
 
     private void btnUpdateNow_Click(object? sender, EventArgs e)
     {
-        if (!CanInstallUpdate(OperatingSystem.IsWindows(), AppSettings.IsPortable()))
+        if (!UpdateInstaller.CanInstallUpdate(AppSettings.IsPortable()))
         {
             LaunchUrl(LaunchType.DirectDownload);
             return;
@@ -406,35 +408,12 @@ public partial class FormUpdates : GitExtensionsDialog
         });
     }
 
-    internal static async Task DownloadAndInstallUpdateAsync(
+    internal static Task DownloadAndInstallUpdateAsync(
         HttpClient client,
         Uri updateUri,
         Action<ProcessStartInfo> startInstaller,
         CancellationToken cancellationToken)
-    {
-        using HttpResponseMessage response = await client.GetAsync(updateUri, HttpCompletionOption.ResponseHeadersRead, cancellationToken);
-        response.EnsureSuccessStatusCode();
-
-        using TemporaryFileExport installer = new(Path.GetFileName(updateUri.LocalPath));
-
-        // HttpClient leaves the output stream to its caller. Close it before Windows Installer opens the file.
-        await using (Stream source = await response.Content.ReadAsStreamAsync(cancellationToken))
-        await using (FileStream destination = File.Create(installer.FileName))
-        {
-            await source.CopyToAsync(destination, cancellationToken);
-        }
-
-        cancellationToken.ThrowIfCancellationRequested();
-
-        string msiexecPath = Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.System), "msiexec.exe");
-        ProcessStartInfo startInfo = new(msiexecPath) { UseShellExecute = false };
-        startInfo.ArgumentList.Add("/i");
-        startInfo.ArgumentList.Add(installer.FileName);
-        startInfo.ArgumentList.Add("/qb");
-        startInfo.ArgumentList.Add("LAUNCH=1");
-        startInstaller(startInfo);
-        _ = installer.Retain();
-    }
+        => UpdateInstaller.DownloadAndInstallUpdateAsync(client, updateUri, startInstaller, cancellationToken);
 
     private void OwnerWindow_Closed(object? sender, EventArgs e)
     {
@@ -454,9 +433,6 @@ public partial class FormUpdates : GitExtensionsDialog
 
         _ownerWindow = null;
     }
-
-    private static bool CanInstallUpdate(bool isWindows, bool isPortable)
-        => isWindows && !isPortable;
 
     private static bool UpdateRequired(Version? required, IEnumerable<Version> installed)
     {

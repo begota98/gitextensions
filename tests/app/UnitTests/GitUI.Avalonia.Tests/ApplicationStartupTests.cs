@@ -6,6 +6,7 @@ using CommonTestUtils;
 using GitCommands;
 using GitExtensions;
 using GitExtensions.Compat;
+using GitExtensions.Platform.Desktop;
 using GitUI.Compat;
 using GitUI.NBugReports;
 using WinFormsShims = GitExtensions.Shims.WinForms;
@@ -150,6 +151,8 @@ public sealed class ApplicationStartupTests
             accessor.ApplicationExecutablePath = avaloniaPath;
 
             AppSettings.GetGitExtensionsFullPath().Should().Be(avaloniaPath);
+            GitExtensions.Platform.Host.ApplicationProcess.ScriptExecutable.Should()
+                .Be(OperatingSystem.IsWindows() ? avaloniaPath : Environment.ProcessPath);
         }
         finally
         {

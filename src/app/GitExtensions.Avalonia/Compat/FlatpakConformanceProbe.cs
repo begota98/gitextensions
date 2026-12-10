@@ -1,6 +1,8 @@
 using System.Diagnostics;
 using System.Text.Json;
 using GitCommands.Git.Extensions;
+using GitExtensions.Platform;
+using GitExtensions.Platform.Host;
 using GitUI.Compat;
 
 namespace GitExtensions.Compat;
@@ -65,7 +67,7 @@ internal static class FlatpakConformanceProbe
         await JsonSerializer.SerializeAsync(stream, new
         {
             schemaVersion = 1,
-            confined = FlatpakEnvironment.IsFlatpak(),
+            confined = AppPlatform.IsFlatpak,
             externalTools = new
             {
                 initialized = hostToolsInitialized,

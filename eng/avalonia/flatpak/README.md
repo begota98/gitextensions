@@ -66,22 +66,15 @@ bundled and host Git:
   host in their usual environment, including helpers that use the host keyring. Host-Git mode
   runs those helpers directly. A configured helper that has no entry for the remote is not
   replaced: Git asks in the Git Extensions prompt and the helper stores the answer.
-- **Built-in credential storage**. Git runs the application itself as its credential helper
-  (`GitExtensions.Avalonia --git-credential`). Credentials are kept in
-  `~/.var/app/<app-id>/data/GitExtensions/credentials`, a private file encrypted with AES-GCM.
-  The key is derived from the secret that the desktop's Secret portal keeps for the application
-  in the user's keyring (gnome-keyring, KWallet or oo7, as the desktop configures), so the file
-  is unreadable without the unlocked keyring. The application never receives access to the
-  host keyring itself (`org.freedesktop.secrets`). Host Git reaches the storage by starting the
-  installed application again, like the password prompt. "Forget saved credentials" erases
-  only this storage.
+- **Built-in storage (sandbox keyring)**. Git starts the application as its credential helper
+  (`GitExtensions.Avalonia --git-credential`). Libsecret keeps the encrypted keyring in
+  `~/.var/app/<app-id>/data/keyrings/default.keyring` and uses the desktop Secret portal
+  to unlock it. Host Git reaches the same keyring through the installed application.
+  **Forget saved credentials** removes entries written by Git Extensions.
 
-The built-in storage also answers when host helpers are selected but cannot be used: no host
-helper is configured, host Git is missing, or the host-command permission was withdrawn. Without
-a Secret portal, credentials are kept in memory by `git credential-cache` for one hour while the
-application runs, and nothing is written to disk. Settings states which of these applies. The two
-stores are separate; switching copies nothing. Git asks for a username and a password or token
-in the Git Extensions prompt when no store has an answer, and cancelling ends the attempt.
+The built-in storage also answers when host helpers are selected and unavailable. If the
+keyring cannot be opened, Git asks again the next time it needs the credential. Cancelling
+the Git Extensions prompt ends the operation.
 
 Without the host-command permission (`flatpak override --user
 --no-talk-name=org.freedesktop.Flatpak <app-id>`), Settings disables the host Git and host
@@ -96,11 +89,11 @@ credential smoke in a private Wayland session:
 bash eng/avalonia/flatpak/https-credentials-smoke.sh /tmp/gitextensions-flatpak-credentials
 ```
 
-The smoke needs Xvfb and xdotool. It clones from a disposable loopback Git server with bundled
+The smoke uses OpenSSL, Xvfb and xdotool. It clones from a disposable HTTPS loopback server with bundled
 Git and with host Git: through a host-only helper, through the built-in storage when the host has
-no helper and when it is selected, again after forgetting, and with the prompt cancelled. It also
-clones without the host-command permission and, with the in-memory cache, without a Secret
-portal, checking that the token is written nowhere. A small test Secret backend
+no helper and when it is selected, by fetching in a fresh Git invocation, again after forgetting, and with the prompt cancelled. It also checks that removing the host-command permission uses bundled Git and that credentials
+are requested again when the Secret portal is unavailable. It checks that legacy store files are
+removed and that no test token is written in plaintext. A small test Secret backend
 (`secret-portal-fixture.py`) stands in for the desktop's keyring behind the session's portal.
 
 Settings → Paths offers an optional host-Git launcher; bundled Git remains the default.

@@ -1,7 +1,14 @@
-﻿using Avalonia.Controls;
+using Avalonia;
+using Avalonia.Controls;
+using Avalonia.Input;
+using Avalonia.LogicalTree;
 using Avalonia.Platform.Storage;
 using GitCommands;
 using GitExtensions.Extensibility.Settings;
+using GitExtensions.Platform;
+using GitExtensions.Platform.Credentials;
+using GitExtensions.Platform.Host;
+using GitExtensions.Platform.Terminal;
 using GitUI.Compat;
 using ResourceManager;
 using WinFormsShims = GitExtensions.Shims.WinForms;
@@ -18,8 +25,8 @@ public sealed partial class GitSettingsPage : SettingsPageWithHeader
     private readonly TranslationString _envIsSetToString = new("{0} is set to: {1}");
     private readonly TranslationString _envIsNotSetString = new("{0} is not set.");
 
-    // The Flatpak-only credential choice, attached beside the host Git option.
-    private FlatpakCredentialOptions? _flatpakCredentials;
+    // Cross-platform constraint: the built-in keyring is offered on Linux.
+    private CredentialOptions? _credentials;
 
     public GitSettingsPage()
         : this(EmptyServiceProvider.Instance)
@@ -64,24 +71,24 @@ public sealed partial class GitSettingsPage : SettingsPageWithHeader
             environmentValue) + additionalText;
         GitPath.Text = AppSettings.GitCommandValue;
         LinuxToolsDir.Text = AppSettings.LinuxToolsDir;
-        _flatpakCredentials?.SettingsToPage();
+        _credentials?.SettingsToPage();
 
         base.SettingsToPage();
         return;
 
         static string FormatEnvironmentName(string name)
-            => OperatingSystem.IsWindows() ? $"%{name}%" : $"${name}";
+            => ShellCatalog.FormatEnvironmentVariable(name);
     }
 
     protected override void PageToSettings()
     {
         AppSettings.GitCommandValue = GitPath.Text ?? string.Empty;
-        if (OperatingSystem.IsWindows())
+        if (AppPlatform.IsWindows)
         {
             AppSettings.LinuxToolsDir = LinuxToolsDir.Text ?? string.Empty;
         }
 
-        _flatpakCredentials?.PageToSettings();
+        _credentials?.PageToSettings();
         base.PageToSettings();
     }
 
@@ -97,8 +104,19 @@ public sealed partial class GitSettingsPage : SettingsPageWithHeader
 
     private void ConfigurePlatformControls()
     {
-        _flatpakCredentials = FlatpakHostGit.Attach(this, GitPath);
-        if (OperatingSystem.IsWindows())
+        _credentials = FlatpakHostGit.Attach(this, GitPath);
+        if (_credentials is null && AppPlatform.IsLinux && !Design.IsDesignMode && GitPath.Parent is Grid pathsGrid)
+        {
+            using HostGitMessages messages = HostGitMessages.GetTranslated();
+            int tabIndex = pathsGrid.GetLogicalDescendants().OfType<Control>().Where(control => control.Focusable)
+                .Select(KeyboardNavigation.GetTabIndex).DefaultIfEmpty(0).Max();
+            _credentials = new CredentialOptions(this, pathsGrid, messages, tabIndex, messages.GitCredentialHelpers,
+                messages.SystemKeyring, note: null, CredentialStorageSettings.UseBuiltInStorage,
+                builtIn => CredentialStorageSettings.GetSystemStatusAsync(builtIn, messages.CredentialStatus),
+                CredentialStorageSettings.ForgetBuiltInCredentialsAsync);
+        }
+
+        if (AppPlatform.IsWindows)
         {
             return;
         }
@@ -129,7 +147,7 @@ public sealed partial class GitSettingsPage : SettingsPageWithHeader
             [
                 new FilePickerFileType("Git")
                 {
-                    Patterns = OperatingSystem.IsWindows() ? ["git.exe", "git.cmd"] : ["git"],
+                    Patterns = ExecutableFilePatterns.For("git", includeWindowsCommandScript: true),
                 },
                 FilePickerFileTypes.All,
             ],
@@ -163,7 +181,7 @@ public sealed partial class GitSettingsPage : SettingsPageWithHeader
 
     private void LinuxToolsDir_TextChanged(object? sender, EventArgs e)
     {
-        if (!IsLoadingSettings && OperatingSystem.IsWindows())
+        if (!IsLoadingSettings && AppPlatform.IsWindows)
         {
             // If user pastes text or types in the box be sure to validate and save in the settings.
             CheckSettingsLogic.SolveLinuxToolsDir(LinuxToolsDir.Text?.Trim());

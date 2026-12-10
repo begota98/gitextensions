@@ -3,7 +3,7 @@ using System.Diagnostics;
 using System.Reflection;
 using GitCommands;
 using GitExtensions.Extensibility;
-using Microsoft.Win32;
+using GitExtensions.Platform.Desktop;
 
 namespace GitUI.CommandsDialogs.SettingsDialog.ShellExtension;
 
@@ -29,26 +29,7 @@ public static class ShellExtensionManager
         /// </summary>
         /// <returns><see langword="true"/> if the extension is registered; otherwise <see langword="false"/>.</returns>
     public static bool IsRegistered()
-    {
-        if (!OperatingSystem.IsWindows())
-        {
-            return false;
-        }
-
-        return !string.IsNullOrEmpty(CommonLogic.GetRegistryValue(
-               Registry.LocalMachine,
-               @"Software\Microsoft\Windows\CurrentVersion\Shell Extensions\Approved",
-               "{3C16B20A-BA16-4156-916F-0A375ECFFE24}"))
-           && !string.IsNullOrEmpty(CommonLogic.GetRegistryValue(
-               Registry.ClassesRoot,
-               @"*\shellex\ContextMenuHandlers\GitExtensions2"))
-           && !string.IsNullOrEmpty(CommonLogic.GetRegistryValue(
-               Registry.ClassesRoot,
-               @"Directory\shellex\ContextMenuHandlers\GitExtensions2"))
-           && !string.IsNullOrEmpty(CommonLogic.GetRegistryValue(
-               Registry.ClassesRoot,
-               @"Directory\Background\shellex\ContextMenuHandlers\GitExtensions2"));
-    }
+        => WindowsShellRegistration.IsRegistered(CommonLogic.ReportRegistryAccessError);
 
     /// <summary>
         /// Register shell extensions

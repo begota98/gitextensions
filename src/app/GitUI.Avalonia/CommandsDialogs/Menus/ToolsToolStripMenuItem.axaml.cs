@@ -2,6 +2,8 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using GitCommands;
 using GitExtensions.Extensibility;
+using GitExtensions.Platform;
+using GitExtensions.Platform.Terminal;
 using GitExtUtils;
 using GitUI.CommandsDialogs.BrowseDialog;
 using GitUI.Compat;
@@ -34,7 +36,7 @@ internal partial class ToolsToolStripMenuItem : ToolStripMenuItemEx
         startAuthenticationAgentToolStripMenuItem.Click += StartAuthenticationAgentToolStripMenuItemClick;
         generateOrImportKeyToolStripMenuItem.Click += GenerateOrImportKeyToolStripMenuItemClick;
 
-        if (!OperatingSystem.IsWindows())
+        if (!AppPlatform.IsWindows)
         {
             toolStripSeparator6.IsVisible = false;
             PuTTYToolStripMenuItem.IsVisible = false;
@@ -123,18 +125,20 @@ internal partial class ToolsToolStripMenuItem : ToolStripMenuItemEx
     // Cross-platform constraint: a confined app cannot execute a host terminal.
     private void gitBashToolStripMenuItem_Click(object? sender, EventArgs e)
     {
-        if (OperatingSystem.IsWindows())
+        IShellDescriptor? selected = gitBashToolStripMenuItem.Tag as IShellDescriptor;
+        TerminalMenuAction action = TerminalLauncher.SelectMenuAction(selected is not null, fallbackOnWindows: false);
+        if (action == TerminalMenuAction.Ignore)
         {
-            if (gitBashToolStripMenuItem.Tag is not IShellDescriptor shell)
-            {
-                return;
-            }
+            return;
+        }
 
+        if (action == TerminalMenuAction.OpenShell && selected is { } shell)
+        {
             try
             {
                 Validates.NotNull(shell.ExecutablePath);
 
-                UICommands.GetRequiredService<ITerminalLauncher>().LaunchShell(UICommands.Module.WorkingDir, shell.ExecutablePath);
+                UICommands.GetRequiredService<ITerminalLauncher>().LaunchShell(UICommands.Module.WorkingDir, shell.ExecutablePath); // throwOnErrorExit would redirect the output
             }
             catch (Exception exception)
             {
@@ -148,7 +152,7 @@ internal partial class ToolsToolStripMenuItem : ToolStripMenuItemEx
         {
             UICommands.GetRequiredService<ITerminalLauncher>().Launch(UICommands.Module.WorkingDir);
         }
-        catch (PlatformNotSupportedException exception) when (FlatpakEnvironment.IsFlatpak())
+        catch (PlatformNotSupportedException exception) when (AppPlatform.IsFlatpak)
         {
             MessageBoxes.FailedToRunShell(OwnerForm, "Git bash", exception);
         }

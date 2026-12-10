@@ -110,7 +110,7 @@ $buildArguments = @('-m:1', '-nr:false', '-p:CreateHardLinksForCopyLocalIfPossib
 $adapterArguments = @('--', 'NUnit.AssemblySelectLimit=100000')
 
 # Paths that can never reach the WinForms solution. Anything else, unknown paths included, builds it.
-$cannotAffectWinForms = '^(src/app/GitUI\.Avalonia/|src/app/GitExtensions\.Avalonia/|src/app/GitExtensions\.Shims\.WinForms/|tests/app/UnitTests/GitUI\.Avalonia\.Tests/|eng/avalonia/|eng/tools/|GitExtensions\.Avalonia\.slnx$)'
+$cannotAffectWinForms = '^(src/app/GitUI\.Avalonia/|src/app/GitExtensions\.Avalonia/|src/app/GitExtensions\.Platform/|src/app/GitExtensions\.Shims\.WinForms/|tests/app/UnitTests/GitUI\.Avalonia\.Tests/|eng/avalonia/|eng/tools/|GitExtensions\.Avalonia\.slnx$)'
 # Paths that cannot change what the Avalonia build and its tests do. These standalone tools have no product consumers.
 $cannotAffectProduct = '^eng/avalonia/(portmap\.json|parity-ledger\.json|framework-adaptations\.json|[^/]+\.(md|ps1))$|^eng/tools/(?:ParityFix|ParityInventory)(?:\.Tests)?/'
 # Paths that cannot change the source inventory. The portmap, ledger and adaptations can.
@@ -319,10 +319,11 @@ function Read-InventorySummary([string]$Inventory) {
 function Assert-FlatpakCredentialEvidence([string]$Directory) {
     $resultsPath = Join-Path $Directory 'results.txt'
     $expected = @(
-        'bundled helper=passed fallback=passed builtin=passed forget=passed cancel=128'
-        'host helper=passed fallback=passed builtin=passed forget=passed cancel=128'
+        'legacy-store removed=passed'
+        'bundled helper=passed fallback=passed builtin=passed fetch=passed forget=passed cancel=128'
+        'host helper=passed fallback=passed builtin=passed fetch=passed forget=passed cancel=128'
         'no-host-permission bundled=passed builtin=passed'
-        'no-portal cache=passed disk=unchanged')
+        'no-portal requested-again=passed disk=unchanged')
     if (-not (Test-Path -LiteralPath $resultsPath -PathType Leaf) -or
         ((@(Get-Content -LiteralPath $resultsPath) -join '|') -cne ($expected -join '|'))) {
         throw "Incomplete Flatpak credential smoke evidence: $resultsPath"
@@ -580,10 +581,34 @@ if ($needsFilter -and [string]::IsNullOrWhiteSpace($focusedFilter)) { throw 'Thi
 
 # Marks each leg to run, skip or reuse.
 $priorRuns = Get-PriorRuns
+$retryFlatpak = $null
+if ($Level -eq 'Exit' -and $IncludeFlatpak -and -not $Only -and -not $NoReuse -and $env:GITEXTENSIONS_RETRY_FLATPAK_EXIT) {
+    $retryFlatpak = $priorRuns | Where-Object {
+        $_.id -eq $env:GITEXTENSIONS_RETRY_FLATPAK_EXIT -and $_.level -eq 'Exit' -and
+        $_.status -eq 'failed' -and -not $_.partial -and -not $_.commentOnly
+    } | Select-Object -First 1
+    if (-not $retryFlatpak -or @($retryFlatpak.legs | Where-Object status -NE 'passed').Count -ne 1 -or
+        -not @($retryFlatpak.legs | Where-Object { $_.name -eq 'flatpak' -and $_.status -eq 'failed' }).Count) {
+        throw 'A Flatpak retry needs a full Exit receipt in which only the Flatpak leg failed.'
+    }
+
+    $retryChanges = Get-ChangedPaths $retryFlatpak.tree $tree
+    if ($null -eq $retryChanges -or @($retryChanges | Where-Object { $_ -notmatch '^eng/avalonia/(gate\.ps1$|flatpak/)' }).Count) {
+        throw 'A Flatpak retry can reuse evidence only when changes are limited to the Flatpak harness and gate.'
+    }
+}
+
 foreach ($leg in $legs) {
     $leg | Add-Member -NotePropertyName Reused -NotePropertyValue $null -Force
     if (-not $leg.PSObject.Properties['Skip']) { $leg | Add-Member -NotePropertyName Skip -NotePropertyValue $null -Force }
     if (-not $leg.PSObject.Properties['TestFilter']) { $leg | Add-Member -NotePropertyName TestFilter -NotePropertyValue $null -Force }
+    if ($retryFlatpak -and $leg.Name -ne 'flatpak') {
+        $prior = @($retryFlatpak.legs | Where-Object { $_.name -eq $leg.Name -and $_.status -eq 'passed' -and $_.filter -eq $leg.TestFilter })
+        if ($prior.Count -ne 1) { throw "The Exit retry has no matching passed $($leg.Name) leg." }
+        $leg.Reused = [pscustomobject]@{ run = $retryFlatpak.id; result = $prior[0] }
+        continue
+    }
+
     if ($leg.Skip -or $CommentOnly -or $NoReuse -or $Only -or $Level -ne 'Batch') { continue }
     foreach ($run in $priorRuns) {
         if ($run.commentOnly) { continue }

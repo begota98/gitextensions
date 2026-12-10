@@ -9,6 +9,8 @@ using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Threading;
 using GitCommands.UserRepositoryHistory;
+using GitExtensions.Platform;
+using GitExtensions.Platform.Desktop;
 using GitUI;
 using GitUI.Compat;
 using GitUI.UserControls;
@@ -208,6 +210,7 @@ public sealed class LinuxLauncherShellTests
     {
         string? previousDataHome = Environment.GetEnvironmentVariable("XDG_DATA_HOME");
         string? previousHostDataHome = Environment.GetEnvironmentVariable("HOST_XDG_DATA_HOME");
+        using IDisposable platform = AppPlatform.GetTestAccessor().Replace(confined);
         string? previousFlatpakId = Environment.GetEnvironmentVariable("FLATPAK_ID");
         string dataHome = Path.Join(_directory, "standalone-data");
         string hostDataHome = Path.Join(_directory, "host-data");

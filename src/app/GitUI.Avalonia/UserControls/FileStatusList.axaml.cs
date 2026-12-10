@@ -23,6 +23,7 @@ using GitCommands.Git;
 using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
 using GitExtensions.Extensibility.Translations;
+using GitExtensions.Platform.Host;
 using GitExtUtils;
 using GitUI.CommandsDialogs;
 using GitUI.Compat;
@@ -356,10 +357,7 @@ public partial class FileStatusList : GitModuleControl
     {
         base.OnRuntimeLoad();
         ReloadHotkeys();
-        if (OperatingSystem.IsWindows())
-        {
-            VisualStudioIntegration.Init();
-        }
+        VisualStudioIntegration.Init();
     }
 
     // Wire up events to respond to Settings changes

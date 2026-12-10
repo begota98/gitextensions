@@ -10,6 +10,7 @@ using GitCommands;
 using GitCommands.UserRepositoryHistory;
 using GitExtensions.Extensibility.Git;
 using GitExtensions.Extensibility.Translations;
+using GitExtensions.Platform.Host;
 using GitUI.CommandsDialogs.BrowseDialog;
 using GitUI.Compat;
 using GitUI.Properties;
@@ -281,10 +282,7 @@ internal sealed class WorkingDirectoryToolStripSplitButton : IconSplitButton, IT
             splitter.SplitRecentRepos(recentRepositoryHistory, pinnedRepos, pinnedRepos);
 
             // A case-sensitive filesystem can hold another repository with the same spelling and different case.
-            StringComparison comparison = OperatingSystem.IsWindows()
-                ? StringComparison.InvariantCultureIgnoreCase
-                : StringComparison.Ordinal;
-            RecentRepoInfo? ri = pinnedRepos.Find(e => e.Repo.Path.Equals(path, comparison));
+            RecentRepoInfo? ri = pinnedRepos.Find(e => FileSystemPath.Comparer.Equals(e.Repo.Path, path));
 
             button.Content = PathUtil.GetDisplayPath(ri?.Caption ?? path);
 

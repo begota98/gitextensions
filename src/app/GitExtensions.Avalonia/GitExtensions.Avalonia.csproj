@@ -2,7 +2,8 @@
 
   <PropertyGroup>
     <!-- Cross-platform Avalonia entry point. -->
-    <OutputType>Exe</OutputType>
+    <!-- The askpass apphost inherits the GUI subsystem and writes to redirected stdout. -->
+    <OutputType>WinExe</OutputType>
     <StartupObject>GitExtensions.Program</StartupObject>
     <IsPublishable>true</IsPublishable>
     <TargetFramework>net10.0</TargetFramework>
@@ -10,6 +11,19 @@
     <RootNamespace>GitExtensions</RootNamespace>
     <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
+
+  <!-- Git and OpenSSH pass only the prompt argument. A second apphost gives that invocation its own identity. -->
+  <Target Name="AddAskPassAppHost"
+          BeforeTargets="AssignTargetPaths"
+          DependsOnTargets="_GetAppHostPaths"
+          Condition="'$(UseAppHost)' == 'true' and '$(PublishSingleFile)' != 'true'">
+    <ItemGroup Condition="'$(AppHostIntermediatePath)' != ''">
+      <None Include="$(AppHostIntermediatePath)"
+            Link="$(AssemblyName).AskPass$(_NativeExecutableExtension)"
+            CopyToOutputDirectory="PreserveNewest"
+            CopyToPublishDirectory="PreserveNewest" />
+    </ItemGroup>
+  </Target>
 
   <ItemGroup>
     <Content Include="$(RepoRoot)setup\assets\Dictionaries\*.dic"
@@ -38,7 +52,7 @@
     <ProjectReference Include="..\..\plugins\AutoCompileSubmodules\GitExtensions.Plugins.AutoCompileSubmodules.csproj"
                       ReferenceOutputAssembly="false"
                       AdditionalProperties="BuildAvalonia=true" />
-    <ProjectReference Include="..\..\plugins\BackgroundFetch\GitExtensions.Plugins.BackgroundFetch.csproj"
+    <ProjectReference Include="..\..\plugins\BackgroundFetch.Avalonia\GitExtensions.Plugins.BackgroundFetch.Avalonia.csproj"
                       ReferenceOutputAssembly="false"
                       AdditionalProperties="BuildAvalonia=true" />
     <ProjectReference Include="..\..\plugins\CreateLocalBranches\GitExtensions.Plugins.CreateLocalBranches.csproj"
@@ -131,5 +145,12 @@
     <!-- The independent reporter entry point needs the executable identity and startup context. -->
     <Compile Include="..\BugReporter.Avalonia\Program.cs" Link="BugReporter\Program.cs" />
   </ItemGroup>
+
+  <ItemGroup>
+    <AdditionalFiles Include="$(RepoRoot)\eng\avalonia\BannedSymbols.Port.txt" Visible="false" />
+    <ProjectReference Include="..\GitExtensions.Platform\GitExtensions.Platform.csproj" />
+  </ItemGroup>
+
+  <Import Project="$(RepoRoot)eng/avalonia/PortSourceGuards.targets" />
 
 </Project>

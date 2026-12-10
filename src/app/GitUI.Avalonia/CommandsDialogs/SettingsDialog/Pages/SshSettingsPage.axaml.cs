@@ -1,10 +1,11 @@
-﻿using System.Runtime.Versioning;
 using Avalonia.Controls;
 using Avalonia.Platform.Storage;
 using GitCommands;
 using GitExtensions.Extensibility.Settings;
+using GitExtensions.Platform;
+using GitExtensions.Platform.Git;
+using GitExtensions.Platform.Ssh;
 using GitUI.Compat;
-using Microsoft.Win32;
 
 namespace GitUI.CommandsDialogs.SettingsDialog.Pages;
 
@@ -46,7 +47,7 @@ public sealed partial class SshSettingsPage : SettingsPageWithHeader
         {
             OpenSSH.IsChecked = true;
         }
-        else if (OperatingSystem.IsWindows() && GitSshHelpers.IsPlink)
+        else if (PuttyTools.IsPlink)
         {
             Putty.IsChecked = true;
         }
@@ -76,7 +77,7 @@ public sealed partial class SshSettingsPage : SettingsPageWithHeader
                 : OtherSsh.Text ?? string.Empty;
 
         // Set persistent settings as well as the env var used by Git
-        GitSshHelpers.SetGitSshEnvironmentVariable(path);
+        GitProcessEnvironment.ConfigureSsh(path);
         AppSettings.SshPath = path;
         base.PageToSettings();
     }
@@ -94,51 +95,14 @@ public sealed partial class SshSettingsPage : SettingsPageWithHeader
         EnableSshOptions();
     }
 
-    [SupportedOSPlatform("windows")]
     private static IEnumerable<string> GetPuttyLocations()
     {
-        string? configured = Environment.GetEnvironmentVariable("GITEXT_PUTTY");
-        if (!string.IsNullOrEmpty(configured))
-        {
-            yield return configured;
-        }
-
-        string? programFiles = Environment.GetEnvironmentVariable("ProgramFiles");
-        string? programFilesX86 = Environment.Is64BitOperatingSystem
-            ? Environment.GetEnvironmentVariable("ProgramFiles(x86)")
-            : null;
-        if (!string.IsNullOrEmpty(programFiles))
-        {
-            yield return Path.Join(programFiles, "PuTTY");
-            yield return Path.Join(programFiles, "TortoiseGit", "bin");
-            yield return Path.Join(programFiles, "TortoiseSvn", "bin");
-        }
-
-        if (!string.IsNullOrEmpty(programFilesX86))
-        {
-            yield return Path.Join(programFilesX86, "PuTTY");
-            yield return Path.Join(programFilesX86, "TortoiseGit", "bin");
-            yield return Path.Join(programFilesX86, "TortoiseSvn", "bin");
-        }
-
         // Old(?) uninstaller
-        string? registryLocation = GitUI.CommandsDialogs.SettingsDialog.CommonLogic.GetRegistryValue(
-            Registry.LocalMachine,
-            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\PuTTY_is1",
-            "InstallLocation");
-        if (!string.IsNullOrEmpty(registryLocation))
-        {
-            yield return registryLocation;
-        }
+        return PuttyTools.GetInstallDirectories(CommonLogic.ReportRegistryAccessError);
     }
 
     public bool AutoFindPuttyPaths()
     {
-        if (!OperatingSystem.IsWindows())
-        {
-            return false;
-        }
-
         return GetPuttyLocations().Any(AutoFindPuttyPathsInDir);
     }
 
@@ -196,8 +160,8 @@ public sealed partial class SshSettingsPage : SettingsPageWithHeader
     private void EnableSshOptions()
     {
         bool useOther = Other.IsChecked == true;
-        bool usePutty = Putty.IsChecked == true && OperatingSystem.IsWindows();
-        Putty.IsVisible = OperatingSystem.IsWindows();
+        bool usePutty = Putty.IsChecked == true && AppPlatform.IsWindows;
+        Putty.IsVisible = AppPlatform.IsWindows;
         groupBox2.IsVisible = usePutty;
         OtherSsh.IsEnabled = useOther;
         OtherSshBrowse.IsEnabled = useOther;

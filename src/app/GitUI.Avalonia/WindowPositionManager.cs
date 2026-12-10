@@ -1,6 +1,7 @@
 ﻿using System.Diagnostics;
 using System.Drawing;
 using Avalonia.Controls;
+using GitExtensions.Platform.Desktop;
 using Point = System.Drawing.Point;
 
 namespace GitUI;
@@ -206,13 +207,11 @@ internal sealed class WindowPositionManager : IWindowPositionManager
     }
 
     internal static bool SupportsProgrammaticPositioning
-        => SupportsProgrammaticPositioningFor(
-            OperatingSystem.IsLinux(),
-            Environment.GetEnvironmentVariable("WAYLAND_DISPLAY"));
+        => LinuxDesktopBackend.SupportsProgrammaticPositioning;
 
     // parity-scaffolding: Makes the platform decision deterministic in the cross-platform base-layer tests.
     internal static bool SupportsProgrammaticPositioningFor(bool isLinux, string? waylandDisplay)
-        => !isLinux || string.IsNullOrWhiteSpace(waylandDisplay);
+        => LinuxDesktopBackend.SupportsProgrammaticPositioningFor(isLinux, waylandDisplay);
 
     internal static int GetDeviceDpi(Window form)
         => (int)Math.Round(96 * form.RenderScaling);

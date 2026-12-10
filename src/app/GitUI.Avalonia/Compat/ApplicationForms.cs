@@ -1,11 +1,12 @@
 using System.Runtime.CompilerServices;
-using System.Runtime.InteropServices;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Interactivity;
+using GitExtensions.Platform;
+using GitExtensions.Platform.Desktop;
 
 namespace GitUI.Compat;
 
@@ -66,12 +67,12 @@ public static class ApplicationForms
         get
         {
             IEnumerable<Window> windows = GetWindows();
-            if (_activeWindowForTesting is null && !OperatingSystem.IsWindows())
+            if (_activeWindowForTesting is null && !AppPlatform.IsWindows)
             {
                 return windows.FirstOrDefault(window => window.IsActive);
             }
 
-            nint activeWindow = _activeWindowForTesting?.Invoke() ?? GetActiveWindow();
+            nint activeWindow = _activeWindowForTesting?.Invoke() ?? WindowsDesktopMessages.GetActiveWindow();
             return activeWindow == 0
                 ? null
                 : windows.FirstOrDefault(window => GetHandle(window) == activeWindow);
@@ -122,9 +123,6 @@ public static class ApplicationForms
         => Application.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop
             ? desktop.Windows.Concat(OpenWindows).Distinct()
             : OpenWindows;
-
-    [DllImport("user32.dll", ExactSpelling = true)]
-    private static extern nint GetActiveWindow();
 
     // parity-scaffolding: replaces only native window handles and the native active-window query.
     internal readonly struct TestAccessor

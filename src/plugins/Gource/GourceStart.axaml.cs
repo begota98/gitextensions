@@ -2,6 +2,7 @@ using System.Diagnostics;
 using Avalonia.Platform.Storage;
 using GitCommands;
 using GitExtensions.Extensibility.Git;
+using GitExtensions.Platform.Host;
 using GitExtUtils;
 using GitUI;
 using GitUI.Avatars;
@@ -149,7 +150,8 @@ public partial class GourceStart : ResourceManager.GitExtensionsFormBase
 
         await Task.WhenAll(authors.Select(DownloadImageAsync));
 
-        return gourceAvatarsDir;
+        // Cross-platform constraint: the host Gource process needs the host path to the avatar directory.
+        return ExternalToolLauncher.Current.ShareDirectory(gourceAvatarsDir);
 
         async Task DownloadImageAsync((string email, string name) author)
         {
@@ -179,7 +181,7 @@ public partial class GourceStart : ResourceManager.GitExtensionsFormBase
         {
             FileTypeFilter =
             [
-                new FilePickerFileType("Gource") { Patterns = OperatingSystem.IsWindows() ? ["gource.exe"] : ["gource"] },
+                new FilePickerFileType("Gource") { Patterns = ExecutableFilePatterns.For("gource") },
             ],
         };
         string? selectedPath = NativePicker.PickPath(this, options, Path.GetDirectoryName(GourcePath.Text));

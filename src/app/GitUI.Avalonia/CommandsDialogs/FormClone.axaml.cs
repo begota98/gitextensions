@@ -8,6 +8,8 @@ using GitCommands.Git;
 using GitCommands.UserRepositoryHistory;
 using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
+using GitExtensions.Platform.Host;
+using GitExtensions.Platform.Ssh;
 using GitExtUtils;
 using GitUI.Compat;
 using GitUI.HelperDialogs;
@@ -262,7 +264,7 @@ public sealed partial class FormClone : GitExtensionsDialog
             string dirTo = Path.Combine(destination, _NO_TRANSLATE_NewDirectory.Text ?? string.Empty);
 
             // A trailing separator protects literal spaces from the shared URI and clone argument normalization.
-            bool needsTrailingSeparator = !OperatingSystem.IsWindows() && char.IsWhiteSpace(dirTo[^1]);
+            bool needsTrailingSeparator = FileSystemPath.HasSignificantTrailingWhitespace(dirTo);
 
             // this will fail if the path is anyhow invalid
             string repositoryPath = needsTrailingSeparator
@@ -304,8 +306,7 @@ public sealed partial class FormClone : GitExtensionsDialog
             string from = GetFromText();
 
             // A separator preserves literal Unix source whitespace through the shared clone argument trim.
-            bool preserveSourceWhitespace = !OperatingSystem.IsWindows() && Path.IsPathFullyQualified(from)
-                && char.IsWhiteSpace(from[^1]);
+            bool preserveSourceWhitespace = Path.IsPathFullyQualified(from) && FileSystemPath.HasSignificantTrailingWhitespace(from);
             bool literalSourceFile = preserveSourceWhitespace && File.Exists(from);
             string sourcePath = preserveSourceWhitespace && (literalSourceFile || Directory.Exists(from))
                 ? from.EnsureTrailingPathSeparator()
@@ -413,13 +414,13 @@ public sealed partial class FormClone : GitExtensionsDialog
     {
         this.InvokeAndForget(() =>
         {
-            if (!IsVisible || !LoadSSHKey.IsVisible || !GitSshHelpers.IsPlink)
+            if (!IsVisible || !LoadSSHKey.IsVisible || !PuttyTools.IsPlink)
             {
                 return;
             }
 
             string? sshKeyFile = BrowseForPrivateKey.Browse(this);
-            if (!GitSshHelpers.IsPlink)
+            if (!PuttyTools.IsPlink)
             {
                 return;
             }
@@ -432,7 +433,7 @@ public sealed partial class FormClone : GitExtensionsDialog
 
     private void FormCloneLoad(object sender, EventArgs e)
     {
-        LoadSSHKey.IsVisible = OperatingSystem.IsWindows() && GitSshHelpers.IsPlink;
+        LoadSSHKey.IsVisible = PuttyTools.IsPlink;
     }
 
     private void FromSelectedIndexChanged(object sender, EventArgs e)
@@ -583,7 +584,7 @@ public sealed partial class FormClone : GitExtensionsDialog
             }
 
             // The portable dialog uses PuTTY recovery only for the configured Windows Plink client.
-            bool plink = OperatingSystem.IsWindows() && GitSshHelpers.IsPlink;
+            bool plink = PuttyTools.IsPlink;
             RemoteActionResult<IReadOnlyList<IGitRef>> branchList;
             if (string.IsNullOrWhiteSpace(errorOutput))
             {

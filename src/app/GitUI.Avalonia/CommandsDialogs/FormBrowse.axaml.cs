@@ -20,6 +20,9 @@ using GitExtensions.Extensibility.Git;
 using GitExtensions.Extensibility.Plugins;
 using GitExtensions.Extensibility.Settings;
 using GitExtensions.Extensibility.Translations;
+using GitExtensions.Platform;
+using GitExtensions.Platform.Host;
+using GitExtensions.Platform.Terminal;
 using GitExtUtils;
 using GitExtUtils.GitUI.Theming;
 using GitUI.Avatars;
@@ -1748,9 +1751,9 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
     // Cross-platform constraint: a confined app cannot execute a host terminal.
     private void userShell_Click(object? sender, EventArgs e)
     {
-        if (OperatingSystem.IsWindows()
-            && (sender as Control)?.Tag is IShellDescriptor shell
-            && shell.ExecutablePath is { } executablePath)
+        IShellDescriptor? selected = (sender as Control)?.Tag as IShellDescriptor;
+        if (TerminalLauncher.SelectMenuAction(selected?.ExecutablePath is not null, fallbackOnWindows: true) == TerminalMenuAction.OpenShell
+            && selected is { ExecutablePath: { } executablePath } shell)
         {
             try
             {
@@ -1768,7 +1771,7 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
         {
             UICommands.GetRequiredService<ITerminalLauncher>().Launch(Module.WorkingDir);
         }
-        catch (PlatformNotSupportedException exception) when (FlatpakEnvironment.IsFlatpak())
+        catch (PlatformNotSupportedException exception) when (AppPlatform.IsFlatpak)
         {
             MessageBoxes.FailedToRunShell(this, "Git bash", exception);
         }

@@ -95,6 +95,7 @@ children that have been re-parented.
 On macOS, the build compiles a small native launcher that creates the process group before
 executing Git. The launcher preserves the command PID and redirected streams so cancellation
 uses the same process-tree behavior as Linux.
+Interactive terminal sessions on Linux use the inherited Git credential configuration.
 Tools > Git bash opens an external terminal in the repository directory. Linux uses the
 `TERMINAL` environment variable when set, then `xdg-terminal-exec` to honor the desktop's
 configured default terminal, followed by `x-terminal-emulator`, GNOME Terminal, Konsole, or
@@ -276,11 +277,23 @@ Process dialogs use the configured terminal when **Use Console Emulator for cons
 command dialogs** is enabled under **Advanced** settings. Choose Plain text in Console style or
 turn the option off to use redirected output. With the option off, the output uses the application's
 monospace font setting. Redirected output also takes over if a terminal cannot start.
-Flatpak keeps the configured Git executable selection. For HTTPS Git operations, both
-bundled Git and host Git use the configured host credential helpers by default; **Settings →
-Paths → Credentials** can switch to built-in storage that the desktop's Secret portal unlocks.
-The built-in storage also answers when the host has no helper or cannot be reached. Git
-Extensions shows a prompt for the username and password or token if no store supplies credentials.
+On Windows, macOS and Linux outside Flatpak, Git Extensions ships a companion askpass apphost
+for Git and OpenSSH. Ordinary launches use the main executable. Git keeps its normal precedence
+for `GIT_ASKPASS` and `core.askPass`. Git Extensions preserves an inherited custom `SSH_ASKPASS`
+and restores the user's original value in terminals. If a Windows
+Git Extensions installation supplies `GitExtSshAskPass.exe`, the shared Git launcher still uses
+that helper. PuTTY keeps its own prompts. Flatpak uses its packaged credential prompt.
+
+By default, Git uses the configured credential helpers. On Linux the application can use
+libsecret for built-in storage through **Settings → Paths → Credentials**. Outside Flatpak,
+libsecret uses the desktop's system keyring.
+In Flatpak, it uses the sandbox keyring unlocked by the Secret portal. Both bundled and
+host Git in Flatpak can use the host credential helpers or built-in storage. The built-in
+storage also answers when a host helper cannot be reached. Git Extensions prompts for a
+username and password or token when the selected helper supplies no credential. An operation
+you start can unlock the keyring or show a credential prompt. On Linux, automatic Background Fetch
+runs suppress interactive authentication and keyring unlocking. On Windows and macOS, Background
+Fetch uses the ordinary Git environment.
 Other command-dialog
 executables can use the host terminal when the host-shell option is enabled.
 
@@ -429,6 +442,9 @@ project. After an intended rendering change, regenerate the images by running th
 once with the environment variable `GITEXT_UPDATE_GOLDEN_IMAGES=1`, review the new
 images, and commit them.
 
+The Linux gate requires the `secret-tool` CLI to verify that Git Extensions can read credentials
+written by another libsecret client. On Debian and Ubuntu, install `libsecret-tools`.
+
 Windows runtime validation through the Exit gate requires PowerShell hosted on
 .NET 10 or later. It tests the registry boundary before launching the application,
 then uses a disposable process-local HKCU hive. It compares the user's real Git
@@ -446,6 +462,20 @@ Extensions - named control fields and event handlers, no view models. Framework-
 sources are compiled directly from `src/app/GitUI` as links. `src/app/GitExtensions.Shims.WinForms`
 provides headless stand-ins for the few Windows Forms types referenced by the shared
 engine projects.
+
+## Packaging Git and credentials
+
+Ship Git 2.43.0 or newer, or declare it as a dependency for native packages. On Windows
+and macOS, Git continues to use the configured credential helpers. A Windows installer,
+portable package, or MSIX uses the same Git helper policy, as does the macOS application bundle.
+A sandboxed Mac App Store package is outside the current build targets.
+
+On Linux, make the libsecret runtime available for the optional built-in keyring
+(libsecret-1-0 on Debian and Ubuntu, libsecret on RPM distributions). A desktop Secret
+Service provides the keyring for unconfined packages, including AppImage and classic
+snap. The Flatpak runtime includes libsecret and uses the XDG Secret portal to unlock
+its own keyring. Retain the desktop portal and GTK backend for the Flatpak interaction
+routes. Strict snap confinement is outside the current build targets.
 
 ## Notes for contributors
 

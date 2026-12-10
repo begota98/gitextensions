@@ -2,6 +2,8 @@ using System.ComponentModel.Design;
 using GitCommands;
 using GitCommands.UserRepositoryHistory;
 using GitExtensions.Extensibility.Git;
+using GitExtensions.Platform.Host;
+using GitExtensions.Platform.Terminal;
 using GitExtUtils;
 using GitUI.CommandsDialogs;
 using GitUI.CommandsDialogs.BrowseDialog.DashboardControl;
@@ -21,6 +23,7 @@ public static class ServiceContainerRegistry
 {
     public static void RegisterServices(ServiceContainer serviceContainer)
     {
+        PlatformToolLocator.ConfigureApplicationDiscovery(() => !Avalonia.Controls.Design.IsDesignMode);
         ScriptsManager scriptsManager = new();
         OutputHistoryModel outputHistoryModel = new(AppSettings.OutputHistoryDepth);
         serviceContainer.GetRequiredService<ISubscribableTraceListener>().TraceReceived += (in string message) =>

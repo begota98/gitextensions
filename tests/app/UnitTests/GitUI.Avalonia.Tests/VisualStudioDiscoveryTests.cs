@@ -1,8 +1,9 @@
-﻿using System.Reflection;
+using System.Reflection;
 using System.Runtime.Loader;
 using System.Text;
 using Avalonia.Headless.NUnit;
 using GitExtensions.Extensibility;
+using GitExtensions.Platform.Desktop;
 using GitUI;
 using GitUI.CommandsDialogs;
 using Microsoft.VisualStudio.Threading;
@@ -14,6 +15,11 @@ namespace GitExtensionsTests;
 [NonParallelizable]
 public sealed class VisualStudioDiscoveryTests
 {
+    [Test]
+    [Platform(Exclude = "Win")]
+    public void Installer_path_should_be_unavailable_off_Windows()
+        => VisualStudioDiscovery.VsWherePath().Should().BeNull();
+
     [AvaloniaTest]
     [TestCase(false, false)]
     [TestCase(true, false)]
@@ -38,8 +44,9 @@ public sealed class VisualStudioDiscoveryTests
             .FirstOrDefault(assembly => AssemblyName.ReferenceMatchesDefinition(assembly.GetName(), name));
         try
         {
+            Assembly platform = context.LoadFromAssemblyPath(typeof(VisualStudioDiscovery).Assembly.Location);
+            Type boundary = platform.GetType(typeof(VisualStudioDiscovery).FullName!, throwOnError: true)!;
             Assembly assembly = context.LoadFromAssemblyPath(typeof(FormBrowse).Assembly.Location);
-            Type boundary = assembly.GetType("GitUI.Compat.VisualStudioDiscovery", throwOnError: true)!;
             TaskCompletionSource locationRead = new(TaskCreationOptions.RunContinuationsAsynchronously);
             boundary.GetField("VsWherePath", BindingFlags.Static | BindingFlags.NonPublic)!
                 .SetValue(null, (Func<string>)(() =>

@@ -5,6 +5,7 @@ using GitCommands;
 using GitCommands.Git;
 using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
+using GitExtensions.Platform.Host;
 using GitUI.Compat;
 using GitUI.NBugReports;
 using Microsoft.VisualStudio.Threading;
@@ -230,9 +231,7 @@ public sealed partial class GitStatusMonitor : IDisposable
 
         // FileSystemWatcher uses the platform separator. Normalize Windows paths for the portable regex.
         ReadOnlySpan<char> relativePath = path[(gitDir.Length + 1)..];
-        return OperatingSystem.IsWindows()
-            ? FsMonitorDaemonPathRegex.IsMatch(relativePath.ToString().Replace('\\', '/'))
-            : FsMonitorDaemonPathRegex.IsMatch(relativePath);
+        return FsMonitorDaemonPathRegex.IsMatch(FileSystemPath.WithPosixSeparators(relativePath));
     }
 
     /// <summary>

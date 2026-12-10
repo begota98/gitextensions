@@ -1,4 +1,3 @@
-﻿using System.Diagnostics;
 using System.Text;
 using Avalonia;
 using Avalonia.Controls;
@@ -7,6 +6,8 @@ using Avalonia.Threading;
 using GitCommands;
 using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
+using GitExtensions.Platform.Host;
+using GitExtensions.Platform.Terminal;
 using GitUI.CommandsDialogs;
 using GitUI.Compat;
 using Form = Avalonia.Controls.Window;
@@ -156,15 +157,7 @@ internal sealed class UIReporter : IBugReporter
         // in : git config --global -add safe.directory 'd:/folder/to/repo with space in name'
         // out: git config --global -add safe.directory "d:/folder/to/repo with space in name"
         static string ReplaceRepoPathQuotes(string command)
-        {
-            if (!OperatingSystem.IsWindows() || !command.EndsWith('\''))
-            {
-                return command;
-            }
-
-            int quoteIndex = command.IndexOf('\'');
-            return quoteIndex < 0 ? command : @$"{command[..quoteIndex]}""{command[(quoteIndex + 1)..^1]}""";
-        }
+            => ShellCatalog.ReplaceRepoPathQuotes(command);
     }
 
     private static TaskDialogPage CreateErrorReport(Exception exception, string rootError, StringBuilder text, OperationInfo operationInfo)
@@ -268,17 +261,7 @@ internal sealed class UIReporter : IBugReporter
     private static void RestartGE()
     {
         // Skipping the 1st parameter that, starting from .NET, contains the path to application dll (instead of exe)
-        ProcessStartInfo pi = new(Environment.ProcessPath!)
-        {
-            WorkingDirectory = Environment.CurrentDirectory,
-            UseShellExecute = false,
-        };
-        foreach (string argument in Environment.GetCommandLineArgs().Skip(1))
-        {
-            pi.ArgumentList.Add(argument);
-        }
-
-        Process.Start(pi);
+        ApplicationProcess.Restart();
         Environment.Exit(0);
     }
 

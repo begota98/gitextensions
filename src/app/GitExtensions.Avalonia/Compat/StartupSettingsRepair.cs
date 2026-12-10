@@ -3,6 +3,7 @@ using System.Configuration;
 using System.Diagnostics;
 using System.Xml;
 using GitCommands;
+using GitExtensions.Platform.Host;
 using GitExtensions.Shims.WinForms;
 
 namespace GitExtensions.Compat;
@@ -125,26 +126,10 @@ internal sealed class StartupSettingsRepair
             => messages.Show(owner: null, text, Caption, MessageBoxButtons.OK, MessageBoxIcon.Error, MessageBoxDefaultButton.Button1);
     }
 
-    internal static void Restart()
-    {
-        string executable = Environment.ProcessPath ?? throw new InvalidOperationException("Could not find the Git Extensions executable.");
-        ProcessStartInfo start = CreateRestartStartInfo(executable, Environment.GetCommandLineArgs());
-        using Process process = Process.Start(start) ?? throw new InvalidOperationException("Could not restart Git Extensions.");
-    }
+    internal static void Restart() => ApplicationProcess.Restart();
 
     internal static ProcessStartInfo CreateRestartStartInfo(string executable, string[] commandLine)
-    {
-        ProcessStartInfo start = new(executable) { UseShellExecute = false };
-
-        // The managed entry assembly is argv[0] when the executable is the .NET host.
-        int firstArgument = Path.GetFileNameWithoutExtension(executable).Equals("dotnet", StringComparison.OrdinalIgnoreCase) ? 0 : 1;
-        foreach (string argument in commandLine.Skip(firstArgument))
-        {
-            start.ArgumentList.Add(argument);
-        }
-
-        return start;
-    }
+        => ApplicationProcess.CreateRestartStartInfo(executable, commandLine);
 
     private static XmlException? ReadXmlError(string file)
     {

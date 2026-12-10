@@ -10,6 +10,10 @@ using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
 using GitExtensions.Extensibility.Plugins;
 using GitExtensions.Extensibility.Settings;
+using GitExtensions.Platform;
+using GitExtensions.Platform.Desktop;
+using GitExtensions.Platform.Host;
+using GitExtensions.Platform.Terminal;
 using GitExtensions.Shims.WinForms;
 using GitExtUtils;
 using GitUI.CommandsDialogs;
@@ -108,41 +112,8 @@ public sealed class GitUICommands : IGitUICommands
 
     public void StartBatchFileProcessDialog(string batchFile)
     {
-        bool useWindowsBatch = OperatingSystem.IsWindows();
-        string extension = useWindowsBatch ? ".cmd" : ".sh";
-        string tempFile = Path.Join(Path.GetTempPath(), $"GitExtensions-{Guid.NewGuid():N}{extension}");
-
-        try
+        BatchScript.Run(batchFile, (process, arguments) =>
         {
-            FileStreamOptions streamOptions = new()
-            {
-                Access = FileAccess.Write,
-                Mode = FileMode.CreateNew,
-                Options = FileOptions.SequentialScan,
-                Share = FileShare.None,
-            };
-            if (!useWindowsBatch)
-            {
-                streamOptions.UnixCreateMode = UnixFileMode.UserRead | UnixFileMode.UserWrite;
-            }
-
-            using (FileStream stream = new(tempFile, streamOptions))
-            using (StreamWriter writer = new(stream, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false)))
-            {
-                if (useWindowsBatch)
-                {
-                    writer.WriteLine("@prompt $G");
-                }
-
-                writer.Write(batchFile);
-            }
-
-            string process = useWindowsBatch
-                ? Environment.GetEnvironmentVariable("COMSPEC") ?? "cmd.exe"
-                : "/bin/sh";
-            ArgumentString arguments = useWindowsBatch
-                ? $"/D /C {tempFile.Quote()}"
-                : tempFile.Quote();
             IWin32Window? owner = null;
             if (AvaloniaApplication.Current?.ApplicationLifetime is IClassicDesktopStyleApplicationLifetime desktop)
             {
@@ -158,11 +129,7 @@ public sealed class GitUICommands : IGitUICommands
                 input: null,
                 useDialogSettings: true,
                 process: process);
-        }
-        finally
-        {
-            File.Delete(tempFile);
-        }
+        });
     }
 
     public bool StartCommandLineProcessDialog(IWin32Window? owner, IGitCommand command)
@@ -1905,11 +1872,11 @@ public sealed class GitUICommands : IGitUICommands
     {
         GitConfigSettings globalSettings = new(new Executable(AppSettings.GitCommand), GitSettingLevel.Global);
         string? coreEditor = globalSettings.GetValue("core.editor");
-        StringComparison comparison = OperatingSystem.IsWindows() ? StringComparison.OrdinalIgnoreCase : StringComparison.Ordinal;
+        StringComparison comparison = FileSystemPath.Comparison;
 
         // The shared install directory can belong to WinForms. Match the portable command that configured this editor.
         string currentCommand = CommandsDialogs.SettingsDialog.EditorHelper.GetBuiltInEditorCommand();
-        string? appHostCommand = FlatpakEnvironment.IsFlatpak()
+        string? appHostCommand = AppPlatform.IsFlatpak
             ? null
             : CommandsDialogs.SettingsDialog.EditorHelper.FormatBuiltInEditorCommand(processPath: null, entryAssembly: null);
         if (coreEditor is not null && (string.Equals(coreEditor, currentCommand, comparison)
@@ -2105,7 +2072,7 @@ public sealed class GitUICommands : IGitUICommands
         }
 
         // Windows can expose the same worktree under an 8.3 alias. Resolve only the existing root.
-        if (OperatingSystem.IsWindows() && new FormFileHistoryController().TryGetExactPath(
+        if (new FormFileHistoryController().TryGetExactPath(
             Path.TrimEndingDirectorySeparator(Module.WorkingDir), out string? exactWorkingDirectory))
         {
             string exactPrefix = exactWorkingDirectory.ToPosixPath().EnsureTrailingPathSeparator(posix: true);
@@ -2305,11 +2272,7 @@ public sealed class GitUICommands : IGitUICommands
     public IGitUICommands WithWorkingDirectory(string? workingDirectory)
     {
         // The shared path normalizer uses a URI, which trims terminal whitespace before decoding a Unix path.
-        if (!OperatingSystem.IsWindows() && workingDirectory is { Length: > 0 }
-            && char.IsWhiteSpace(workingDirectory[^1]) && Directory.Exists(workingDirectory))
-        {
-            workingDirectory = Path.GetFullPath(workingDirectory).EnsureTrailingPathSeparator();
-        }
+        workingDirectory = FileSystemPath.ProtectWorkingDirectory(workingDirectory);
 
         return new GitUICommands(_serviceProvider, new GitModule(this.GetRequiredService<IGitExecutorProvider>(), workingDirectory));
     }
