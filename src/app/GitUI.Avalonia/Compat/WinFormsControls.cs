@@ -1,7 +1,9 @@
-﻿using Avalonia.Controls;
+﻿using Avalonia;
+using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Interactivity;
 using Avalonia.Media;
+using Avalonia.Media.TextFormatting;
 using Avalonia.Threading;
 using GitExtensions.Platform;
 
@@ -16,7 +18,30 @@ namespace GitUI.Compat.WinFormsControls;
 /// </remarks>
 public class Label : TextBlock
 {
+    public static readonly StyledProperty<bool> TrimTrailingLineBreaksProperty =
+        AvaloniaProperty.Register<Label, bool>(nameof(TrimTrailingLineBreaks));
+
+    public bool TrimTrailingLineBreaks
+    {
+        get => GetValue(TrimTrailingLineBreaksProperty);
+        set => SetValue(TrimTrailingLineBreaksProperty, value);
+    }
+
     protected override Type StyleKeyOverride => typeof(TextBlock);
+
+    // WinForms AutoSize ignores empty trailing lines while retaining the translation text.
+    protected override TextLayout CreateTextLayout(string? text)
+        => base.CreateTextLayout(TrimTrailingLineBreaks ? text?.TrimEnd('\r', '\n') : text);
+
+    protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
+    {
+        base.OnPropertyChanged(change);
+        if (change.Property == TrimTrailingLineBreaksProperty)
+        {
+            InvalidateTextLayout();
+            InvalidateMeasure();
+        }
+    }
 }
 
 /// <summary>

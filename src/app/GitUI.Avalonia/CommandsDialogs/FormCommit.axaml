@@ -189,6 +189,7 @@
                       Width="171"
                       Margin="6,6,6,0">
             <compat:IconButton x:Name="Commit"
+                               Classes="gitextensions-native-dialog-action gitextensions-native-image-left"
                                Width="171"
                                Height="26"
                                Margin="0,0,0,3"
@@ -196,6 +197,7 @@
                                Content="_Commit"
                                IsEnabled="False" />
             <compat:IconButton x:Name="CommitAndPush"
+                               Classes="gitextensions-native-dialog-action gitextensions-native-image-left"
                                compat:TranslationCompat.TranslateText="False"
                                Width="171"
                                Height="26"
@@ -228,6 +230,7 @@
                         VerticalContentAlignment="Center"
                         Content="R_eset author" />
               <compat:IconButton x:Name="ResetSoft"
+                                 Classes="gitextensions-native-dialog-action gitextensions-native-image-left"
                                  compat:TranslationCompat.ToolTipPropertyName="fileTooltip"
                                  Width="159"
                                  Height="26"
@@ -237,6 +240,7 @@
                                  ToolTip.Tip="Perform a soft reset to the previous commit; leaves working directory and index untouched" />
             </StackPanel>
             <compat:IconButton x:Name="StashStaged"
+                               Classes="gitextensions-native-dialog-action gitextensions-native-image-left"
                                Width="171"
                                Height="26"
                                Margin="0,3"
@@ -244,6 +248,7 @@
                                Content="Stas_h staged changes"
                                IsVisible="False" />
             <compat:IconButton x:Name="btnResetAllChanges"
+                               Classes="gitextensions-native-dialog-action gitextensions-native-image-left"
                                Width="171"
                                Height="26"
                                Margin="0,3"
@@ -251,6 +256,7 @@
                                Content="_Reset all changes"
                                IsEnabled="False" />
             <compat:IconButton x:Name="btnResetUnstagedChanges"
+                               Classes="gitextensions-native-dialog-action gitextensions-native-image-left"
                                Width="171"
                                Height="26"
                                Margin="0,3"
@@ -259,17 +265,25 @@
                                IsEnabled="False" />
           </StackPanel>
 
-          <Grid x:Name="toolbarCommit"
-                Grid.Row="0"
-                Grid.Column="1"
-                Height="28"
-                ColumnDefinitions="Auto,*,Auto,16"
-                ClipToBounds="True">
+          <compat:NativeToolStrip x:Name="toolbarCommit"
+                                  Grid.Row="0"
+                                  Grid.Column="1"
+                                  Height="28"
+                                  GripVisible="False"
+                                  Padding="1,1,2,1"
+                                  Background="{DynamicResource GitExtensionsKnownColorControlBrush}">
+            <compat:NativeToolStrip.OverflowButton>
+              <Button x:Name="toolbarCommitOverflow"
+                      compat:TranslationCompat.TranslateText="False"
+                      Classes="gitextensions-toolbar-button gitextensions-toolbar-overflow"
+                      Width="16"
+                      MinWidth="16"
+                      Margin="0"
+                      Content="»" />
+            </compat:NativeToolStrip.OverflowButton>
             <compat:IconDropDownButton x:Name="commitMessageToolStripMenuItem"
-                                       Grid.Column="0"
                                        MinWidth="129"
                                        Height="23"
-                                       Margin="1,0,0,0"
                                        Classes="gitextensions-toolbar-button gitextensions-icon-and-text"
                                        Icon="{x:Static properties:Images.WorkingDirChanges}"
                                        Content="Commit _message">
@@ -286,7 +300,7 @@
             </compat:IconDropDownButton>
 
             <compat:IconDropDownButton x:Name="tsmiOptions"
-                                       Grid.Column="2"
+                                       compat:NativeToolStrip.ItemAlignTrailing="True"
                                        MinWidth="62"
                                        Height="23"
                                        Classes="gitextensions-toolbar-button"
@@ -294,11 +308,10 @@
               <compat:IconDropDownButton.Flyout>
                 <Flyout Placement="BottomEdgeAlignedRight"
                         FlyoutPresenterClasses="gitextensions-toolstrip-flyout">
-                  <Border Width="315"
+                  <Border Classes="gitextensions-toolstrip-flyout-body"
+                          Width="315"
                           Height="222"
                           Padding="0"
-                          Background="{DynamicResource GitExtensionsControlBackgroundBrush}"
-                          BorderBrush="{DynamicResource MenuFlyoutPresenterBorderBrush}"
                           BorderThickness="1">
                     <StackPanel Spacing="0">
                       <wf:ToolStripMenuItem x:Name="closeDialogAfterEachCommitToolStripMenuItem"
@@ -365,54 +378,28 @@
               </compat:IconDropDownButton.Flyout>
             </compat:IconDropDownButton>
 
-            <StackPanel x:Name="toolbarCommitInlineItems"
-                        Grid.Column="1"
-                        HorizontalAlignment="Left"
-                        Orientation="Horizontal"
-                        ClipToBounds="True">
-              <compat:IconDropDownButton x:Name="commitTemplatesToolStripMenuItem"
-                                         compat:TranslationCompat.UseToolTipText="True"
-                                         MinWidth="135"
-                                         Height="23"
-                                         Classes="gitextensions-toolbar-button gitextensions-icon-and-text"
-                                         Icon="{x:Static properties:Images.CommitTemplates}"
-                                         Content="Commit _templates"
-                                         ToolTip.Tip="Commit templates">
-                <compat:IconDropDownButton.Flyout>
-                  <compat:WinFormsMenuFlyout />
-                </compat:IconDropDownButton.Flyout>
-              </compat:IconDropDownButton>
+            <compat:IconDropDownButton x:Name="commitTemplatesToolStripMenuItem"
+                                       compat:TranslationCompat.UseToolTipText="True"
+                                       MinWidth="135"
+                                       Height="23"
+                                       Classes="gitextensions-toolbar-button gitextensions-icon-and-text"
+                                       Icon="{x:Static properties:Images.CommitTemplates}"
+                                       Content="Commit _templates"
+                                       ToolTip.Tip="Commit templates">
+              <compat:IconDropDownButton.Flyout>
+                <compat:WinFormsMenuFlyout />
+              </compat:IconDropDownButton.Flyout>
+            </compat:IconDropDownButton>
 
-              <compat:IconButton x:Name="createBranchToolStripButton"
-                                 compat:TranslationCompat.UseToolTipText="True"
-                                 Width="101"
-                                 Height="23"
-                                 Classes="gitextensions-toolbar-button"
-                                 Icon="{x:Static properties:Images.BranchCreate}"
-                                 Content="Create _branch"
-                                 ToolTip.Tip="Create branch" />
-            </StackPanel>
-
-            <DropDownButton x:Name="toolbarCommitOverflow"
-                            compat:TranslationCompat.TranslateText="False"
-                            Grid.Column="3"
-                            Width="16"
-                            Height="23"
-                            Classes="gitextensions-toolbar-button gitextensions-native-toolstrip-drop-down-button"
-                            HorizontalContentAlignment="Center"
-                            Content="»">
-              <DropDownButton.Flyout>
-                <compat:WinFormsMenuFlyout>
-                  <MenuItem x:Name="commitTemplatesOverflowMenuItem"
-                            compat:TranslationCompat.TranslateText="False"
-                            Header="Commit _templates" />
-                  <MenuItem x:Name="createBranchOverflowMenuItem"
-                            compat:TranslationCompat.TranslateText="False"
-                            Header="Create _branch" />
-                </compat:WinFormsMenuFlyout>
-              </DropDownButton.Flyout>
-            </DropDownButton>
-          </Grid>
+            <compat:IconButton x:Name="createBranchToolStripButton"
+                               compat:TranslationCompat.UseToolTipText="True"
+                               Width="101"
+                               Height="23"
+                               Classes="gitextensions-toolbar-button"
+                               Icon="{x:Static properties:Images.BranchCreate}"
+                               Content="Create _branch"
+                               ToolTip.Tip="Create branch" />
+          </compat:NativeToolStrip>
 
           <Grid Grid.Row="1"
                 Grid.Column="1">

@@ -54,12 +54,18 @@
       <Separator x:Name="sepAsTree" Classes="gitextensions-toolbar-separator filestatus-toolbar-separator" />
       <compat:IconSplitButton x:Name="btnAsTree" compat:TranslationCompat.UseToolTipText="True" Classes="gitextensions-toolbar-button gitextensions-icon-only filestatus-toolbar-item" Width="32" Height="22" MinHeight="22" Margin="0,1,0,2" Icon="{x:Static properties:Images.FileTree}" ToolTip.Tip="Toggle flat list / tree">
         <compat:IconSplitButton.Flyout>
-          <compat:WinFormsMenuFlyout>
-            <MenuItem x:Name="tsmiGroupByFilePathTree" Header="Group by file _path - tree" />
+          <compat:WinFormsMenuFlyout FlyoutPresenterClasses="gitextensions-toolstrip-professional-menu">
+            <MenuItem x:Name="tsmiGroupByFilePathTree" Header="Group by file _path - tree">
+              <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.FolderClosed}" /></MenuItem.Icon>
+            </MenuItem>
             <MenuItem x:Name="tsmiGroupByFilePathFlat" Header="Group by _file path - flat" />
-            <MenuItem x:Name="tsmiGroupByFileExtensionTree" Header="Group by file _extension - tree" />
+            <MenuItem x:Name="tsmiGroupByFileExtensionTree" Header="Group by file _extension - tree">
+              <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.File}" /></MenuItem.Icon>
+            </MenuItem>
             <MenuItem x:Name="tsmiGroupByFileExtensionFlat" Header="Group by file e_xtension - flat" />
-            <MenuItem x:Name="tsmiGroupByFileStatusTree" Header="Group by file _status - tree" />
+            <MenuItem x:Name="tsmiGroupByFileStatusTree" Header="Group by file _status - tree">
+              <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.FileStatusModified}" /></MenuItem.Icon>
+            </MenuItem>
             <MenuItem x:Name="tsmiGroupByFileStatusFlat" Header="Group by file s_tatus - flat" />
             <Separator x:Name="sepListOptions" />
             <MenuItem x:Name="tsmiDenseTree" Header="_Dense tree (merge single item with its folder node)" ToggleType="CheckBox" />
@@ -85,7 +91,7 @@
       <Separator x:Name="sepOptions" Classes="gitextensions-toolbar-separator filestatus-toolbar-separator" />
       <compat:IconSplitButton x:Name="btnFindInFilesGitGrep" compat:TranslationCompat.UseToolTipText="True" Classes="gitextensions-toolbar-button gitextensions-icon-only filestatus-toolbar-item" Width="32" Height="22" MinHeight="22" Margin="0,1,0,2" Icon="{x:Static properties:Images.ViewFile}" ToolTip.Tip="Toggle 'Find in commit files using git-grep'">
         <compat:IconSplitButton.Flyout>
-          <compat:WinFormsMenuFlyout>
+          <compat:WinFormsMenuFlyout FlyoutPresenterClasses="gitextensions-toolstrip-professional-menu">
             <MenuItem x:Name="tsmiFindUsingMatchCase" Header="Match _case" ToggleType="CheckBox" />
             <MenuItem x:Name="tsmiFindUsingWholeWord" Header="Match _whole word" ToggleType="CheckBox" />
             <MenuItem x:Name="tsmiFindUsingOptions" Header="_Options">
@@ -95,9 +101,9 @@
               <MenuItem x:Name="_NO_TRANSLATE_tsmiFindUsingPerl" Header="--perl-regexp" />
             </MenuItem>
             <Separator x:Name="sepFindUsingSettings" />
-            <MenuItem x:Name="tsmiFindUsingDialog" Header="Using _dialog" ToggleType="Radio" />
-            <MenuItem x:Name="tsmiFindUsingInputBox" Header="Using _input box" ToggleType="Radio" IsChecked="True" />
-            <MenuItem x:Name="tsmiFindUsingBoth" Header="Using _both" ToggleType="Radio" />
+            <MenuItem x:Name="tsmiFindUsingDialog" Header="Using _dialog" ToggleType="CheckBox" />
+            <MenuItem x:Name="tsmiFindUsingInputBox" Header="Using _input box" ToggleType="CheckBox" IsChecked="True" />
+            <MenuItem x:Name="tsmiFindUsingBoth" Header="Using _both" ToggleType="CheckBox" />
           </compat:WinFormsMenuFlyout>
         </compat:IconSplitButton.Flyout>
       </compat:IconSplitButton>
@@ -149,16 +155,24 @@
       </Button>
     </Grid>
     <Grid>
-      <TextBlock x:Name="LoadingFiles" Padding="2" HorizontalAlignment="Left" VerticalAlignment="Top" Background="{DynamicResource GitExtensionsPanelBackgroundBrush}" Foreground="{DynamicResource GitExtensionsDisabledForegroundBrush}" FontStyle="Italic" IsVisible="False" IsHitTestVisible="False" />
-      <TextBlock x:Name="NoFiles" Padding="2" HorizontalAlignment="Left" VerticalAlignment="Top" Background="{DynamicResource GitExtensionsPanelBackgroundBrush}" Foreground="{DynamicResource GitExtensionsDisabledForegroundBrush}" FontStyle="Italic" IsHitTestVisible="False" />
+      <TextBlock x:Name="LoadingFiles" ZIndex="1" Padding="2" HorizontalAlignment="Left" VerticalAlignment="Top" Background="{DynamicResource GitExtensionsPanelBackgroundBrush}" Foreground="{DynamicResource GitExtensionsDisabledForegroundBrush}" FontStyle="Italic" IsVisible="False" IsHitTestVisible="False" />
+      <TextBlock x:Name="NoFiles" ZIndex="1" Padding="2" HorizontalAlignment="Left" VerticalAlignment="Top" Background="{DynamicResource GitExtensionsPanelBackgroundBrush}" Foreground="{DynamicResource GitExtensionsDisabledForegroundBrush}" FontStyle="Italic" IsHitTestVisible="False" />
       <ListBox x:Name="FileStatusListView" SelectionMode="Single" Focusable="True" Background="{DynamicResource GitExtensionsPanelBackgroundBrush}" Foreground="{DynamicResource GitExtensionsWindowTextBrush}" IsVisible="False" />
       <ListBox x:Name="lstFiles" SelectionMode="Single" Focusable="True" Background="{DynamicResource GitExtensionsPanelBackgroundBrush}" Foreground="{DynamicResource GitExtensionsWindowTextBrush}">
         <ListBox.ContextMenu>
           <wf:ContextMenuStrip x:Name="ItemContextMenu">
-            <MenuItem x:Name="tsmiUpdateSubmodule" Header="_Update submodule" />
-            <MenuItem x:Name="tsmiResetSubmoduleChanges" Header="R_eset submodule changes" />
-            <MenuItem x:Name="tsmiStashSubmoduleChanges" Header="S_tash submodule changes" />
-            <MenuItem x:Name="tsmiCommitSubmoduleChanges" Header="_Commit submodule changes" />
+            <MenuItem x:Name="tsmiUpdateSubmodule" Header="_Update submodule">
+              <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.SubmodulesUpdate}" /></MenuItem.Icon>
+            </MenuItem>
+            <MenuItem x:Name="tsmiResetSubmoduleChanges" Header="R_eset submodule changes">
+              <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.ResetWorkingDirChanges}" /></MenuItem.Icon>
+            </MenuItem>
+            <MenuItem x:Name="tsmiStashSubmoduleChanges" Header="S_tash submodule changes">
+              <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.Stash}" /></MenuItem.Icon>
+            </MenuItem>
+            <MenuItem x:Name="tsmiCommitSubmoduleChanges" Header="_Commit submodule changes">
+              <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.RepoStateDirtySubmodules}" /></MenuItem.Icon>
+            </MenuItem>
             <Separator x:Name="sepSubmodule" />
             <MenuItem x:Name="tsmiStageFile" Header="_Stage selected" IsVisible="False">
               <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.Stage}" /></MenuItem.Icon>
@@ -167,14 +181,18 @@
               <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.Unstage}" /></MenuItem.Icon>
             </MenuItem>
             <MenuItem x:Name="tsmiResetFileTo" Header="_Reset file(s) to">
+              <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.ResetWorkingDirChanges}" /></MenuItem.Icon>
               <MenuItem x:Name="tsmiResetFileToSelected" />
               <MenuItem x:Name="tsmiResetFileToParent" />
             </MenuItem>
             <MenuItem x:Name="tsmiResetChunkOfFile" Header="Reset chunk of file..." IsVisible="False" />
             <MenuItem x:Name="tsmiInteractiveAdd" Header="Interactive add..." IsVisible="False" />
-            <MenuItem x:Name="tsmiCherryPickChanges" Header="Cherr_y pick changes" IsVisible="False" />
+            <MenuItem x:Name="tsmiCherryPickChanges" Header="Cherr_y pick changes" IsVisible="False">
+              <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.CherryPick}" /></MenuItem.Icon>
+            </MenuItem>
             <Separator x:Name="sepGit" />
             <MenuItem x:Name="tsmiOpenWithDifftool" Header="Open with _difftool">
+              <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.Diff}" /></MenuItem.Icon>
               <wf:ToolStripMenuItem x:Name="tsmiSecondDiffCaption" IsEnabled="False" />
               <wf:ToolStripMenuItem x:Name="tsmiFirstDiffCaption" IsEnabled="False" />
               <MenuItem x:Name="tsmiDiffFirstToSelected" x:FieldModifier="internal" Header="_First -&gt; Second" />
@@ -186,33 +204,67 @@
               <MenuItem x:Name="tsmiRememberSecondRevDiff" Header="_Remember Second for diff" />
               <MenuItem x:Name="tsmiRememberFirstRevDiff" Header="R_emember First for diff" />
             </MenuItem>
-            <MenuItem x:Name="tsmiOpenWorkingDirectoryFile" Header="_Open working directory file" />
-            <MenuItem x:Name="tsmiOpenWorkingDirectoryFileWith" Header="Open working directory file with..." />
-            <MenuItem x:Name="tsmiOpenRevisionFile" Header="Ope_n this revision (temp file)" />
-            <MenuItem x:Name="tsmiOpenRevisionFileWith" Header="Open this revision _with... (temp file)" />
-            <MenuItem x:Name="tsmiEditWorkingDirectoryFile" x:FieldModifier="internal" Header="_Edit working directory file" />
-            <MenuItem x:Name="tsmiOpenInVisualStudio" Header="Open in _Visual Studio" />
-            <MenuItem x:Name="tsmiSaveAs" Header="S_ave selected as..." />
+            <MenuItem x:Name="tsmiOpenWorkingDirectoryFile" Header="_Open working directory file">
+              <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.EditFile}" /></MenuItem.Icon>
+            </MenuItem>
+            <MenuItem x:Name="tsmiOpenWorkingDirectoryFileWith" Header="Open working directory file with...">
+              <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.EditFile}" /></MenuItem.Icon>
+            </MenuItem>
+            <MenuItem x:Name="tsmiOpenRevisionFile" Header="Ope_n this revision (temp file)">
+              <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.ViewFile}" /></MenuItem.Icon>
+            </MenuItem>
+            <MenuItem x:Name="tsmiOpenRevisionFileWith" Header="Open this revision _with... (temp file)">
+              <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.ViewFile}" /></MenuItem.Icon>
+            </MenuItem>
+            <MenuItem x:Name="tsmiEditWorkingDirectoryFile" x:FieldModifier="internal" Header="_Edit working directory file">
+              <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.EditFile}" /></MenuItem.Icon>
+            </MenuItem>
+            <MenuItem x:Name="tsmiOpenInVisualStudio" Header="Open in _Visual Studio">
+              <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.VisualStudio16}" /></MenuItem.Icon>
+            </MenuItem>
+            <MenuItem x:Name="tsmiSaveAs" Header="S_ave selected as...">
+              <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.SaveAs}" /></MenuItem.Icon>
+            </MenuItem>
             <MenuItem x:Name="tsmiMove" Header="Rena_me / move" />
-            <MenuItem x:Name="tsmiDeleteFile" Header="De_lete file" />
+            <MenuItem x:Name="tsmiDeleteFile" Header="De_lete file">
+              <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.DeleteFile}" /></MenuItem.Icon>
+            </MenuItem>
             <Separator x:Name="sepFile" />
             <MenuItem x:Name="tsmiCopyAiPromptToClipboard" Header="Copy AI prompt with selected diffs to clipboard (_Q)" />
             <menus:CopyPathsToolStripMenuItem x:Name="tsmiCopyPaths" Header="Copy _path(s)" />
-            <MenuItem x:Name="tsmiShowInFolder" Header="Show _in folder" />
+            <MenuItem x:Name="tsmiShowInFolder" Header="Show _in folder">
+              <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.BrowseFileExplorer}" /></MenuItem.Icon>
+            </MenuItem>
             <Separator x:Name="sepBrowse" />
-            <MenuItem x:Name="tsmiShowInFileTree" Header="Show in File _tree" IsVisible="False" />
-            <MenuItem x:Name="tsmiFilterFileInGrid" IsVisible="False" />
-            <MenuItem x:Name="tsmiFileHistory" Header="File _history" />
-            <MenuItem x:Name="tsmiBlame" x:FieldModifier="internal" Header="_Blame" />
+            <MenuItem x:Name="tsmiShowInFileTree" Header="Show in File _tree" IsVisible="False">
+              <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.FileTree}" /></MenuItem.Icon>
+            </MenuItem>
+            <MenuItem x:Name="tsmiFilterFileInGrid" IsVisible="False">
+              <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.FunnelPencil}" /></MenuItem.Icon>
+            </MenuItem>
+            <MenuItem x:Name="tsmiFileHistory" Header="File _history">
+              <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.FileHistory}" /></MenuItem.Icon>
+            </MenuItem>
+            <MenuItem x:Name="tsmiBlame" x:FieldModifier="internal" Header="_Blame">
+              <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.Blame}" /></MenuItem.Icon>
+            </MenuItem>
             <MenuItem x:Name="tsmiFindFile" Header="_Find file..." />
-            <MenuItem x:Name="tsmiOpenFindInCommitFilesGitGrepDialog" Header="Find in _commit files using git-grep..." IsVisible="False" />
+            <MenuItem x:Name="tsmiOpenFindInCommitFilesGitGrepDialog" Header="Find in _commit files using git-grep..." IsVisible="False">
+              <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.ViewFile}" /></MenuItem.Icon>
+            </MenuItem>
             <MenuItem x:Name="tsmiShowFindInCommitFilesGitGrep" Header="Show 'Find in commit fi_les using git-grep'" ToggleType="CheckBox" IsVisible="False" />
             <Separator x:Name="sepIgnore" />
-            <MenuItem x:Name="tsmiAddFileToGitIgnore" Header="Add file to _.gitignore" />
-            <MenuItem x:Name="tsmiAddFileToGitInfoExclude" Header="Add file to .git/info/exclude" />
+            <MenuItem x:Name="tsmiAddFileToGitIgnore" Header="Add file to _.gitignore">
+              <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.AddToGitIgnore}" /></MenuItem.Icon>
+            </MenuItem>
+            <MenuItem x:Name="tsmiAddFileToGitInfoExclude" Header="Add file to .git/info/exclude">
+              <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.AddToGitIgnore}" /></MenuItem.Icon>
+            </MenuItem>
             <MenuItem x:Name="tsmiSkipWorktree" Header="S_kip worktree" ToggleType="CheckBox" />
             <MenuItem x:Name="tsmiAssumeUnchanged" Header="Assu_me unchanged" ToggleType="CheckBox" />
-            <MenuItem x:Name="tsmiStopTracking" Header="Stop tracking this file" />
+            <MenuItem x:Name="tsmiStopTracking" Header="Stop tracking this file">
+              <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.StopTrackingFile}" /></MenuItem.Icon>
+            </MenuItem>
             <Separator x:Name="sepScripts" />
             <MenuItem x:Name="tsmiRunScript" Header="Run script">
               <MenuItem.Icon><Image Classes="gitextensions-icon-16" Source="{x:Static properties:Images.Console}" /></MenuItem.Icon>

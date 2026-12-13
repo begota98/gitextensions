@@ -18,7 +18,7 @@ partial class FileStatusList
     }
 
     // Avalonia realizes the native row and restores popup focus on the dispatcher.
-    private static void FocusFileStatusRow(ItemsControl view, object? node)
+    private void FocusFileStatusRow(ItemsControl view, object? node, bool onlyIfViewFocused = false)
     {
         if (node is null)
         {
@@ -27,6 +27,11 @@ partial class FileStatusList
 
         Dispatcher.UIThread.Post(() =>
         {
+            if (onlyIfViewFocused && (!view.IsFocused || !ReferenceEquals(node, GetSelectedFileStatusRow())))
+            {
+                return;
+            }
+
             Control? row = view is TreeView tree ? tree.TreeContainerFromItem(node) : view.ContainerFromItem(node);
             if (row?.IsEffectivelyVisible == true)
             {
@@ -34,5 +39,26 @@ partial class FileStatusList
                 row.Focus();
             }
         }, DispatcherPriority.Input);
+    }
+
+    // Avalonia may publish the initial file selection after the presenter has received focus.
+    internal void FocusSelectedFileWhenReady()
+    {
+        Focus();
+        if (HasSelection)
+        {
+            FocusLoadedRow(this, EventArgs.Empty);
+        }
+        else
+        {
+            DataSourceChanged += FocusLoadedRow;
+        }
+
+        void FocusLoadedRow(object? sender, EventArgs e)
+        {
+            DataSourceChanged -= FocusLoadedRow;
+            ItemsControl view = _isFileTreeMode ? tvFiles : ShowDiffTree ? tvDiffFiles : lstFiles;
+            FocusFileStatusRow(view, GetSelectedFileStatusRow(), onlyIfViewFocused: true);
+        }
     }
 }

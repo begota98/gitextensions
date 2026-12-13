@@ -52,7 +52,7 @@ public sealed partial class FormReflog : GitModuleForm
     private IReadOnlyList<RefLine> _refLines = [];
     private List<string> _branchRefs = [];
 
-    [GeneratedRegex(@"^(?<sha>[^ ]+) (?<ref>[^:]+): (?<action>[^\r\n]*)\r?$", RegexOptions.ExplicitCapture)]
+    [GeneratedRegex(@"^(?<sha>[^ ]+) (?<ref>[^:]+): (?<action>.+)$", RegexOptions.ExplicitCapture)]
     private static partial Regex ReflogRegex { get; }
     private string? _currentBranch;
     private bool _isBranchCheckedOut;
@@ -150,7 +150,15 @@ public sealed partial class FormReflog : GitModuleForm
 
     private Control CreateRefLineRow(RefLine? refLine, INameScope? nameScope)
     {
-        Grid row = new() { ColumnDefinitions = new ColumnDefinitions("300,180,*") };
+        Grid row = new()
+        {
+            ColumnDefinitions =
+            {
+                new ColumnDefinition(GridLength.Auto) { SharedSizeGroup = "ReflogSha" },
+                new ColumnDefinition(GridLength.Auto) { SharedSizeGroup = "ReflogRef" },
+                new ColumnDefinition(GridLength.Star),
+            },
+        };
         if (refLine is null)
         {
             return row;

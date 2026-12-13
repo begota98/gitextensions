@@ -108,6 +108,124 @@ public sealed class RevisionGridRefPaintTests
     }
 
     [AvaloniaTest]
+    [TestCase(1.25)]
+    [TestCase(1.5)]
+    public void Retained_capsule_should_round_source_dimensions_in_physical_pixels(double scale)
+    {
+        using PaintScope scope = new();
+        Font font = new("Segoe UI", 9, ShimFontStyle.Bold);
+        AppSettings.Font = font;
+        const string Caption = "main&&";
+        RevisionGridRefRenderer.RefLabelControl label = new(null, Caption, BranchBrushKey,
+            RefLabelIcon.Head, RefLabelShape.PointRight, fill: false, dashed: true);
+        SetFont(label, font);
+        label.HorizontalAlignment = HorizontalAlignment.Left;
+        label.VerticalAlignment = VerticalAlignment.Top;
+        Window window = new() { Width = 300, Height = 120, Content = label };
+        window.SetRenderScaling(scale);
+        window.Show();
+        try
+        {
+            window.UpdateLayout();
+            Size measured = WinFormsTextMeasurer.MeasureTextRendererNoPadding(label, Caption, scale);
+            int textWidth = (int)Math.Ceiling(Math.Round(measured.Width * scale, 8));
+            int textHeight = (int)Math.Ceiling(Math.Round(measured.Height * scale, 8));
+            int capsuleHeight = textHeight + (2 * Scale(SourceVerticalPadding)) - 1;
+            int pointWidth = capsuleHeight / 2;
+            int iconWidth = (capsuleHeight - (2 * Scale(3))) / 2;
+            int capsuleWidth = textWidth + iconWidth + (2 * Scale(3))
+                + Scale(1) + Scale(SourceHorizontalPadding) + (pointWidth / 2) - 1;
+            int rowHeight = (int)Math.Round(label.Bounds.Height * scale);
+
+            (label.CapsuleBounds.Height * scale).Should().BeApproximately(capsuleHeight, 0.001);
+            (label.CapsuleBounds.Top * scale).Should().BeApproximately((rowHeight - capsuleHeight) / 2, 0.001);
+            (label.CapsuleBounds.Width * scale).Should().BeApproximately(capsuleWidth, 0.001);
+            (label.PointWidth * scale).Should().BeApproximately(pointWidth, 0.001);
+            (label.TrailingMargin * scale).Should().BeApproximately(Scale(SourceRightMargin), 0.001);
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        return;
+
+        int Scale(int value) => (int)Math.Round(value * scale);
+    }
+
+    [AvaloniaTest]
+    [TestCase(1.0, false, 1)]
+    [TestCase(1.0, true, 1)]
+    [TestCase(1.25, false, 1)]
+    [TestCase(1.25, true, 1)]
+    [TestCase(1.5, false, 1)]
+    [TestCase(1.5, true, 2)]
+    public void Retained_capsule_should_paint_solid_pixel_aligned_frames(double scale, bool highlighted, int strokeWidth)
+    {
+        using PaintScope scope = new();
+        RevisionGridRefRenderer.RefLabelControl label = new(null, "main", BranchBrushKey, RefLabelIcon.None,
+            RefLabelShape.Rect, fill: false, dashed: false)
+        {
+            HorizontalAlignment = HorizontalAlignment.Left,
+            VerticalAlignment = VerticalAlignment.Top,
+            IsHighlighted = highlighted,
+        };
+        SetFont(label, AppSettings.Font);
+        Window window = new()
+        {
+            Width = 100,
+            Height = 60,
+            Background = Brushes.White,
+            UseLayoutRounding = false,
+            Content = new Border { Padding = new Thickness(9), Child = label },
+        };
+        window.SetRenderScaling(scale);
+        window.Show();
+        try
+        {
+            window.UpdateLayout();
+            Point origin = label.TranslatePoint(default, window)!.Value;
+            Rect capsule = label.CapsuleBounds;
+            int x = (int)Math.Round((origin.X + capsule.Center.X) * scale);
+            int top = GetFirstPixel(capsule.Top);
+            int bottom = GetFirstPixel(capsule.Bottom);
+            Color color = ((ISolidColorBrush)(highlighted ? label.RefBrush : label.OutlineBrush)).Color;
+            SKColor expectedStroke = new(color.R, color.G, color.B, color.A);
+
+            Dispatcher.UIThread.RunJobs();
+            // Use the compositor path exercised by a live revision row. The immediate bitmap renderer
+            // scales geometry drawn after the clipped caption again at fractional DPI.
+            using WriteableBitmap frame = window.CaptureRenderedFrame()
+                ?? throw new InvalidOperationException("The attached label did not render.");
+            frame.PixelSize.Should().Be(PixelSize.FromSize(window.Bounds.Size, scale));
+            using MemoryStream encoded = new();
+            frame.Save(encoded, PngBitmapEncoderOptions.Default);
+            using SKBitmap bitmap = SKBitmap.Decode(encoded.ToArray());
+            AssertStroke(top);
+            AssertStroke(bottom);
+
+            return;
+
+            void AssertStroke(int firstPixel)
+            {
+                bitmap.GetPixel(x, firstPixel - 1).Should().Be(SKColors.White);
+                for (int i = 0; i < strokeWidth; i++)
+                {
+                    bitmap.GetPixel(x, firstPixel + i).Should().Be(expectedStroke);
+                }
+
+                bitmap.GetPixel(x, firstPixel + strokeWidth).Should().Be(SKColors.White);
+            }
+
+            int GetFirstPixel(double edge) => (int)Math.Floor(((origin.Y + edge) * scale) - ((strokeWidth - 1) / 2d));
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
     [TestCaseSource(nameof(PathAllocations))]
     public void Capsule_paths_should_keep_unshrunk_source_bounds_circular_controls_and_integer_tip_order(
         string shapeName, int height)
@@ -118,7 +236,7 @@ public sealed class RevisionGridRefPaintTests
         MethodInfo factory = typeof(RevisionGridRefRenderer.RefLabelControl).GetMethod("CreateGeometry",
             BindingFlags.Static | BindingFlags.NonPublic)
             ?? throw new MissingMethodException("The retained capsule path factory is missing.");
-        StreamGeometry geometry = (StreamGeometry)factory.Invoke(null, [bounds, shape, pointWidth])!;
+        StreamGeometry geometry = (StreamGeometry)factory.Invoke(null, [bounds, shape, pointWidth, SourceArcDiameter])!;
         geometry.Bounds.Should().Be(bounds, "source paths use the painted rectangle, not a half-pixel inset or shrunken outline");
         object platform = typeof(Geometry).GetProperty("PlatformImpl", AllInstance)!.GetValue(geometry)!;
         SKPath path = (SKPath)(platform.GetType().GetProperty("FillPath", AllInstance)?.GetValue(platform)
@@ -256,7 +374,9 @@ public sealed class RevisionGridRefPaintTests
             label.Render(context);
         }
 
-        DrawingGroup text = drawing.Children.OfType<DrawingGroup>().Single(group => group.ClipGeometry is not null);
+        DrawingGroup pixelCoordinates = drawing.Children.OfType<DrawingGroup>()
+            .Single(group => group.Transform is not null);
+        DrawingGroup text = pixelCoordinates.Children.OfType<DrawingGroup>().Single(group => group.ClipGeometry is not null);
         Rect clip = text.ClipGeometry!.Bounds;
         Rect paintedText = text.GetBounds();
         TestContext.Out.WriteLine($"{caption} ({label.FontWeight}): GDI {fixture.CachedTextSize.Width}, paint right {paintedText.Right}, clip {clip}, capsule {label.CapsuleBounds}");
@@ -451,7 +571,7 @@ public sealed class RevisionGridRefPaintTests
     public void Multiline_pair_caption_should_not_replace_the_first_font_space_hit_slant_and_font_change_should_refresh_it()
     {
         using PairFixture fixture = new(remoteFirst: false);
-        int originalHitPointWidth = fixture.First.HitPointWidth;
+        double originalHitPointWidth = fixture.First.HitPointWidth;
         int originalCapsuleHeight = (int)fixture.First.CapsuleBounds.Height;
         fixture.First.AppendLabel("\nfeature");
         using SKBitmap multiline = fixture.Capture("multiline-caption");

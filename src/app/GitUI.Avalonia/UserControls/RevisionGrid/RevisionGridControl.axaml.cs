@@ -4487,6 +4487,7 @@ public sealed partial class RevisionGridControl : GitModuleControl, ICheckRefs, 
         GitRevision revision,
         RevisionGraphDrawStyle drawStyle,
         double rowHeight,
+        Avalonia.Point renderOrigin,
         IReadOnlySet<ObjectId>? hoverHighlightedIds = null)
     {
         if (_headId is not ObjectId headId
@@ -4505,7 +4506,9 @@ public sealed partial class RevisionGridControl : GitModuleControl, ICheckRefs, 
                 _revisionGraph.GetSegmentsForRow,
                 drawStyle,
                 headId,
-                hoverHighlightedIds);
+                hoverHighlightedIds,
+                WinFormsTextMeasurer.GetRenderScaling(this),
+                renderOrigin);
             return true;
         }
         catch (Exception exception)
@@ -4630,11 +4633,12 @@ public sealed partial class RevisionGridControl : GitModuleControl, ICheckRefs, 
         // RevisionDataGridView uses AppSettings.Font, not a bold ref/author cell's font.
         // Its Graphics.MeasureString result depends on the configured family and style.
         WinFormsShims.Font font = AppSettings.Font;
+        double renderScale = TopLevel.GetTopLevel(control)?.RenderScaling ?? 1;
         Avalonia.Size measured = WinFormsGraphicsTextMeasurer.MeasureSize("By", new FontFamily(font.Name),
             font.Italic ? FontStyle.Italic : FontStyle.Normal,
             font.Bold ? FontWeight.Bold : FontWeight.Normal,
-            AvaloniaFontSettings.ToDeviceIndependentPixels(font.Size));
-        double renderScale = TopLevel.GetTopLevel(control)?.RenderScaling ?? 1;
+            AvaloniaFontSettings.ToDeviceIndependentPixels(font.Size),
+            renderScale);
         return CalculateRowHeight(measured.Height, renderScale);
     }
 

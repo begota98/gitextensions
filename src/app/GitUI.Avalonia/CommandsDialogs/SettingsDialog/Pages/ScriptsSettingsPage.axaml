@@ -6,7 +6,7 @@
                                  x:Class="GitUI.CommandsDialogs.SettingsDialog.Pages.ScriptsSettingsPage"
                                  Text="Scripts">
   <settings:SettingsPageWithHeader.Styles>
-    <Style Selector="TextBlock.script-disabled">
+    <Style Selector="ListBoxItem:not(:selected) TextBlock.script-disabled">
       <Setter Property="Foreground" Value="{DynamicResource GitExtensionsKnownColorGrayTextBrush}" />
     </Style>
   </settings:SettingsPageWithHeader.Styles>
@@ -38,6 +38,7 @@
           </Grid>
           <ListBox x:Name="lvScripts"
                    Grid.Row="1"
+                   Classes="gitextensions-native-list-items"
                    ScrollViewer.HorizontalScrollBarVisibility="Auto"
                    SelectionMode="Single" />
         </Grid>
@@ -80,12 +81,11 @@
                   Grid.Row="2"
                   HorizontalScrollBarVisibility="Disabled"
                   VerticalScrollBarVisibility="Auto">
-      <StackPanel Spacing="8">
+      <StackPanel>
         <GroupBox x:Name="_NO_TRANSLATE_gbxScript" compat:TranslationCompat.TranslateText="False" Header="Script">
           <Grid Margin="8,4,8,8"
                 ColumnDefinitions="240,*,Auto"
-                RowDefinitions="Auto,Auto,Auto,72,Auto,Auto,Auto"
-                RowSpacing="5">
+                RowDefinitions="Auto,Auto,Auto,Auto,Auto,Auto,Auto">
             <TextBlock x:Name="_NO_TRANSLATE_lblName" compat:TranslationCompat.TranslateText="False" VerticalAlignment="Center" Text="Name" />
             <TextBox x:Name="txtName" Grid.Column="1" Grid.ColumnSpan="2" />
 
@@ -102,6 +102,7 @@
                      Grid.Column="1"
                      Grid.ColumnSpan="2"
                      AcceptsReturn="True"
+                     MaxHeight="72"
                      TextWrapping="Wrap"
                      ScrollViewer.VerticalScrollBarVisibility="Auto" />
 
@@ -118,7 +119,7 @@
         </GroupBox>
 
         <GroupBox x:Name="_NO_TRANSLATE_gbxScriptBehaviour" compat:TranslationCompat.TranslateText="False" Header="Script behaviour">
-          <StackPanel Margin="8,4,8,8" Spacing="4">
+          <StackPanel Margin="8,4,8,8">
             <CheckBox x:Name="chkAskConfirmation" compat:TranslationCompat.TranslateText="False" Content="Ask confirmation" />
             <CheckBox x:Name="chkRunInBackground" compat:TranslationCompat.TranslateText="False" Content="Run in background" />
             <CheckBox x:Name="chkIsPowerShell" compat:TranslationCompat.TranslateText="False" Content="Is PowerShell script" />

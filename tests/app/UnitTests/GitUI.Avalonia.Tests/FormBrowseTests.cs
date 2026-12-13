@@ -7231,10 +7231,14 @@ public sealed class FormBrowseTests
                 CaptureNode root = new AvaloniaControlTreeReader(form, renderScale: 1)
                     .ReadPrimary(form, new PixelSize((int)form.Bounds.Width, (int)form.Bounds.Height)).Root;
                 CaptureNode[] nodes = [.. Flatten(root)];
-                nodes.Single(node => node.FieldName == "txtCommitGpgInfo")
-                    .Colors.Background.Should().Be(
-                        theme == ThemeVariant.Light ? "#FFF0F0F0" : "#FF5A5A5A",
-                        "the source read-only GPG textbox uses the themed read-only input background");
+                foreach (string field in new[] { "txtCommitGpgInfo", "txtTagGpgInfo" })
+                {
+                    nodes.Single(node => node.FieldName == field)
+                        .Colors.Background.Should().Be(
+                            theme == ThemeVariant.Light ? "#FFF0F0F0" : "#FF2E2E2E",
+                            "the native GPG view uses the system edit surface for its read-only fields");
+                }
+
                 CaptureNode container = nodes.Single(node => node.FieldName == "toolPanel");
                 container.Children.Should().HaveCount(5);
                 container.Children.Should().OnlyContain(node => node.FieldName == null);
@@ -11944,7 +11948,25 @@ public sealed class FormBrowseTests
         {
             await form.JoinLoadOperationsForTestAsync().WaitAsync(TimeSpan.FromSeconds(20));
             TabItem outputTab = form.CommitInfoTabControl.Items.OfType<TabItem>().Single(tab => tab.Name == "OutputHistoryTab");
-            Click(form, outputTab, MouseButton.Left);
+            Avalonia.Point clickPoint = default;
+            await WaitUntilAsync(() =>
+            {
+                form.UpdateLayout();
+                Avalonia.Point center = new Rect(outputTab.Bounds.Size).Center;
+                if (outputTab.TranslatePoint(center, form) is not { } target)
+                {
+                    return false;
+                }
+
+                form.MouseMove(target);
+                form.UpdateLayout();
+                clickPoint = target;
+                Avalonia.Visual? hit = form.InputHitTest(target) as Avalonia.Visual;
+                return ReferenceEquals(hit?.GetSelfAndVisualAncestors().OfType<TabItem>().FirstOrDefault(), outputTab);
+            }, () => "the rendered Output tab header should be under the pointer");
+
+            form.MouseDown(clickPoint, MouseButton.Left);
+            form.MouseUp(clickPoint, MouseButton.Left);
             form.CommitInfoTabControl.SelectedItem.Should().BeSameAs(outputTab);
             return outputTab.Content.Should().BeOfType<OutputHistoryControl>().Which;
         }

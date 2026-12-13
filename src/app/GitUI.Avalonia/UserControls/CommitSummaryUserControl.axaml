@@ -6,6 +6,7 @@
                           compat:TranslationCompat.TranslateText="False"
                           Classes="gitextensions-group-box gitextensions-native-group-border"
                           Padding="11"
+                          UseLayoutRounding="True"
                           Header="...">
     <HeaderedContentControl.HeaderTemplate>
       <DataTemplate>

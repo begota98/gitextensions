@@ -1065,6 +1065,76 @@ public sealed class SettingsDialogTests
     }
 
     [AvaloniaTest]
+    public void Shell_extension_checked_list_should_draw_a_check_for_cascaded_commands()
+    {
+        using ShellExtensionSettingsPage page = new();
+        ListBox entries = page.FindControl<ListBox>("_NO_TRANSLATE_chlMenuEntries")!;
+        Window window = new() { Content = page.GuiControl, Width = 890, Height = 655 };
+        window.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            CheckBox entry = entries.Items.OfType<CheckBox>().First();
+            entry.IsChecked = null;
+            window.UpdateLayout();
+            Avalonia.Controls.Shapes.Path check = entry.GetVisualDescendants().OfType<Avalonia.Controls.Shapes.Path>()
+                .Single(part => part.Name == "PART_CheckGlyph");
+            Border indeterminate = entry.GetVisualDescendants().OfType<Border>()
+                .Single(part => part.Name == "PART_IndeterminateGlyph");
+
+            entry.IsEnabled.Should().BeTrue();
+            check.IsVisible.Should().BeTrue();
+            indeterminate.IsVisible.Should().BeFalse();
+            entry.IsChecked = false;
+            check.IsVisible.Should().BeFalse();
+            entry.IsChecked = true;
+            check.IsVisible.Should().BeTrue();
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void Diff_viewer_settings_should_space_plain_and_help_checkboxes_as_table_rows()
+    {
+        using DiffViewerSettingsPage page = new();
+        Window window = new() { Content = page.GuiControl, Width = 890, Height = 655 };
+        window.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            StackPanel rows = page.FindControl<StackPanel>("tlpnlGeneral")!;
+            Control[] checkboxes = [.. rows.Children.Where(control => control is CheckBox or SettingsCheckBox)];
+            checkboxes.Should().NotBeEmpty();
+            checkboxes.Should().OnlyContain(control => control.Margin == new Thickness(0, 3));
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void Ssh_notice_should_keep_translation_text_without_laying_out_a_trailing_blank_row()
+    {
+        using SshSettingsPage page = new();
+        TextBlock notice = page.FindControl<TextBlock>("label18")!;
+
+        notice.Text.Should().EndWith("\n");
+        const string translatedText = "First translated line\r\nSecond translated line\r\n";
+        notice.Text = translatedText;
+        notice.Measure(Avalonia.Size.Infinity);
+        notice.Text.Should().Be(translatedText);
+        notice.TextLayout.TextLines.Should().HaveCount(2);
+
+        page.FindControl<RadioButton>("OpenSSH")!.IsChecked = true;
+        page.FindControl<TextBox>("OtherSsh")!.IsEnabled.Should().BeFalse();
+        page.FindControl<Button>("OtherSshBrowse")!.IsEnabled.Should().BeFalse();
+    }
+
+    [AvaloniaTest]
     public void General_tables_should_align_the_privacy_link_with_the_clone_destination()
     {
         using GeneralSettingsPage page = new();
@@ -1088,11 +1158,46 @@ public sealed class SettingsDialogTests
     }
 
     [AvaloniaTest]
+    public void General_settings_should_keep_the_source_rows_and_editor_column_aligned()
+    {
+        using GeneralSettingsPage page = new();
+        CheckBox renames = page.FindControl<CheckBox>("chkFollowRenamesInFileHistory")!;
+        CheckBox exactRenames = page.FindControl<CheckBox>("chkFollowRenamesInFileHistoryExact")!;
+        ComboBox destination = page.FindControl<ComboBox>("cbDefaultCloneDestination")!;
+        Button browse = page.FindControl<Button>("btnDefaultDestinationBrowse")!;
+        ComboBox pullAction = page.FindControl<ComboBox>("cboDefaultPullAction")!;
+        NumericUpDown timeout = page.FindControl<NumericUpDown>("RevisionGridQuickSearchTimeout")!;
+        Window window = new() { Content = page.GuiControl, Width = 1000, Height = 820 };
+        window.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            Point destinationOrigin = destination.TranslatePoint(default, page)!.Value;
+            Point pullOrigin = pullAction.TranslatePoint(default, page)!.Value;
+            Point timeoutOrigin = timeout.TranslatePoint(default, page)!.Value;
+            renames.TranslatePoint(default, page)!.Value.Y.Should().BeApproximately(
+                exactRenames.TranslatePoint(default, page)!.Value.Y, 1);
+            pullOrigin.X.Should().BeApproximately(destinationOrigin.X, 1);
+            timeoutOrigin.X.Should().BeApproximately(destinationOrigin.X, 1);
+            timeoutOrigin.Y.Should().BeGreaterThan(pullOrigin.Y + pullAction.Bounds.Height);
+            (browse.TranslatePoint(default, page)!.Value.X - destinationOrigin.X - destination.Bounds.Width)
+                .Should().BeInRange(0, 7);
+            timeout.FormatString.Should().Be("N0");
+            timeout.TextAlignment.Should().Be(TextAlignment.Right);
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
     public void Showing_read_only_git_config_should_clear_the_editor_text_selection()
     {
         using AppSettingsTestScope settingsScope = new();
         using GitModuleTestHelper repository = new(nameof(SettingsDialogTests));
         repository.Module.SetSetting("core.editor", "editor command");
+        repository.Module.SetSetting("core.autocrlf", "false");
         using CommonLogic logic = new(repository.Module);
         GitUI.GitUICommands commands = new(EmptyServiceProvider.Instance, repository.Module);
         SettingsPageHostMock host = new(new CheckSettingsLogic(logic));
@@ -1107,8 +1212,16 @@ public sealed class SettingsDialogTests
             ComboBox combo = page.FindControl<ComboBox>("GlobalEditor")!;
             TextBox editor = combo.GetVisualDescendants().OfType<TextBox>()
                 .Single(part => part.Name == "PART_EditableTextBox");
+            Border frame = combo.GetVisualDescendants().OfType<Border>().Single(part => part.Name == "Background");
             editor.Text.Should().Be("editor command");
             page.ReadOnly.Should().BeTrue();
+            RadioButton checkedLineEnding = page.FindControl<RadioButton>("globalAutoCrlfFalse")!;
+            RadioButton uncheckedLineEnding = page.FindControl<RadioButton>("globalAutoCrlfTrue")!;
+            checkedLineEnding.IsChecked.Should().BeTrue();
+            checkedLineEnding.IsEffectivelyEnabled.Should().BeFalse();
+            checkedLineEnding.Background.Should().NotBe(uncheckedLineEnding.Background);
+            frame.BorderThickness.Should().Be(new Thickness(1));
+            editor.Margin.Should().Be(new Thickness(1));
             editor.SelectionStart = 0;
             editor.SelectionEnd = editor.Text!.Length;
 
@@ -1122,6 +1235,7 @@ public sealed class SettingsDialogTests
             header.FindControl<RadioButton>("LocalRB")!.IsChecked = true;
             Dispatcher.UIThread.RunJobs();
             page.ReadOnly.Should().BeFalse();
+            editor.Margin.Should().Be(default(Thickness));
             combo.Text = "editable command";
             Dispatcher.UIThread.RunJobs();
             editor.Text.Should().Be("editable command");
@@ -2409,6 +2523,30 @@ public sealed class SettingsDialogTests
     }
 
     [AvaloniaTest]
+    public void Revision_links_should_keep_the_category_frame_when_the_scope_is_disabled()
+    {
+        using RevisionLinksSettingsPage page = new();
+        ListBox categories = page.FindControl<ListBox>("_NO_TRANSLATE_Categories")!;
+        Window window = new() { Content = page.GuiControl, Width = 900, Height = 640 };
+        window.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            categories.IsEnabled = false;
+            Border frame = categories.GetVisualDescendants().OfType<Border>()
+                .Single(part => part.Name == "border");
+
+            frame.BorderThickness.Should().Be(new Thickness(1));
+            frame.Background.Should().NotBeNull();
+            frame.BorderBrush.Should().NotBeNull();
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
     public void Revision_links_settings_should_keep_edits_on_the_category_that_owned_the_fields()
     {
         using AppSettingsTestScope settingsScope = new();
@@ -2894,6 +3032,33 @@ public sealed class SettingsDialogTests
         {
             selection.TrySetResult([]);
             owner.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void Scripts_property_arguments_should_resize_to_fit_their_content()
+    {
+        using ScriptsSettingsPage page = new();
+        TextBox arguments = page.FindControl<TextBox>("txtArguments")!;
+        Window window = new() { Content = page.GuiControl, Width = 900, Height = 710 };
+        window.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            arguments.Text = "first-argument";
+            window.UpdateLayout();
+            double singleLineHeight = arguments.Bounds.Height;
+
+            arguments.Text = "first-argument\nsecond-argument\nthird-argument";
+            window.UpdateLayout();
+
+            singleLineHeight.Should().BeLessThan(arguments.MaxHeight);
+            arguments.Bounds.Height.Should().BeGreaterThan(singleLineHeight);
+            arguments.Bounds.Height.Should().BeLessThanOrEqualTo(arguments.MaxHeight);
+        }
+        finally
+        {
+            window.Close();
         }
     }
 
@@ -3744,6 +3909,9 @@ public sealed class SettingsDialogTests
             dialog.Title.Should().Be("Arguments help");
             dialog.ContentTextBox.Text.Should().Be("{WorkingDir}");
             dialog.ContentTextBox.CaretIndex.Should().Be(0);
+            dialog.ContentTextBox.TextWrapping.Should().Be(TextWrapping.Wrap);
+            ScrollViewer.GetHorizontalScrollBarVisibility(dialog.ContentTextBox)
+                .Should().Be(Avalonia.Controls.Primitives.ScrollBarVisibility.Disabled);
             dialog.CaptureRenderedFrame().Should().NotBeNull();
         }
         finally

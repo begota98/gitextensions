@@ -9,6 +9,7 @@ using Avalonia.Input;
 using Avalonia.Media;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using GitUI.Compat;
 using ContextMenuStrip = GitUI.Compat.WinFormsControls.ContextMenuStrip;
 
 namespace GitExtensionsTests;
@@ -16,6 +17,110 @@ namespace GitExtensionsTests;
 [TestFixture]
 public sealed class SharedMenuCaptionLayoutTests
 {
+    [AvaloniaTest]
+    public void ContextMenuStrip_should_share_one_column_for_icons_and_checks()
+    {
+        MenuItem iconItem = new() { Header = "Copy", Icon = new Border { Width = 16, Height = 16 } };
+        MenuItem checkedItem = new() { Header = "Word wrap", ToggleType = MenuItemToggleType.CheckBox, IsChecked = true };
+        ContextMenuStrip menu = new()
+        {
+            Classes = { "gitextensions-toolstrip-context-menu" },
+            Items = { iconItem, checkedItem },
+        };
+        Button target = new() { Content = "Editor", ContextMenu = menu };
+        Window window = new() { Content = target, Width = 400, Height = 250 };
+        try
+        {
+            window.Show();
+            window.UpdateLayout();
+            Point location = target.TranslatePoint(new Rect(target.Bounds.Size).Center, window)!.Value;
+            window.MouseDown(location, MouseButton.Right);
+            window.MouseUp(location, MouseButton.Right);
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+            menu.IsOpen.Should().BeTrue();
+
+            ContentControl icon = iconItem.GetVisualDescendants().OfType<ContentControl>().Single(control => control.Name == "PART_IconPresenter");
+            ContentControl check = checkedItem.GetVisualDescendants().OfType<ContentControl>().Single(control => control.Name == "PART_ToggleIconPresenter");
+            icon.IsVisible.Should().BeTrue();
+            check.IsVisible.Should().BeTrue();
+            check.Bounds.X.Should().Be(icon.Bounds.X);
+            Grid.GetColumn(check).Should().Be(Grid.GetColumn(icon));
+
+            Border checkBackground = checkedItem.GetVisualDescendants().OfType<Border>().Single(control => control.Name == "PART_NativeCheckBackground");
+            checkBackground.IsVisible.Should().BeTrue();
+            checkBackground.Background.Should().NotBeNull();
+            checkBackground.Bounds.Center.Should().Be(check.Bounds.Center);
+            checkedItem.IsChecked = false;
+            checkBackground.IsVisible.Should().BeFalse();
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void ToolStrip_flyout_should_align_captions_and_use_the_source_menu_renderer(bool systemRenderer)
+    {
+        MenuItem checkedItem = new() { Header = "Close after commit", ToggleType = MenuItemToggleType.CheckBox, IsChecked = true };
+        MenuItem uncheckedItem = new() { Header = "Refresh on focus", ToggleType = MenuItemToggleType.CheckBox };
+        Separator separator = new();
+        TextBox editor = new() { Height = 23 };
+        Border body = new()
+        {
+            Classes = { "gitextensions-toolstrip-flyout-body" },
+            Child = new StackPanel { Children = { checkedItem, uncheckedItem, separator, editor } },
+        };
+        Flyout flyout = new()
+        {
+            FlyoutPresenterClasses = { "gitextensions-toolstrip-flyout" },
+            Content = body,
+        };
+        Button target = new() { Content = "Options" };
+        Window window = new() { Content = target, Width = 400, Height = 250 };
+        window.Resources["GitExtensionsToolStripSeparatorUseSystemVisualStyle"] = systemRenderer;
+        SolidColorBrush systemBackground = new(Color.Parse("#314253"));
+        SolidColorBrush professionalBackground = new(Color.Parse("#425364"));
+        window.Resources["GitExtensionsMenuBackgroundBrush"] = systemBackground;
+        window.Resources["GitExtensionsMenuRenderedBackgroundBrush"] = professionalBackground;
+        try
+        {
+            window.Show();
+            window.UpdateLayout();
+            flyout.ShowAt(target);
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+
+            ContentPresenter checkedCaption = checkedItem.GetVisualDescendants().OfType<ContentPresenter>()
+                .Single(control => control.Name == "PART_HeaderPresenter");
+            ContentPresenter uncheckedCaption = uncheckedItem.GetVisualDescendants().OfType<ContentPresenter>()
+                .Single(control => control.Name == "PART_HeaderPresenter");
+            double captionOrigin = checkedCaption.TranslatePoint(default, body)!.Value.X;
+            captionOrigin.Should().Be(uncheckedCaption.TranslatePoint(default, body)!.Value.X);
+            Border checkBackground = checkedItem.GetVisualDescendants().OfType<Border>()
+                .Single(control => control.Name == "PART_NativeCheckBackground");
+            checkBackground.IsVisible.Should().Be(!systemRenderer);
+            body.Background.Should().BeSameAs(systemRenderer ? systemBackground : professionalBackground);
+            NativeMenuSeparatorChrome separatorChrome = separator.GetVisualDescendants().OfType<NativeMenuSeparatorChrome>().Single();
+            separatorChrome.Margin.Left.Should().Be(systemRenderer ? 2 : 28);
+            ((Border)separatorChrome.GetVisualParent()!).Background.Should().BeSameAs(systemRenderer ? systemBackground : professionalBackground);
+            editor.GetVisualDescendants().OfType<ScrollViewer>().Single().VerticalScrollBarVisibility.Should().Be(ScrollBarVisibility.Disabled);
+            checkedItem.IsChecked = false;
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+            checkBackground.IsVisible.Should().BeFalse();
+            checkedCaption.TranslatePoint(default, body)!.Value.X.Should().Be(captionOrigin);
+        }
+        finally
+        {
+            flyout.Hide();
+            window.Close();
+        }
+    }
+
     [AvaloniaTest]
     [TestCase(1.0)]
     [TestCase(1.25)]

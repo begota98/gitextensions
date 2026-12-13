@@ -168,6 +168,9 @@ partial class FileStatusList
         _stage = stage;
         _unstage = unstage;
         btnRefresh.IsVisible = canAutoRefresh;
+
+        tsmiStageFile.FontWeight = FontWeight.Bold;
+        tsmiUnstageFile.FontWeight = FontWeight.Bold;
     }
 
     /// <summary>
@@ -1332,6 +1335,10 @@ partial class FileStatusList
         // Hide the obviously no action options when single selected, handle them in actions if multi select
 
         // open submodule is added in FileStatusList
+        tsmiFileHistory.FontWeight = ((SelectedItem?.Item.IsSubmodule ?? false) && AppSettings.OpenSubmoduleDiffInSeparateWindow) || _openInFileTreeTab_AsBlame is null
+            ? FontWeight.Normal
+            : FontWeight.Bold;
+
         tsmiUpdateSubmodule.IsVisible
             = tsmiResetSubmoduleChanges.IsVisible
             = tsmiStashSubmoduleChanges.IsVisible

@@ -6,6 +6,7 @@ using GitExtUtils.GitUI;
 using GitUI.Compat;
 using GitUIPluginInterfaces;
 using Microsoft;
+using AvaloniaPoint = Avalonia.Point;
 using AvaloniaRect = Avalonia.Rect;
 
 namespace GitUI.UserControls.RevisionGrid.Graph.Rendering;
@@ -27,7 +28,9 @@ internal static class GraphRenderer
         Func<int, IRevisionGraphRow?> getSegmentsForRow,
         RevisionGraphDrawStyle revisionGraphDrawStyle,
         ObjectId headId,
-        IReadOnlySet<ObjectId>? hoverHighlightedIds = null)
+        IReadOnlySet<ObjectId>? hoverHighlightedIds = null,
+        double renderScaling = 1,
+        AvaloniaPoint renderOrigin = default)
     {
         DrawItem();
 
@@ -50,6 +53,7 @@ internal static class GraphRenderer
             p.End.Y = p.Center.Y + rowHeight;
 
             LaneInfo? currentRowRevisionLaneInfo = null;
+            int laneWidthPixels = (int)Math.Round(LaneLineWidth * renderScaling);
 
             foreach (RevisionGraphSegment revisionGraphSegment in currentRow.Segments.Reverse()
                 .OrderBy(s => s.Child.IsRelative)
@@ -70,7 +74,12 @@ internal static class GraphRenderer
 
                 bool? isHoverHighlighted = hoverHighlightedIds?.Contains(revisionGraphSegment.Child.Objectid);
                 IBrush laneBrush = GetBrushForLaneInfo(revisionGraphSegment.LaneInfo, revisionGraphSegment.Child.IsRelative, revisionGraphDrawStyle, isHoverHighlighted);
-                Pen lanePen = new(laneBrush, LaneLineWidth);
+
+                // WinForms draws lanes on the device grid. Translate the whole path so
+                // vertical, curved and diagonal pieces keep their shared endpoints.
+                Pen lanePen = new(laneBrush, laneWidthPixels / renderScaling);
+                using DrawingContext.PushedState alignment = PixelStrokeAlignment.Push(
+                    g, laneWidthPixels, renderScaling, new(renderOrigin.X + p.Center.X, renderOrigin.Y + p.Center.Y));
                 SegmentRenderer segmentRenderer = new(new Context(config, g, lanePen, LaneWidth, rowHeight));
 
                 if (config.RenderGraphWithDiagonals)
@@ -134,7 +143,7 @@ internal static class GraphRenderer
 
                     // The source pen uses raw native WindowText, not the configurable CSS role.
                     System.Drawing.Color outlineColor = NativeRevisionGraphNodeRaster.GetOutlineColor();
-                    Pen pen = new(new SolidColorBrush(AvaloniaThemeResources.ToMediaColor(outlineColor)), 2);
+                    Pen pen = new(new SolidColorBrush(AvaloniaThemeResources.ToMediaColor(outlineColor)), 2 / renderScaling);
                     if (square)
                     {
                         g.DrawRectangle(brush: null, pen, ToAvalonia(nodeRect));
