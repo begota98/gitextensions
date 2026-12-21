@@ -4515,6 +4515,8 @@ internal static class WinFormsInputMetadata
                 new("mnubtnPullFromRemoteBranch", "ToolStripMenuItem"),
                 new("mnubtnRemoteBranchFetchAndCheckout", "ToolStripMenuItem"),
                 new("mnubtnResetSubmodule", "ToolStripMenuItem"),
+                new("mnubtnShowBranchWorktree", "ToolStripMenuItem"),
+                new("mnubtnShowWorktreeBranch", "ToolStripMenuItem"),
                 new("mnubtnShowWorktreeInFolder", "ToolStripMenuItem"),
                 new("mnubtnStashAllFromRootNode", "ToolStripMenuItem"),
                 new("mnubtnStashStagedFromRootNode", "ToolStripMenuItem"),
@@ -6514,7 +6516,7 @@ internal static class WinFormsInputMetadata
             ["GitUI.CommandsDialogs.WorktreeDialog.FormManageWorktree"] =
             [
                 new("MainPanel", null, null, null, null, new Avalonia.Thickness(9, 9, 9, 9), null, null, null, false, false),
-                new("Worktrees", null, "Fill", null, null, null, null, "Fixed3D", null, false, false),
+                new("Worktrees", null, "Fill", null, new Avalonia.Thickness(0, 0, 0, 0), null, null, null, null, false, false),
                 new("buttonCreateNewWorktree", null, null, true, null, null, "MiddleRight", null, null, false, false),
                 new("buttonDeleteSelectedWorktree", ["Bottom", "Left"], null, true, null, null, "MiddleRight", null, null, false, false),
                 new("buttonOpenSelectedWorktree", ["Bottom", "Left"], null, true, null, null, "MiddleRight", null, null, false, false),

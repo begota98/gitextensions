@@ -19,9 +19,12 @@ using GitExtUtils;
 using GitUI;
 using GitUI.CommandsDialogs.SettingsDialog.Pages;
 using GitUI.Compat;
+using GitUI.Infrastructure.Telemetry;
 using GitUI.NBugReports;
 using GitUIPluginInterfaces;
 using Application = GitExtensions.Shims.WinForms.Application;
+
+using WinFormsShims = GitExtensions.Shims.WinForms;
 
 namespace GitExtensions;
 
@@ -56,6 +59,18 @@ internal static class Program
         if (args is [GitCredentialPromptApplication.Command, string prompt] && AppPlatform.IsFlatpak)
         {
             return StartDesktop(() => CreateAvaloniaAppBuilder(() => new GitCredentialPromptApplication(prompt)), args) ?? 1;
+        }
+
+        if (args is [CredentialService.FallbackCommand, string fallbackAction])
+        {
+            return CredentialHelperApplication.Run(fallbackAction, () =>
+            {
+                bool accepted = false;
+                int? status = StartDesktop(() => CreateAvaloniaAppBuilder(() =>
+                    new GitCredentialPromptApplication("The host credential helper is unavailable. Save this credential in the built-in sandbox keyring?",
+                        answer => accepted = answer == "yes")), args);
+                return status == 0 && accepted;
+            });
         }
 
         if (args is [CredentialService.Command, string credentialAction])
@@ -118,6 +133,7 @@ internal static class Program
         if (AppPlatform.IsLinux)
         {
             (LinuxDesktopBackend.Backend backend, string? diagnostic) = LinuxDesktopBackend.Select();
+            LinuxDesktopBackend.Selected = backend;
             if (backend == LinuxDesktopBackend.Backend.Unavailable)
             {
                 throw new DesktopUnavailableException(diagnostic!);
@@ -210,6 +226,9 @@ internal static class Program
                 formChoose.ShowDialog();
             }
 
+            AskTelemetryPermission();
+            DiagnosticsClient.Initialize(ThisAssembly.Git.IsDirty, desktop);
+
             FlatpakHostGit.InitializeEnvironment();
             DispatcherPump.Wait(async () =>
             {
@@ -217,6 +236,7 @@ internal static class Program
                 return true;
             });
             FileEditorConformanceProbe.InstallIfRequested(desktop);
+            FlatpakPluginProbe.InstallIfRequested(commands);
 
             StartupCoordinator coordinator = new(_serviceContainer, LocateMissingGit);
             if (!coordinator.EnsurePrerequisites(commands, args))
@@ -275,6 +295,22 @@ internal static class Program
             ReportUnhandledException(exception, isTerminating: false);
             desktop.Shutdown(-1);
         }
+    }
+
+    private static void AskTelemetryPermission()
+    {
+        AppSettings.TelemetryEnabled.Value ??= GitUI.MessageBoxes.Show(
+            null,
+            ResourceManager.TranslatedStrings.TelemetryPermissionMessage,
+            ResourceManager.TranslatedStrings.TelemetryPermissionCaption,
+            WinFormsShims.MessageBoxButtons.YesNo,
+            WinFormsShims.MessageBoxIcon.Question) == WinFormsShims.DialogResult.Yes;
+    }
+
+    // parity-scaffolding: exercise consent independently of the desktop lifetime.
+    internal readonly struct TestAccessor
+    {
+        internal static void AskTelemetryPermission() => Program.AskTelemetryPermission();
     }
 
     internal static void ReportUnhandledException(Exception exception, bool isTerminating)

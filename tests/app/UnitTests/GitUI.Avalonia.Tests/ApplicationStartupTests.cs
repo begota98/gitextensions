@@ -56,11 +56,11 @@ public sealed class ApplicationStartupTests
         diagnostic.Should().Be(expectedDiagnostic);
     }
 
-    [TestCase("Compositor too old.", null, "Compositor too old. DISPLAY is unset. To use X11 instead, run: flatpak override --user --socket=x11 org.example.App")]
+    [TestCase("Compositor too old.", null, "Compositor too old. DISPLAY is unset. Start with X11 using flatpak run --nosocket=wayland org.example.App")]
     [TestCase(null, null, "WAYLAND_DISPLAY is unset. DISPLAY is unset.")]
     [TestCase("Compositor too old.", ":0", "Compositor too old. The X11 display could not be opened.")]
     [Category("P0_6")]
-    public void Linux_desktop_selection_inside_Flatpak_should_name_the_X11_override_only_when_Wayland_hid_X11(
+    public void Linux_desktop_selection_inside_Flatpak_should_name_the_X11_command_only_when_Wayland_hid_X11(
         string? waylandFailure,
         string? x11Display,
         string expectedDiagnostic)
@@ -106,6 +106,20 @@ public sealed class ApplicationStartupTests
     }
 
     [Test]
+    public void GetWorkingDir_should_find_the_repository_for_a_nested_file_argument()
+    {
+        using GitModuleTestHelper repository = new("file-argument");
+        string directory = Directory.CreateDirectory(Path.Join(repository.Module.WorkingDir, "nested path")).FullName;
+        string file = Path.Join(directory, "message.txt");
+        File.WriteAllText(file, "message");
+
+        string? resolved = GetWorkingDir(["ge", "fileeditor", file]);
+
+        resolved.Should().Be(Path.GetFullPath(repository.Module.WorkingDir));
+        Path.EndsInDirectorySeparator(resolved!).Should().BeTrue();
+    }
+
+    [Test]
     public void GetWorkingDir_should_apply_the_trailing_quote_workaround_only_on_windows()
     {
         bool windows = OperatingSystem.IsWindows();
@@ -139,6 +153,22 @@ public sealed class ApplicationStartupTests
         Path.EndsInDirectorySeparator(resolved!).Should().BeTrue();
     }
 
+    [TestCase("dotnet", true)]
+    [TestCase("dotnet.exe", true)]
+    [TestCase("GitExtensions.Avalonia", false)]
+    public void Application_launch_should_preserve_the_raw_browse_arguments_and_managed_entry(string name, bool managed)
+    {
+        string executable = Path.Combine("host directory", name);
+        string entry = Path.Combine("application directory", "GitExtensions.Avalonia.dll");
+        const string raw = "browse -commit=a123,b456 \"some directory\"";
+        GitExtensions.Platform.Host.ApplicationLaunch launch = GitExtensions.Platform.Host.ApplicationLaunch.Describe(executable, entry);
+        launch.WithArguments(raw).Command.Should().Be(executable);
+        launch.WithArguments(raw).Arguments.Should().Be(managed ? $"\"{entry}\" {raw}" : raw);
+        launch.WithArguments("").Arguments.Should().Be(managed ? $"\"{entry}\"" : "");
+        launch.CreateStartInfo(["openrepo", "some directory"]).ArgumentList.Should()
+            .Equal(managed ? new[] { entry, "openrepo", "some directory" } : ["openrepo", "some directory"]);
+    }
+
     [Test]
     public void GetGitExtensionsFullPath_should_accept_the_Avalonia_entry_point()
     {
@@ -151,8 +181,10 @@ public sealed class ApplicationStartupTests
             accessor.ApplicationExecutablePath = avaloniaPath;
 
             AppSettings.GetGitExtensionsFullPath().Should().Be(avaloniaPath);
-            GitExtensions.Platform.Host.ApplicationProcess.ScriptExecutable.Should()
+            GitExtensions.Platform.Host.ApplicationProcess.ForScript.Executable.Should()
                 .Be(OperatingSystem.IsWindows() ? avaloniaPath : Environment.ProcessPath);
+            GitExtensions.Platform.Host.ApplicationProcess.Current.WithArguments("browse").Command.Should().Be(Environment.ProcessPath);
+            GitExtensions.Platform.Host.ApplicationProcess.CreateStartInfo("--bugreport", "payload").FileName.Should().Be(Environment.ProcessPath);
         }
         finally
         {

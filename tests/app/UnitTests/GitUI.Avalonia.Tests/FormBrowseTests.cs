@@ -121,7 +121,34 @@ public sealed class FormBrowseTests
             Button primary = advanced.GetVisualDescendants().OfType<Button>().Single(button => button.Name == "PART_PrimaryButton");
             Button arrow = advanced.GetVisualDescendants().OfType<Button>().Single(button => button.Name == "PART_SecondaryButton");
 
-            await EditAdvancedAsync(() => Click(browse, primary, MouseButton.Left), expected: string.Empty, text: discarded, approve: false);
+            // Revision loading can finish before the toolbar has its final hit target. Send a single
+            // click to the rendered primary, without pumping layout again between the probe and press.
+            Point point = default;
+            Visual? target = null;
+            await WaitUntilAsync(() =>
+            {
+                using WriteableBitmap? frame = browse.CaptureRenderedFrame();
+                if (!primary.IsEffectivelyEnabled || !primary.IsEffectivelyVisible || primary.Bounds.Width <= 0
+                    || primary.TranslatePoint(new Rect(primary.Bounds.Size).Center, browse) is not Point center)
+                {
+                    return false;
+                }
+
+                browse.MouseMove(center);
+                point = center;
+                target = browse.InputHitTest(point) as Visual;
+                return ReferenceEquals(target, primary) || (target is not null && primary.IsVisualAncestorOf(target));
+            }, () => $"Advanced Filter primary should be under the pointer at {point}, hit {target}");
+            menu.Items.OfType<MenuItem>().Single(item => item.Name == "tsmiResetAllFilters").IsEnabled.Should().BeFalse();
+            int clicks = 0;
+            advanced.Click += (_, _) => clicks++;
+            await EditAdvancedAsync(() =>
+            {
+                browse.MouseDown(point, MouseButton.Left, RawInputModifiers.None);
+                browse.MouseUp(point, MouseButton.Left, RawInputModifiers.None);
+                clicks.Should().Be(1, "one primary click should reach Advanced Filter");
+                menu.IsOpen.Should().BeFalse("the empty filter opens the editor directly");
+            }, expected: string.Empty, text: discarded, approve: false);
             status.Text.Should().Be("2 revisions");
             AppSettings.RevisionFilterDropdowns.Should().NotContain(discarded);
 
@@ -1870,6 +1897,72 @@ public sealed class FormBrowseTests
 
     [AvaloniaTest]
     [NonParallelizable]
+    [TestCase(0, true)]
+    [TestCase(60, true)]
+    [TestCase(5, false)]
+    [TestCase(0, true, true)]
+    public async Task Background_fetch_should_run_the_configured_command_and_notify_after_success(int interval, bool onOpen, bool fetchSubmodules = false)
+    {
+        using GitModuleTestHelper repository = new("scheduled-fetch");
+        using GitModuleTestHelper? remote = fetchSubmodules ? new("scheduled-fetch-remote") : null;
+        if (remote is not null)
+        {
+            repository.AddSubmodule(remote, "nested");
+            IGitModule nested = repository.Module.GetSubmodule("nested");
+            nested.IsValidGitWorkingDir().Should().BeTrue();
+            nested.GitExecutable.RunCommand("config --local protocol.file.allow always").Should().BeTrue();
+            remote.Module.GitExecutable.RunCommand(new GitArgumentBuilder("branch") { "after-clone" }).Should().BeTrue();
+        }
+
+        GitModule module = repository.Module;
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("commit") { "--quiet", "--allow-empty", "-m", "fixture" }).Should().BeTrue();
+        SettingsSource settings = Substitute.For<SettingsSource>();
+        IGitPluginSettingsContainer container = Substitute.For<IGitPluginSettingsContainer>();
+        container.GetSettingsSource().Returns(settings);
+        BackgroundFetchPlugin plugin = new() { SettingsContainer = container };
+        ISetting[] options = plugin.GetSettings().ToArray();
+        settings.GetValue(options[0].Name).Returns("branch scheduled");
+        settings.GetValue(options[1].Name).Returns(interval.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        settings.GetValue(options[2].Name).Returns("true");
+        settings.GetValue(options[3].Name).Returns(fetchSubmodules ? "true" : "false");
+        settings.GetValue(options[4].Name).Returns(onOpen ? "true" : "false");
+
+        // On Windows the process check also sees Git commands in unrelated repositories and other test hosts.
+        IGitModule scheduledModule = Substitute.For<IGitModule>();
+        scheduledModule.IsValidGitWorkingDir().Returns(module.IsValidGitWorkingDir());
+        scheduledModule.GetEffectiveSettings().Returns(module.GetEffectiveSettings());
+        scheduledModule.GitExecutable.Returns(module.GitExecutable);
+        scheduledModule.IsRunningGitProcess().Returns(interval == 0, false);
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(scheduledModule);
+        TaskCompletionSource refreshed = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        commands.RepoChangedNotifier.When(notifier => notifier.Notify()).Do(_ => refreshed.TrySetResult());
+
+        plugin.Register(commands);
+        try
+        {
+            await refreshed.Task.WaitAsync(TimeSpan.FromSeconds(10));
+            scheduledModule.Received(interval == 0 ? 2 : 1).IsRunningGitProcess();
+            module.GitExecutable.RunCommand(new GitArgumentBuilder("show-ref") { "--verify", "--quiet", "refs/heads/scheduled" }).Should().BeTrue();
+            if (remote is not null)
+            {
+                IGitModule nested = module.GetSubmodule("nested");
+                nested.GitExecutable.GetOutput("rev-parse --verify refs/remotes/origin/after-clone").Trim()
+                    .Should().Be(remote.Module.GetCurrentCheckout().ToString());
+            }
+
+            commands.RepoChangedNotifier.Received(1).Notify();
+        }
+        finally
+        {
+            plugin.Unregister(commands);
+        }
+
+        container.Received(1).SetSettingsSource(null);
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
     [TestCase(typeof(AutoCompileSubModulesPlugin), 3)]
     [TestCase(typeof(BackgroundFetchPlugin), 5)]
     [TestCase(typeof(DeleteUnusedBranchesPlugin), 10)]
@@ -2137,6 +2230,7 @@ public sealed class FormBrowseTests
                     try
                     {
                         dialog.Owner.Should().BeSameAs(form);
+                        dialog.FindControl<Button>("ok")!.IsDefault.Should().BeTrue();
                         RadioButton other = dialog.FindControl<RadioButton>("otherHome")!;
                         TextBox folder = dialog.FindControl<TextBox>("otherHomeDir")!;
                         if (verifyLoaded)
@@ -2259,6 +2353,9 @@ public sealed class FormBrowseTests
         using (form.CaptureRenderedFrame())
         {
             field.IsEffectivelyEnabled.Should().BeFalse();
+            form.TryFindResource("GitExtensionsTransparentBrush", form.ActualThemeVariant, out object? transparent).Should().BeTrue();
+            settings.Children.OfType<Button>().Where(icon => icon.Name!.StartsWith("pic", StringComparison.Ordinal))
+                .Should().NotBeEmpty().And.OnlyContain(icon => ReferenceEquals(icon.Background, transparent));
             form.TryFindResource("GitExtensionsKnownColorControlDarkBrush", form.ActualThemeVariant, out object? disabledText).Should().BeTrue();
             ((ISolidColorBrush)caption.Foreground!).Color.Should().Be(((ISolidColorBrush)disabledText!).Color);
             form.TryFindResource("GitExtensionsNativeButtonDisabledBackgroundBrush", form.ActualThemeVariant, out object? disabledBackground).Should().BeTrue();
@@ -3520,6 +3617,27 @@ public sealed class FormBrowseTests
 
     [AvaloniaTest]
     [NonParallelizable]
+    public async Task Browse_should_keep_focus_in_the_lower_pane_when_returning_to_commit_with_ctrl_shift_tab()
+    {
+        using FormBrowse browse = new(new GitUICommands(_serviceContainer, CreateRepositoryWithInitialCommit()), new BrowseArguments());
+        browse.Show();
+        await browse.JoinLoadOperationsForTestAsync().WaitAsync(TimeSpan.FromSeconds(20));
+
+        Click(browse, browse.CommitInfoTabPage, MouseButton.Left);
+        browse.PressKey(Key.Tab, PhysicalKey.Tab, RawInputModifiers.Control);
+        await WaitUntilAsync(() => browse.CommitInfoTabControl.SelectedItem == browse.DiffTabPage
+            && browse.CommitInfoTabControl.IsKeyboardFocusWithin);
+
+        browse.PressKey(Key.Tab, PhysicalKey.Tab, RawInputModifiers.Control | RawInputModifiers.Shift);
+        Dispatcher.UIThread.RunJobs();
+        browse.UpdateLayout();
+
+        browse.CommitInfoTabControl.SelectedItem.Should().BeSameAs(browse.CommitInfoTabPage);
+        browse.CommitInfoTabControl.IsKeyboardFocusWithin.Should().BeTrue();
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
     public async Task Browse_and_diff_splitter_drags_should_restore_both_widths_after_hiding_the_diff_and_reopening()
     {
         AppSettings.ShowSplitViewLayout.Value = true;
@@ -3985,6 +4103,66 @@ public sealed class FormBrowseTests
         }
 
         IEnumerable<IGitRef> ReadRefs() => module.GetRefs(isTag ? RefsFilter.Tags : RefsFilter.Heads);
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase("mnubtnCopyWorktreePath")]
+    [TestCase("mnubtnShowWorktreeInFolder")]
+    public async Task Browse_worktree_context_should_target_the_clicked_checkout(string action)
+    {
+        using GitModuleTestHelper repository = new("worktree-actions");
+        GitModule module = repository.Module;
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("commit") { "--quiet", "--allow-empty", "-m", "fixture" }).Should().BeTrue();
+        string linked = Path.Combine(repository.TemporaryPath, "linked checkout");
+        module.GitExecutable.RunCommand(new GitArgumentBuilder("worktree") { "add", "-b", "linked-branch", "--", linked.Quote() }).Should().BeTrue();
+        AppSettings.RepoObjectsTreeShowWorktrees.Value = true;
+        using FormBrowse form = new(new GitUICommands(_serviceContainer, module), new BrowseArguments());
+        FieldInfo clipboardField = typeof(WinFormsShims.ShimHost).GetField("_clipboard", BindingFlags.NonPublic | BindingFlags.Static)!;
+        object? previousClipboard = clipboardField.GetValue(null);
+        WinFormsShims.IClipboard clipboard = Substitute.For<WinFormsShims.IClipboard>();
+        WinFormsShims.IOsShell previousShell = WinFormsShims.ShimHost.OsShell;
+        WinFormsShims.IOsShell shell = Substitute.For<WinFormsShims.IOsShell>();
+        shell.TryLaunch(Arg.Any<string>(), Arg.Any<WinFormsShims.OsShellLaunchKind>()).Returns(true);
+        try
+        {
+            WinFormsShims.ShimHost.Clipboard = clipboard;
+            WinFormsShims.ShimHost.OsShell = shell;
+            form.Show();
+            await form.JoinLoadOperationsForTestAsync().WaitAsync(TimeSpan.FromSeconds(20));
+            RepoObjectsTree.TestAccessor tree = form.GetLogicalDescendants().OfType<RepoObjectsTree>().Single().GetTestAccessor();
+            TreeViewItem? FindLinked() => tree.TreeView.GetVisualDescendants().OfType<TreeViewItem>().SingleOrDefault(item =>
+                item.Tag is WorktreeNode worktree && Path.TrimEndingDirectorySeparator(worktree.Worktree.Path) == linked);
+            await WaitUntilAsync(() => FindLinked() is not null);
+            TreeViewItem node = FindLinked()!;
+            string target = ((WorktreeNode)node.Tag!).Worktree.Path;
+            Control hit = node.GetVisualDescendants().OfType<Border>().First(border =>
+                border.Name == "PART_LayoutRoot" && border.TemplatedParent == node);
+            Click(form, hit, MouseButton.Right);
+            await WaitUntilAsync(() => tree.ContextMenu.IsOpen);
+            MenuItem item = tree.ContextMenu.Items.OfType<MenuItem>().Single(command => command.Name == action);
+            item.IsEnabled.Should().BeTrue();
+            Click(TopLevel.GetTopLevel(item)!, item, MouseButton.Left);
+            await WaitUntilAsync(() => !tree.ContextMenu.IsOpen);
+            if (action == "mnubtnCopyWorktreePath")
+            {
+                clipboard.Received(1).SetText(target);
+                shell.ReceivedCalls().Should().BeEmpty();
+            }
+            else
+            {
+                shell.Received(1).TryLaunch(target, WinFormsShims.OsShellLaunchKind.OpenDirectory);
+                clipboard.DidNotReceive().SetText(Arg.Any<string>());
+            }
+
+            form.UICommands.Module.WorkingDir.Should().Be(module.WorkingDir);
+        }
+        finally
+        {
+            WinFormsShims.ShimHost.OsShell = previousShell;
+            clipboardField.SetValue(null, previousClipboard);
+            form.Close();
+        }
     }
 
     [AvaloniaTest]
@@ -5050,6 +5228,103 @@ public sealed class FormBrowseTests
     }
 
     [AvaloniaTest]
+    public void Desktop_route_should_open_an_existing_file_or_recent_repository_in_its_own_directory([Values] bool recent)
+    {
+        IGitExecutorProvider executors = _serviceContainer.GetRequiredService<IGitExecutorProvider>();
+        string directory = Directory.CreateDirectory(Path.Join(_workingDirectory, "test repo")).FullName;
+        GitModule module = new(executors, directory.EnsureTrailingPathSeparator());
+        module.GitExecutable.RunCommand("init --quiet").Should().BeTrue();
+        string file = recent ? Path.Join(_workingDirectory, "recent.gitext") : Path.Join(directory, "file.txt");
+        File.WriteAllText(file, recent ? directory : "content");
+        GitUICommands commands = new(_serviceContainer, new GitModule(executors, _workingDirectory));
+        FormBrowse? opened = null;
+        using IDisposable windowOpened = Window.WindowOpenedEvent.AddClassHandler<FormBrowse>((window, _) => opened = window);
+        try
+        {
+            commands.RunCommand(recent ? ["gitextensions", "openrepo", file] : ["gitextensions", file]).Should().BeTrue();
+            Dispatcher.UIThread.RunJobs();
+            opened.Should().NotBeNull();
+            Path.TrimEndingDirectorySeparator(opened!.UICommands.Module.WorkingDir).Should().Be(directory);
+        }
+        finally
+        {
+            opened?.Close();
+            (opened as IDisposable)?.Dispose();
+        }
+    }
+
+    [AvaloniaTest]
+    public void Desktop_route_should_return_the_selected_path_and_preserve_outside_files()
+    {
+        GitModule module = new(_serviceContainer.GetRequiredService<IGitExecutorProvider>(), _workingDirectory.EnsureTrailingPathSeparator());
+        module.GitExecutable.RunCommand("init --quiet").Should().BeTrue();
+        string tracked = Path.Join(module.WorkingDir, "tracked.txt");
+        File.WriteAllText(tracked, "text");
+        module.GitExecutable.RunCommand("add tracked.txt").Should().BeTrue();
+        module.GitExecutable.RunCommand("-c user.name=Tester -c user.email=test@example.org commit -qm tracked").Should().BeTrue();
+        GitUICommands commands = new(_serviceContainer, module);
+        string outside = typeof(FormBrowseTests).Assembly.Location;
+        MethodInfo normalize = typeof(GitUICommands).GetMethod("NormalizeFileName", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        normalize.Invoke(commands, [outside]).Should().Be(outside.Replace('\\', '/'));
+        normalize.Invoke(commands, [tracked]).Should().Be("tracked.txt");
+
+        string? patchDirectory = null;
+        Exception? error = null;
+        using IDisposable patch = Window.WindowOpenedEvent.AddClassHandler<FormApplyPatch>((window, _) =>
+        {
+            patchDirectory = window.FindControl<RadioButton>("PatchDirMode")!.IsChecked == true
+                ? window.FindControl<TextBox>("PatchDir")!.Text
+                : null;
+            Dispatcher.UIThread.Post(() => window.Close());
+        });
+        commands.StartApplyPatchDialog(null, module.WorkingDir).Should().BeTrue();
+        patchDirectory.Should().Be(module.WorkingDir);
+
+        using IDisposable search = Window.WindowOpenedEvent.AddClassHandler<SearchWindow<string>>((window, args) =>
+        {
+            Dispatcher.UIThread.Post(() => { _ = SelectFileAsync(); });
+
+            async Task SelectFileAsync()
+            {
+                try
+                {
+                    SearchControl<string> control = window.GetLogicalDescendants().OfType<SearchControl<string>>().Single();
+                    window.KeyTextInput("tracked");
+                    Dispatcher.UIThread.RunJobs();
+                    await control.PendingSearch.WaitAsync(TimeSpan.FromSeconds(8));
+                    window.PressKey(Key.Enter, PhysicalKey.Enter);
+                }
+                catch (Exception ex)
+                {
+                    error = ex;
+                }
+                finally
+                {
+                    if (window.IsVisible)
+                    {
+                        window.Close();
+                    }
+                }
+            }
+        });
+        TextWriter saved = Console.Out;
+        using StringWriter output = new();
+        try
+        {
+            Console.SetOut(output);
+            bool result = commands.GetTestAccessor().RunCommandBasedOnArgument(["", "searchfile"]);
+            error.Should().BeNull();
+            result.Should().BeTrue();
+        }
+        finally
+        {
+            Console.SetOut(saved);
+        }
+
+        output.ToString().Should().Contain(tracked);
+    }
+
+    [AvaloniaTest]
     [Platform("Linux")]
     [TestCase(false)]
     [TestCase(true)]
@@ -5200,7 +5475,9 @@ public sealed class FormBrowseTests
 
         try
         {
-            File.SetLastWriteTimeUtc(Path.Combine(module.WorkingDirGitDir, "index"), DateTime.UtcNow.AddSeconds(1));
+            // IndexWatcher ignores index rewrites with unchanged entries, so stage a new file to change them.
+            File.WriteAllText(Path.Combine(_workingDirectory, "staged.txt"), "staged");
+            module.GitExecutable.RunCommand(new GitArgumentBuilder("add") { "--", "staged.txt" });
             FileSystemEventArgs notification = new(WatcherChangeTypes.Changed, module.WorkingDirGitDir, "index");
             _ = Task.Run(() => DeliverIndexChange(fileWatcher, notification));
             changed.Wait(TimeSpan.FromSeconds(5)).Should().BeTrue();
@@ -6414,11 +6691,13 @@ public sealed class FormBrowseTests
             dialog = (FormFilePrompt)prompt;
             dialog.Show();
             activeWindow = dialogHandle;
+            ApplicationForms.ActiveForm.Should().BeSameAs(dialog);
             RaiseNativeDeactivation(form);
             shell.AddedButtons.Select(button => button.Enabled).Should().Equal(false, false, false, true);
 
             // Another application taking activation keeps them available for a repository.
-            activeWindow = 0;
+            activeWindow = 0x7170;
+            ApplicationForms.ActiveForm.Should().BeNull();
             form.Activate();
             Dispatcher.UIThread.RunJobs();
             RaiseNativeDeactivation(form);
@@ -6498,6 +6777,74 @@ public sealed class FormBrowseTests
 
     [AvaloniaTest]
     [NonParallelizable]
+    public async Task FormBrowse_file_explorer_should_open_the_active_repository_directory()
+    {
+        GitModule module = CreateRepositoryWithInitialCommit();
+        using FormBrowse form = new(new GitUICommands(_serviceContainer, module), new BrowseArguments());
+        WinFormsShims.IOsShell previous = WinFormsShims.ShimHost.OsShell;
+        WinFormsShims.IOsShell shell = Substitute.For<WinFormsShims.IOsShell>();
+        shell.TryLaunch(Arg.Any<string>(), Arg.Any<WinFormsShims.OsShellLaunchKind>()).Returns(true);
+        try
+        {
+            WinFormsShims.ShimHost.OsShell = shell;
+            form.Show();
+            await form.JoinLoadOperationsForTestAsync().WaitAsync(TimeSpan.FromSeconds(20));
+            MenuItem explorer = form.FindControl<MenuItem>("fileExplorerToolStripMenuItem")!;
+            explorer.IsEnabled.Should().BeTrue();
+            explorer.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+
+            shell.Received(1).TryLaunch(module.WorkingDir, WinFormsShims.OsShellLaunchKind.OpenDirectory);
+        }
+        finally
+        {
+            form.Close();
+            WinFormsShims.ShimHost.OsShell = previous;
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task FormBrowse_edit_local_config_should_open_the_repository_config_with_the_warning()
+    {
+        GitModule module = CreateRepositoryWithInitialCommit();
+        using FormBrowse form = new(new GitUICommands(_serviceContainer, module), new BrowseArguments());
+        form.Show();
+        await form.JoinLoadOperationsForTestAsync().WaitAsync(TimeSpan.FromSeconds(20));
+        string? title = null;
+        bool warning = false;
+        using IDisposable observer = Window.WindowOpenedEvent.AddClassHandler<FormEditor>((editor, _) =>
+        {
+            title = editor.Title;
+            warning = editor.FindControl<Control>("panelMessage")!.IsVisible;
+            Dispatcher.UIThread.Post(editor.Close);
+        });
+
+        form.FindControl<MenuItem>("editLocalGitConfigToolStripMenuItem")!.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+
+        title.Should().Contain(Path.Combine(".git", "config"));
+        warning.Should().BeTrue();
+    }
+
+    [AvaloniaTest]
+    [TestCase("WorktreeToolStripMenuItem_Click")]
+    [TestCase("SubmoduleToolStripButtonClick")]
+    public async Task FormBrowse_tagged_directory_should_switch_the_active_repository(string handler)
+    {
+        GitModule module = CreateRepositoryWithInitialCommit();
+        using GitModuleTestHelper replacement = new("other checkout");
+        replacement.Module.GitExecutable.RunCommand(new GitArgumentBuilder("commit") { "--quiet", "--allow-empty", "-m", "other" }).Should().BeTrue();
+        using FormBrowse form = new(new GitUICommands(_serviceContainer, module), new BrowseArguments());
+        form.Show();
+        await form.JoinLoadOperationsForTestAsync().WaitAsync(TimeSpan.FromSeconds(20));
+
+        MenuItem item = new() { Tag = Path.Combine(replacement.Module.WorkingDir, ".") };
+        typeof(FormBrowse).GetMethod(handler, BindingFlags.Instance | BindingFlags.NonPublic)!.Invoke(form, [item, EventArgs.Empty]);
+        await WaitUntilAsync(() => form.UICommands.Module.WorkingDir == replacement.Module.WorkingDir);
+
+        form.UICommands.Module.WorkingDir.Should().Be(replacement.Module.WorkingDir);
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
     public async Task Git_status_should_mark_the_taskbar_button_like_the_originalAsync()
     {
         const nint browseHandle = 0x5151;
@@ -6550,6 +6897,15 @@ public sealed class FormBrowseTests
             // The commit thumbnail button follows the commit button image.
             ThumbnailToolBarButton commitThumbnail = shell.AddedButtons.Should().NotBeEmpty().And.Subject.First();
             shell.UpdatedButtons.Should().Contain(commitThumbnail);
+
+            MethodInfo statusChanged = typeof(FormBrowse).GetMethod("GitWorkingDirectoryStatusChanged", BindingFlags.Instance | BindingFlags.NonPublic)!;
+            GitWorkingDirectoryStatusEventArgs clean = new();
+            statusChanged.Invoke(form, [null, clean]);
+            TaskbarIcon? cleanIcon = shell.OverlayIcons[^1].Icon;
+            int count = shell.OverlayIcons.Count;
+            statusChanged.Invoke(form, [null, clean]);
+            shell.OverlayIcons.Should().HaveCount(count + 1);
+            shell.OverlayIcons[^1].Icon.Should().BeSameAs(cleanIcon);
 
             // Turning the status display off stops the monitor, which removes the overlay.
             int overlays = shell.OverlayIcons.Count;
@@ -8948,6 +9304,81 @@ public sealed class FormBrowseTests
     }
 
     [AvaloniaTest]
+    public async Task Browse_compare_to_branch_should_discard_a_draft_and_open_the_chosen_range()
+    {
+        GitModule module = CreateRepositoryWithInitialCommit();
+        ObjectId common = module.GetCurrentCheckout();
+        module.GitExecutable.RunCommand("checkout -q -b comparison-branch").Should().BeTrue();
+        module.GitExecutable.RunCommand("commit --allow-empty -q -m comparison").Should().BeTrue();
+        ObjectId branch = module.GetCurrentCheckout();
+        module.GitExecutable.RunCommand("checkout -q -b current-branch HEAD~1").Should().BeTrue();
+        module.GitExecutable.RunCommand("commit --allow-empty -q -m current").Should().BeTrue();
+        ObjectId head = module.GetCurrentCheckout();
+        using FormBrowse browse = new(new GitUICommands(_serviceContainer, module), new BrowseArguments());
+        FormDiff? comparison = null;
+        Exception? failure = null;
+        int opened = 0;
+        using IDisposable diffs = Window.WindowOpenedEvent.AddClassHandler<FormDiff>((diff, _) => comparison = diff);
+        using IDisposable pickers = Window.WindowOpenedEvent.AddClassHandler<FormCompareToBranch>((picker, _) =>
+            Dispatcher.UIThread.Post(() =>
+            {
+                try
+                {
+                    opened++;
+                    BranchSelector selector = picker.FindControl<BranchSelector>("branchSelector")!;
+                    Click(picker, selector.FindControl<RadioButton>("LocalBranch")!, MouseButton.Left);
+                    ComboBox branches = selector.FindControl<ComboBox>("Branches")!;
+                    branches.Items.OfType<string>().Should().Contain("comparison-branch");
+                    TextBox edit = branches.GetVisualDescendants().OfType<TextBox>().Single();
+                    Click(picker, edit, MouseButton.Left);
+                    picker.PressKey(Key.A, PhysicalKey.A, RawInputModifiers.Control);
+                    picker.KeyTextInput(opened == 1 ? "discard-me" : "comparison-branch");
+                    if (opened == 1)
+                    {
+                        picker.PressKey(Key.Escape, PhysicalKey.Escape);
+                    }
+                    else
+                    {
+                        branches.Text.Should().Be("comparison-branch");
+                        Click(picker, picker.FindControl<Button>("btnCompare")!, MouseButton.Left);
+                        picker.BranchCommit.Should().Be(branch);
+                    }
+
+                    picker.IsVisible.Should().BeFalse();
+                }
+                catch (Exception ex)
+                {
+                    failure = ex;
+                    picker.Close();
+                }
+            }));
+
+        browse.Show();
+        try
+        {
+            await WaitUntilAsync(() => browse.RevisionGrid.SelectedRevision?.ObjectId == head);
+            browse.RevisionGrid.ExecuteCommand(RevisionGridControl.Command.CompareToBranch).Should().BeTrue();
+            failure.Should().BeNull();
+            opened.Should().Be(1);
+            comparison.Should().BeNull();
+            browse.RevisionGrid.ExecuteCommand(RevisionGridControl.Command.CompareToBranch).Should().BeTrue();
+            failure.Should().BeNull();
+            opened.Should().Be(2);
+            comparison.Should().NotBeNull();
+            comparison!.GetTestAccessor().FirstId.Should().Be(branch);
+            comparison.GetTestAccessor().SecondId.Should().Be(head);
+            CheckBox merge = comparison.FindControl<CheckBox>("ckCompareToMergeBase")!;
+            merge.IsEnabled.Should().BeTrue();
+            merge.Content!.ToString().Should().Contain(common.ToShortString());
+        }
+        finally
+        {
+            comparison?.Close();
+            browse.Close();
+        }
+    }
+
+    [AvaloniaTest]
     public async Task Browse_compare_to_branch_should_ignore_an_accepted_result_after_switching_repositories()
     {
         GitModule first = CreateRepositoryWithInitialCommit();
@@ -11297,7 +11728,7 @@ public sealed class FormBrowseTests
             inputFailure.Should().BeNull();
             openedDialog.Should().NotBeNull();
             form.UICommands.Module.WorkingDir.Should().Be(second.WorkingDir);
-            await form.JoinLoadOperationsForTestAsync().WaitAsync(TimeSpan.FromSeconds(20));
+            // Wait for the selected repository to render while the dispatcher services its posted work.
             await WaitUntilAsync(() => form.RevisionGrid.SelectedRevision?.ObjectId == expected
                 && form.RevisionGrid.FindControl<TextBlock>("lblLoadingStatus")!.Text == "1 revisions");
             form.RevisionGrid.GetSelectedRevisions().Should().ContainSingle().Which.ObjectId.Should().Be(expected);

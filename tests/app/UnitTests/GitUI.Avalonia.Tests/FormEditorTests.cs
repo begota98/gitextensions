@@ -198,6 +198,22 @@ public sealed class FormEditorTests
     }
 
     [AvaloniaTest]
+    public async Task FormEditor_should_resolve_an_absolute_file_without_a_working_directory()
+    {
+        string path = Path.Combine(_workingDirectory, "outside repository.txt");
+        File.WriteAllText(path, "editor preview");
+        GitModule module = new(_serviceContainer.GetRequiredService<IGitExecutorProvider>(), string.Empty);
+        GitUICommands commands = new(_serviceContainer, module);
+        string.IsNullOrEmpty(module.WorkingDir).Should().BeTrue();
+        using FormEditor form = new(commands, path, showWarning: false);
+        WorkflowViewTestSupport.EditorAccessor accessor = form.GetEditorTestAccessor();
+        await WaitUntilAsync(() => accessor.FileViewer.GetText() == "editor preview");
+        accessor.FileViewer.TextEditor.Text = "saved";
+        form.GetTestAccessor().SaveChanges();
+        File.ReadAllText(path).Should().Be("saved");
+    }
+
+    [AvaloniaTest]
     public async Task FormEditor_should_load_the_requested_line_track_changes_and_preserve_the_file_preamble()
     {
         UTF8Encoding encoding = new(encoderShouldEmitUTF8Identifier: true);
@@ -506,6 +522,8 @@ public sealed class FormEditorTests
 
     [AvaloniaTest]
     [TestCase("avalonia", true)]
+    [TestCase("local-apphost", true)]
+    [TestCase("near-match", false)]
     [TestCase("winforms", false)]
     [TestCase("custom", false)]
     public void GitUICommands_should_uninstall_only_its_own_configured_editor(string editorKind, bool remove)
@@ -523,9 +541,16 @@ public sealed class FormEditorTests
             string editor = editorKind switch
             {
                 "avalonia" => EditorHelper.GetBuiltInEditorCommand(),
+                "local-apphost" => EditorHelper.FormatBuiltInEditorCommand(null, null),
+                "near-match" => EditorHelper.GetBuiltInEditorCommand() + " --other",
                 "winforms" => $"\"{appDirectory}GitExtensions.exe\" fileeditor",
                 _ => $"\"{appDirectory}editor\" --wait",
             };
+            if (editorKind == "local-apphost")
+            {
+                remove = !GitExtensions.Platform.AppPlatform.IsFlatpak;
+            }
+
             GitConfigSettings settings = new(git, GitSettingLevel.Global);
             settings.SetValue("core.editor", editor);
             settings.Save();

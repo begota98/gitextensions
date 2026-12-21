@@ -529,7 +529,6 @@ public sealed partial class GitModule : IGitModule
 
     public bool HandleConflictSelectSide(string fileName, string side, out string errorMessage)
     {
-        Directory.SetCurrentDirectory(WorkingDir);
         GitArgumentBuilder args = new("checkout-index")
         {
             "-f",
@@ -570,8 +569,6 @@ public sealed partial class GitModule : IGitModule
 
     public bool HandleConflictsSaveSide(string fileName, string saveAsFileName, string side)
     {
-        Directory.SetCurrentDirectory(WorkingDir);
-
         GitArgumentBuilder args = new("checkout-index")
         {
             $"--stage={GetSide(side)}",
@@ -598,7 +595,8 @@ public sealed partial class GitModule : IGitModule
             return false;
         }
 
-        string temporaryFileName = splitResult[0].Trim();
+        // checkout-index --temp writes the file to, and reports it relative to, the working directory
+        string temporaryFileName = Path.Combine(WorkingDir, splitResult[0].Trim());
 
         if (!File.Exists(temporaryFileName))
         {
@@ -676,8 +674,6 @@ public sealed partial class GitModule : IGitModule
 
     public (string? BaseFile, string? LocalFile, string? RemoteFile) CheckoutConflictedFiles(ConflictData unmergedData)
     {
-        Directory.SetCurrentDirectory(WorkingDir);
-
         int processId = Environment.ProcessId;
         string? baseFile = CheckoutPart(1, "BASE", unmergedData.Base.Filename);
         string? localFile = CheckoutPart(2, "LOCAL", unmergedData.Local.Filename);
@@ -687,7 +683,7 @@ public sealed partial class GitModule : IGitModule
 
         string? CheckoutPart(int part, string side, string? unmerged)
         {
-            string fileName = GetConflictPartFileName(unmergedData.Filename, side, processId);
+            string fileName = Path.Combine(WorkingDir, GetConflictPartFileName(unmergedData.Filename, side, processId));
 
             if (unmerged is not null)
             {
@@ -704,7 +700,7 @@ public sealed partial class GitModule : IGitModule
 
                 string tempFile = Path.Combine(WorkingDir, output.SubstringUntil('\t'));
 
-                fileName = FindAvailableFileName(Path.Combine(WorkingDir, fileName));
+                fileName = FindAvailableFileName(fileName);
 
                 try
                 {
@@ -2277,6 +2273,8 @@ public sealed partial class GitModule : IGitModule
 
     private List<GitWorktree> ParseWorktrees(string output, char separator)
     {
+        // Parse all records first, then check existence in parallel: a single dead UNC path
+        // must not serialize N blocking Directory.Exists probes (see #13059).
         List<GitWorktree> worktrees = [];
 
         string? path = null;
@@ -2338,6 +2336,12 @@ public sealed partial class GitModule : IGitModule
 
         AddWorktree();
 
+        bool[] exists = PathUtil.CheckExistsInParallel(worktrees.Select(worktree => worktree.Path), Directory.Exists);
+        for (int i = 0; i < worktrees.Count; i++)
+        {
+            worktrees[i] = worktrees[i] with { IsDeleted = !exists[i] };
+        }
+
         return worktrees;
 
         void AddWorktree()
@@ -2347,9 +2351,8 @@ public sealed partial class GitModule : IGitModule
                 return;
             }
 
-            string fullPath = GetWindowsPath(path);
-            bool isDeleted = !Directory.Exists(fullPath);
-            worktrees.Add(new GitWorktree(fullPath, headType, sha1, branch, isDeleted)
+            // IsDeleted is set by the parallel existence check once all records are parsed.
+            worktrees.Add(new GitWorktree(GetWindowsPath(path), headType, sha1, branch, IsDeleted: false)
             {
                 IsMain = worktrees.Count == 0,
                 IsLocked = isLocked,

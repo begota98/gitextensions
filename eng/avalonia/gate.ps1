@@ -15,7 +15,8 @@
     CommentOnly (Batch) proves the complete HEAD delta before building Windows and running the
            reviewed inventory. All tests and Linux are skipped with reasons in the receipt.
 
-    Legs run one at a time because the solutions share intermediate paths. A Batch leg is reused
+    The Linux mirror can build and test while Windows runs. Windows solutions share intermediate
+    paths and stay sequential, as do the desktop smokes. A Batch leg is reused
     when no path it depends on changed since it last passed with the same filter, so a retry costs
     only what the fix can affect. A receipt names the git tree it verified; -Verify checks that a
     passing receipt covers the current tree.
@@ -40,11 +41,22 @@ param(
     # dotnet test filter for the focused tests. Omit for a tooling-only Batch with -ToolTestProject.
     [string]$Filter,
 
+    # Collect line and per-test hit evidence for platform routes in the UI test assembly.
+    [switch]$PlatformCoverage,
+
     # Prove the complete HEAD delta first, then build Windows and measure inventory without tests.
     [switch]$CommentOnly,
 
     # When positive, a focused leg must execute exactly this many cases.
     [int]$ExpectedCases = 0,
+
+    # Optionally benchmark complementary name filters on a focused selection.
+    [ValidatePattern('^[A-Za-z0-9_.]+$')]
+    [string]$WindowsPartition,
+
+    # The background fetch plugin polls for git.exe machine-wide. Keep the two isolated hosts
+    # and their separate coverage files, but avoid running Git from a second host during that wait.
+    [switch]$SerialWindowsPartitions,
 
     # Standalone tooling is in neither solution. Build and test these projects on both systems.
     [string[]]$ToolTestProject = @(),
@@ -53,7 +65,7 @@ param(
     [string]$Base = 'HEAD',
 
     # Run only these legs. Such a run never satisfies -Verify.
-    [ValidateSet('winforms', 'edit-build', 'avalonia-build', 'focused', 'construction', 'tool-tests', 'linux-tool-tests', 'inventory', 'linux', 'linux-inventory', 'windows-smoke', 'linux-runtime', 'flatpak')]
+    [ValidateSet('winforms', 'edit-build', 'avalonia-build', 'focused', 'construction', 'tool-tests', 'linux-tool-tests', 'inventory', 'linux', 'linux-inventory', 'windows-smoke', 'linux-runtime', 'flatpak', 'flatpak-routes')]
     [string[]]$Only,
 
     # Print the legs and why, and run nothing.
@@ -107,7 +119,8 @@ $inventoryDll = 'artifacts/Debug/bin/ParityInventory/net10.0/ParityInventory.dll
 $constructionFilter = 'FullyQualifiedName~PreviewabilityTests.Every_AXAML_view_should_construct|FullyQualifiedName~PreviewabilityTests.Non_window_AXAML_views|FullyQualifiedName~PreviewabilityTests.Every_AXAML_control_type'
 $wholeAssemblyFilter = 'Category!=VisualParityCapture'
 $buildArguments = @('-m:1', '-nr:false', '-p:CreateHardLinksForCopyLocalIfPossible=true', '-v:minimal')
-$adapterArguments = @('--', 'NUnit.AssemblySelectLimit=100000')
+$testHelpers = Join-Path $PSScriptRoot 'gate-tests.ps1'
+. $testHelpers
 
 # Paths that can never reach the WinForms solution. Anything else, unknown paths included, builds it.
 $cannotAffectWinForms = '^(src/app/GitUI\.Avalonia/|src/app/GitExtensions\.Avalonia/|src/app/GitExtensions\.Platform/|src/app/GitExtensions\.Shims\.WinForms/|tests/app/UnitTests/GitUI\.Avalonia\.Tests/|eng/avalonia/|eng/tools/|GitExtensions\.Avalonia\.slnx$)'
@@ -135,12 +148,80 @@ function Get-FreeGb {
     return [math]::Round((Get-PSDrive -Name $repo.Substring(0, 1)).Free / 1GB, 1)
 }
 
+# Only the gate's two coverage output locations are eligible. Persist hashes before deletion.
+function Remove-RawCoverage([string]$RunDirectory) {
+    $run = Get-Item -LiteralPath $RunDirectory
+    if ($run.LinkType -or $run.Name -notmatch '^\d{8}-\d{6}-(edit|batch|exit)$') { throw "Unexpected gate run: $run" }
+    $directories = @($run)
+    $folder = $run
+    foreach ($part in 'flatpak-smoke', 'flatpak', 'routes') {
+        $path = Join-Path $folder.FullName $part
+        if (!(Test-Path -LiteralPath $path -PathType Container)) { break }
+        $folder = Get-Item -LiteralPath $path
+        if ($folder.LinkType) { throw "Linked coverage directory: $path" }
+        if ($part -eq 'routes') { $directories += $folder }
+    }
+    $files = @(foreach ($directory in $directories) {
+        Get-ChildItem -LiteralPath $directory.FullName -File | Where-Object {
+            !$_.LinkType -and $_.Name -match '^(focused(-[12])?|linux|flatpak)-coverage(-[0-9]+\.jsonl|\.(xml|json))$'
+        }
+    })
+    if (!$files.Count) { return }
+
+    $manifest = Join-Path $run.FullName 'coverage-manifest.json'
+    $entries = [ordered]@{}
+    if (Test-Path -LiteralPath $manifest) {
+        foreach ($entry in (Get-Content -LiteralPath $manifest -Raw | ConvertFrom-Json).deleted) {
+            $entries[$entry.path] = $entry
+        }
+    }
+    foreach ($file in $files) {
+        $relative = [IO.Path]::GetRelativePath($run.FullName, $file.FullName).Replace('\', '/')
+        $entries[$relative] = [ordered]@{
+            path = $relative
+            bytes = $file.Length
+            sha256 = (Get-FileHash -LiteralPath $file.FullName -Algorithm SHA256).Hash
+        }
+    }
+    [ordered]@{
+        note = "Raw Coverlet files removed on $(Get-Date -Format yyyy-MM-dd) under the gate coverage retention policy."
+        deleted = @($entries.Values)
+    } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath "$manifest.tmp" -Encoding utf8
+    [IO.File]::Move("$manifest.tmp", $manifest, $true)
+    foreach ($file in $files) { Remove-Item -LiteralPath $file.FullName }
+}
+
+function Complete-GateCoverage([string]$RunDirectory) {
+    $run = Get-Item -LiteralPath $RunDirectory
+    $receipt = Get-Content -LiteralPath (Join-Path $run.FullName 'receipt.json') -Raw | ConvertFrom-Json
+    if ($receipt.level -ne 'Exit' -or $receipt.partial -or $receipt.status -ne 'passed') {
+        Remove-RawCoverage $run.FullName
+        return
+    }
+    if (!$receipt.platformCoverage) { return }
+    $summary = Get-Content -LiteralPath (Join-Path $run.FullName 'platform-summary.json') -Raw | ConvertFrom-Json
+    if (!$summary.components.Count -or !$receipt.tree -or $summary.tree -ne $receipt.tree) {
+        throw "Missing or stale platform summary for $run"
+    }
+    foreach ($old in Get-ChildItem -LiteralPath $run.Parent.FullName -Directory -Filter '*-exit') {
+        if ($old.LinkType -or $old.Name -ge $run.Name -or $old.Name -notmatch '^\d{8}-\d{6}-exit$') { continue }
+        $path = Join-Path $old.FullName 'receipt.json'
+        if (!(Test-Path -LiteralPath $path)) { continue }
+        $prior = Get-Content -LiteralPath $path -Raw | ConvertFrom-Json
+        if ($prior.status -eq 'passed' -and !$prior.partial -and $prior.platformCoverage) {
+            Remove-RawCoverage $old.FullName
+        }
+    }
+}
+
 function Remove-ExpiredGateLogs([string]$GateRoot, [int]$KeepPassingLogs) {
     $passingRuns = @(Get-ChildItem -LiteralPath $gateRoot -Directory |
         Where-Object { Test-Path -LiteralPath (Join-Path $_.FullName 'receipt.json') } |
         Sort-Object Name -Descending |
         Where-Object { (Get-Content -LiteralPath (Join-Path $_.FullName 'receipt.json') -Raw | ConvertFrom-Json).status -eq 'passed' })
     foreach ($old in @($passingRuns | Select-Object -Skip $keepPassingLogs)) {
+        # platform-coverage.py joins the retained Exit counters to these passing cases.
+        if ($old.Name -like '*-exit' -and (Get-ChildItem -LiteralPath $old.FullName -File -Filter '*-coverage.json')) { continue }
         $files = @(Get-ChildItem -LiteralPath $old.FullName -File)
         foreach ($result in @($files | Where-Object Extension -eq '.trx')) {
             try { $document = [xml][IO.File]::ReadAllText($result.FullName) }
@@ -191,19 +272,10 @@ function Get-PriorRuns {
         ForEach-Object { Get-Content -LiteralPath (Join-Path $_.FullName 'receipt.json') -Raw | ConvertFrom-Json })
 }
 
-function ConvertTo-WslPath([string]$Path) {
-    return '/mnt/' + $Path.Substring(0, 1).ToLowerInvariant() + $Path.Substring(2).Replace('\', '/')
-}
-
 function Assert-CleanBuild([string]$Log, [int]$ExitCode) {
     $warnings = @(Select-String -LiteralPath $Log -Pattern ':\s+warning\s+[A-Z]+\d+\s*:' | Select-Object -First 10)
     if ($ExitCode -ne 0) { throw "build failed (exit $ExitCode); see $Log" }
     if ($warnings.Count) { throw "build has warnings, for example: $($warnings[0].Line.Trim())" }
-}
-
-function Invoke-Dotnet([string]$Log, [string[]]$Arguments) {
-    & dotnet @Arguments *> $Log
-    return $LASTEXITCODE
 }
 
 function Assert-CommentOnlyProof([string]$Log, [string]$Report) {
@@ -227,28 +299,6 @@ function Get-CommentOnlyLegs {
     }
 }
 
-function Read-Trx([string]$Path, [int]$ExitCode) {
-    if (-not (Test-Path -LiteralPath $Path)) { throw "no test results (exit $ExitCode); expected $Path" }
-    $results = @(([xml](Get-Content -LiteralPath $Path -Raw)).TestRun.Results.UnitTestResult | Where-Object { $_ })
-    $passed = @($results | Where-Object outcome -EQ 'Passed').Count
-    $skipped = @($results | Where-Object outcome -EQ 'NotExecuted').Count
-    $failed = @($results | Where-Object { $_.outcome -notin 'Passed', 'NotExecuted' })
-    return [pscustomobject]@{
-        total = $results.Count
-        passed = $passed
-        skipped = $skipped
-        failed = $failed.Count
-        failedNames = @($failed | Select-Object -First 15 | ForEach-Object testName)
-    }
-}
-
-function Assert-Tests($Result, [int]$ExitCode, [int]$Expected) {
-    if ($Result.failed) { throw "$($Result.failed) failed: $($Result.failedNames -join ', ')" }
-    if ($ExitCode -ne 0) { throw "test host exited $ExitCode with no failed case; the run may have aborted" }
-    if ($Result.total -eq 0) { throw 'the filter selected no tests' }
-    if ($Expected -gt 0 -and $Result.total -ne $Expected) { throw "expected $Expected cases, ran $($Result.total)" }
-}
-
 function Get-ApplicationPopups([datetime]$Since) {
     # Windows logs each hard-error dialog as System event 26, for example a child git.exe that could
     # not start (0xc0000142). The dialog does not block the tests, so record it instead of relying on
@@ -267,67 +317,61 @@ function Get-ApplicationPopups([datetime]$Since) {
 
 function Invoke-WindowsTests([string]$Name, [string]$Project, [string]$TestFilter, [int]$Expected = 0, [switch]$Avalonia) {
     $testStart = Get-Date
-    $log = Join-Path $runDirectory "$Name.log"
-    $trx = Join-Path $runDirectory "$Name.trx"
-    $arguments = @('test', $Project, '--no-build', '--no-restore', '--filter', $TestFilter, '--logger', "trx;LogFileName=$Name.trx", '--results-directory', $runDirectory)
-    if ($Avalonia) { $arguments += '-p:BuildAvalonia=true' }
-    $testTemp = [IO.Directory]::CreateTempSubdirectory('ge-')
-    $testTempParent = $testTemp.Parent.FullName
-    $originalTemp = $env:TEMP
-    $originalTmp = $env:TMP
-    try {
-        $env:TEMP = $testTemp.FullName
-        $env:TMP = $testTemp.FullName
-        $exitCode = Invoke-Dotnet $log ($arguments + $adapterArguments)
+
+    $partition = if ($Name -eq 'focused') {
+        if ($WindowsPartition) { $WindowsPartition } elseif ($Level -eq 'Exit') { 'Form' }
     }
-    finally {
-        $env:TEMP = $originalTemp
-        $env:TMP = $originalTmp
-        if (Test-Path -LiteralPath $testTemp.FullName) {
-            $target = Get-Item -LiteralPath $testTemp.FullName -Force
-            if ($target -isnot [IO.DirectoryInfo] -or $target.FullName -ne $testTemp.FullName -or
-                $target.Parent.FullName -ne $testTempParent -or
-                ($target.Attributes -band [IO.FileAttributes]::ReparsePoint)) {
-                throw "cannot clean the temporary test directory $($testTemp.FullName)"
+    if ($partition) {
+        $filters = @("($TestFilter)&FullyQualifiedName~$partition", "($TestFilter)&FullyQualifiedName!~$partition")
+        if ($SerialWindowsPartitions) {
+            $first = Invoke-WindowsHost 'focused-1' $Project $filters[0] -Avalonia -Coverage:$PlatformCoverage
+            $path = Join-Path $runDirectory 'focused-1.trx'
+            if (!(Test-AssemblyCompleted $path)) { throw "Incomplete Windows partition $path (exit $first)" }
+            # A child host abort can also surface as a failed parent assertion. Stop before starting the second host.
+            if ($first -ne 0 -and ($first -ne 1 -or !(Get-TimeoutSelection $path))) {
+                throw "Windows partition failed without a recoverable timeout: $path (exit $first)"
             }
-
-            Remove-Item -LiteralPath $target.FullName -Recurse -Force
+            $second = Invoke-WindowsHost 'focused-2' $Project $filters[1] -Avalonia -Coverage:$PlatformCoverage
         }
+        else {
+            $job = Start-Job -WorkingDirectory $repo -ScriptBlock {
+                $ErrorActionPreference = 'Stop'
+                $runDirectory = $using:runDirectory
+                . $using:testHelpers
+                Invoke-WindowsHost 'focused-1' $using:Project ($using:filters)[0] -Avalonia -Coverage:$using:PlatformCoverage
+            }
+            try { $second = Invoke-WindowsHost 'focused-2' $Project $filters[1] -Avalonia -Coverage:$PlatformCoverage }
+            finally { $first = Receive-Job $job -Wait -AutoRemoveJob -ErrorAction Stop }
+        }
+        $paths = @()
+        $record.partitions = foreach ($i in 0, 1) {
+            $path = Join-Path $runDirectory "focused-$($i + 1).trx"
+            $paths += $path
+            $code = @($first, $second)[$i]
+            $part = Read-Trx $path $code
+            if (!$part.total -or !(Test-AssemblyCompleted $path) -or $code -ne [int]($part.failed -gt 0)) {
+                throw "Incomplete Windows partition $path (exit $code)"
+            }
+            [ordered]@{ filter = $filters[$i]; total = $part.total; passed = $part.passed; skipped = $part.skipped; failed = $part.failed }
+        }
+        Merge-TestResults (Join-Path $runDirectory "$Name.trx") $paths
+        $exitCode = [Math]::Max([int]$first, [int]$second)
     }
-
+    else {
+        $exitCode = Invoke-WindowsHost $Name $Project $TestFilter -Avalonia:$Avalonia -Coverage:($PlatformCoverage -and $Name -eq 'focused')
+    }
+    $result = Complete-TestRun $Name $exitCode $Expected {
+        param($retryName, $selection)
+        Invoke-WindowsHost $retryName $Project $selection -Avalonia:$Avalonia
+    }
     $popups = @(Get-ApplicationPopups $testStart)
     if ($popups.Count) {
         $popups | ConvertTo-Json -Depth 3 -AsArray | Set-Content -LiteralPath (Join-Path $runDirectory "$Name-application-popups.json") -Encoding utf8
         Write-Warning "$($popups.Count) Windows application popup(s) during $Name, first at $($popups[0].time): $($popups[0].message)"
     }
 
-    $result = Read-Trx $trx $exitCode
     $result | Add-Member -NotePropertyName applicationPopups -NotePropertyValue $popups
-    Assert-Tests $result $exitCode $Expected
     return $result
-}
-
-function Test-AssemblyCompleted([string]$Trx) {
-    if (-not (Test-Path -LiteralPath $Trx)) { return $false }
-    try {
-        $run = [xml][IO.File]::ReadAllText($Trx)
-        $summary = $run.SelectSingleNode('//*[local-name()="ResultSummary"]')
-        $runErrors = @($run.SelectNodes('//*[local-name()="RunInfo"]') | Where-Object outcome -in 'Error', 'Aborted')
-        return $null -ne $summary -and $summary.outcome -in 'Passed', 'Completed', 'Failed' -and
-            $null -eq $summary.SelectSingleNode('./*[local-name()="ErrorInfo"]') -and $runErrors.Count -eq 0
-    }
-    catch { return $false }
-}
-
-# Multiline commands reach WSL as an owned LF script: Windows argument reparsing corrupts them otherwise.
-function Invoke-WslScript([string]$Name, [string]$Body) {
-    # A CR after a Bash export becomes part of its value, so normalize generated wrappers.
-    $Body = $Body.Replace("`r`n", "`n")
-    $script = Join-Path $runDirectory "$Name.sh"
-    [IO.File]::WriteAllText($script, "#!/usr/bin/env bash`nset -euo pipefail`n$Body`n", [Text.UTF8Encoding]::new($false))
-    # A login shell, because dotnet is only on PATH through the user's profile.
-    & wsl.exe -d Ubuntu -- bash -l (ConvertTo-WslPath $script) *> (Join-Path $runDirectory "$Name.log")
-    return $LASTEXITCODE
 }
 
 function Read-InventorySummary([string]$Inventory) {
@@ -343,8 +387,11 @@ function Read-InventorySummary([string]$Inventory) {
 function Assert-FlatpakCredentialEvidence([string]$Directory) {
     $resultsPath = Join-Path $Directory 'results.txt'
     $expected = @(
+        'bundled ssh host-reject=passed trust=passed encrypted-key=passed known-host-cancel=passed'
         'legacy-store removed=passed'
+        'bundled consent-declined=passed consent-granted=passed configured-miss=passed'
         'bundled helper=passed fallback=passed builtin=passed fetch=passed forget=passed cancel=128'
+        'host consent-declined=passed consent-granted=passed configured-miss=passed'
         'host helper=passed fallback=passed builtin=passed fetch=passed forget=passed cancel=128'
         'no-host-permission bundled=passed builtin=passed'
         'no-portal requested-again=passed disk=unchanged')
@@ -393,13 +440,14 @@ $legActions = @{
     'linux-tool-tests' = {
         $results = foreach ($project in $ToolTestProject) {
             $name = 'linux-tool-' + [IO.Path]::GetFileNameWithoutExtension($project)
-            $exitCode = Invoke-WslScript $name @"
-bash '$(ConvertTo-WslPath $repo)/eng/avalonia/wsl-gate.sh' test-project '$project' -m:1 -v:minimal --logger 'trx;LogFileName=$name.trx' --results-directory '$(ConvertTo-WslPath $runDirectory)' -- NUnit.AssemblySelectLimit=100000
-"@
-            Assert-CleanBuild (Join-Path $runDirectory "$name.log") $exitCode
-            $result = Read-Trx (Join-Path $runDirectory "$name.trx") $exitCode
-            Assert-Tests $result $exitCode 0
-            $result
+            $exitCode = Invoke-LinuxToolHost $name $project
+            if (Select-String -LiteralPath (Join-Path $runDirectory "$name.log") -Pattern ':\s+warning\s+[A-Z]+\d+\s*:' -Quiet) {
+                throw "Linux tool build has warnings in $name.log"
+            }
+            Complete-TestRun $name $exitCode 0 {
+                param($retryName, $selection)
+                Invoke-LinuxToolHost $retryName $project $selection
+            }
         }
         [pscustomobject]@{ total = ($results.total | Measure-Object -Sum).Sum; passed = ($results.passed | Measure-Object -Sum).Sum; skipped = ($results.skipped | Measure-Object -Sum).Sum; failed = 0 }
     }
@@ -439,26 +487,26 @@ bash '$(ConvertTo-WslPath $repo)/eng/avalonia/wsl-gate.sh' test-project '$projec
         $tests
     }
     'linux' = {
-        $testFilter = if ($Level -eq 'Exit') { $wholeAssemblyFilter } else { $Filter }
-        $quoted = "'" + $testFilter.Replace("'", "'\''") + "'"
-        $exitCode = Invoke-WslScript 'linux' @"
-export GITEXTENSIONS_DEBUG_FAIL_FAST=1
-export GITEXTENSIONS_GATE_RESULTS='$(ConvertTo-WslPath $runDirectory)'
-bash '$(ConvertTo-WslPath $repo)/eng/avalonia/wsl-gate.sh' gate $quoted
-"@
-        $log = Join-Path $runDirectory 'linux.log'
+        $hostResult = Receive-Job $linuxJob -Wait -AutoRemoveJob -ErrorAction Stop
+        $exitCode = $hostResult.exitCode
+        if ($PlatformCoverage -and !$exitCode) { Assert-PlatformCoverage (Join-Path $runDirectory 'linux-coverage') }
+        $record.seconds = [math]::Round($hostResult.seconds)
+        $log = Join-Path $runDirectory 'linux-focused.log'
         $warnings = @(Select-String -LiteralPath $log -Pattern ':\s+warning\s+[A-Z]+\d+\s*:' | Select-Object -First 1)
         if ($warnings.Count) { throw "Linux build has warnings, for example: $($warnings[0].Line.Trim())" }
-        $result = Read-Trx (Join-Path $runDirectory 'linux-focused.trx') $exitCode
-        Assert-Tests $result $exitCode $ExpectedCases
-        $result
+        Complete-TestRun 'linux-focused' $exitCode $ExpectedCases {
+            param($name, $selection)
+            Invoke-LinuxHost $name $selection 'retry'
+        }
     }
     'linux-inventory' = {
         $windows = Join-Path $gateRoot 'latest-inventory'
         if (-not (Test-Path -LiteralPath (Join-Path $windows 'current-inventory.json'))) { throw 'run the inventory leg first' }
         $output = Join-Path $runDirectory 'linux-inventory'
         $exitCode = Invoke-WslScript 'linux-inventory' @"
-bash '$(ConvertTo-WslPath $repo)/eng/avalonia/wsl-gate.sh' run bash -c 'dotnet build $inventoryProject -m:1 -v:minimal && dotnet $inventoryDll sweep --portmap eng/avalonia/portmap.json --original-root src/app/GitUI --twin-root src/app/GitUI.Avalonia --translations src/app/GitUI/Translation/English.xlf --analyzed-commit $head --output "$(ConvertTo-WslPath $output)/current-inventory.json" --framework-adaptations eng/avalonia/framework-adaptations.json'
+export inventory=`$(mktemp -d)
+trap 'cp -a "`$inventory" "$(ConvertTo-WslPath $output)" && rm -r -- "`$inventory"' EXIT
+bash '$(ConvertTo-WslPath $repo)/eng/avalonia/wsl-gate.sh' run bash -c 'dotnet build $inventoryProject -m:1 -v:minimal && dotnet $inventoryDll sweep --portmap eng/avalonia/portmap.json --original-root src/app/GitUI --twin-root src/app/GitUI.Avalonia --translations src/app/GitUI/Translation/English.xlf --analyzed-commit $head --output "`$inventory/current-inventory.json" --framework-adaptations eng/avalonia/framework-adaptations.json'
 "@
         if ($exitCode -ne 0) { throw "Linux inventory failed (exit $exitCode)" }
         $difference = @(Compare-Object `
@@ -485,7 +533,8 @@ bash '$(ConvertTo-WslPath $repo)/eng/avalonia/wsl-gate.sh' run bash -c 'dotnet b
         $privateLinuxRuntime = if ($PrivateRuntime) { "export GITEXTENSIONS_PRIVATE_XVFB='$PrivateLinuxXvfb'" }
         $runtimeEvidence = ConvertTo-WslPath (Join-Path $runDirectory 'linux-runtime')
         $exitCode = Invoke-WslScript 'linux-runtime' @"
-export GITEXTENSIONS_RUNTIME_EVIDENCE='$runtimeEvidence'
+export GITEXTENSIONS_RUNTIME_EVIDENCE=`$(mktemp -d)
+trap 'cp -a "`$GITEXTENSIONS_RUNTIME_EVIDENCE" "$runtimeEvidence" && rm -r -- "`$GITEXTENSIONS_RUNTIME_EVIDENCE"' EXIT
 $privateLinuxRuntime
 bash '$(ConvertTo-WslPath $repo)/eng/avalonia/wsl-gate.sh' runtime
 "@
@@ -499,12 +548,17 @@ bash '$(ConvertTo-WslPath $repo)/eng/avalonia/wsl-gate.sh' runtime
             }
         }
     }
+    'flatpak-routes' = {
+        Invoke-FlatpakRoutes
+    }
     'flatpak' = {
         $runtimeEvidence = ConvertTo-WslPath (Join-Path $runDirectory 'flatpak-smoke')
         $privateLinuxRuntime = if ($PrivateRuntime) { "export GITEXTENSIONS_PRIVATE_XVFB='$PrivateLinuxXvfb'" }
         $exitCode = Invoke-WslScript 'flatpak' @"
-export GITEXTENSIONS_RUNTIME_EVIDENCE='$runtimeEvidence'
+export GITEXTENSIONS_RUNTIME_EVIDENCE=`$(mktemp -d)
+trap 'cp -a "`$GITEXTENSIONS_RUNTIME_EVIDENCE" "$runtimeEvidence" && rm -r -- "`$GITEXTENSIONS_RUNTIME_EVIDENCE"' EXIT
 $privateLinuxRuntime
+export GE_COLLECT_PLATFORM_COVERAGE='$([int]$PlatformCoverage.IsPresent)'
 bash '$(ConvertTo-WslPath $repo)/eng/avalonia/wsl-gate.sh' flatpak
 "@
         if ($exitCode -ne 0) { throw "Flatpak smoke failed (exit $exitCode)" }
@@ -517,6 +571,7 @@ bash '$(ConvertTo-WslPath $repo)/eng/avalonia/wsl-gate.sh' flatpak
             throw "The Flatpak X11-only start was not proven: $manifestPath"
         }
         Assert-FlatpakCredentialEvidence (Join-Path $runDirectory 'flatpak-smoke/flatpak/credentials')
+        Assert-ConfinedRoutes $manifest.appId
     }
 }
 
@@ -633,6 +688,8 @@ foreach ($leg in $legs) {
         continue
     }
 
+    if ($WindowsPartition -and $leg.Name -eq 'focused') { continue }
+    if ($PlatformCoverage -and $leg.Name -in 'linux', 'focused', 'inventory') { continue }
     if ($leg.Skip -or $CommentOnly -or $NoReuse -or $Only -or $Level -ne 'Batch') { continue }
     foreach ($run in $priorRuns) {
         if ($run.commentOnly) { continue }
@@ -689,15 +746,30 @@ $id = '{0}-{1}' -f (Get-Date).ToUniversalTime().ToString('yyyyMMdd-HHmmss'), $Le
 $runDirectory = Join-Path $gateRoot $id
 $null = New-Item -ItemType Directory -Path $runDirectory
 $started = Get-Date
+$timer = [Diagnostics.Stopwatch]::StartNew()
 $records = [Collections.Generic.List[object]]::new()
 $status = 'passed'
 $oldFailFast = $env:GITEXTENSIONS_DEBUG_FAIL_FAST
 $env:GITEXTENSIONS_DEBUG_FAIL_FAST = '1'
 
+$linuxJob = $null
 try {
+    if ($legs | Where-Object { $_.Name -eq 'linux' -and !$_.Skip -and !$_.Reused }) {
+        $linuxStart = $timer.Elapsed
+        $linuxJob = Start-Job -WorkingDirectory $repo -ScriptBlock {
+            $ErrorActionPreference = 'Stop'
+            $repo = $using:repo
+            $runDirectory = $using:runDirectory
+            . $using:testHelpers
+            $clock = [Diagnostics.Stopwatch]::StartNew()
+            $code = Invoke-LinuxHost 'linux-focused' $using:focusedFilter 'gate' -Coverage:$using:PlatformCoverage
+            [pscustomobject]@{ exitCode = $code; seconds = $clock.Elapsed.TotalSeconds }
+        }
+        '[start] Linux build and tests'
+    }
     foreach ($leg in $legs) {
         $record = [ordered]@{ name = $leg.Name; filter = $leg.TestFilter; status = ''; seconds = 0 }
-        if ($status -ne 'passed') {
+        if ($status -ne 'passed' -and !($leg.Name -eq 'linux' -and $linuxJob)) {
             $record.status = 'notRun'
         }
         elseif ($leg.Skip) {
@@ -708,13 +780,13 @@ try {
         elseif ($leg.Reused) {
             $record.status = 'passed'
             $record.reusedFrom = $leg.Reused.run
-            foreach ($key in 'total', 'passed', 'skipped', 'failed', 'inventory', 'applicationPopups') {
+            foreach ($key in 'total', 'passed', 'skipped', 'failed', 'inventory', 'applicationPopups', 'retries', 'partitions') {
                 if ($leg.Reused.result.PSObject.Properties[$key]) { $record[$key] = $leg.Reused.result.$key }
             }
             '[reuse] {0,-15} passed in {1}' -f $leg.Name, $leg.Reused.run
         }
         else {
-            $legStart = Get-Date
+            $legStart = if ($leg.Name -eq 'linux') { $linuxStart } else { $timer.Elapsed }
             try {
                 $result = & $legActions[$leg.Name] | Select-Object -Last 1
                 if ($result -and $result.PSObject.Properties['total']) {
@@ -729,7 +801,9 @@ try {
                 $record.error = "$_"
                 $status = 'failed'
             }
-            $record.seconds = [math]::Round(((Get-Date) - $legStart).TotalSeconds)
+            if (!$record.seconds -or $record.retries) {
+                $record.seconds = [math]::Round(($timer.Elapsed - $legStart).TotalSeconds)
+            }
             $detail = if ($record.Contains('total')) { "$($record.passed) passed, $($record.skipped) skipped" } else { '' }
             if ($record.Contains('inventory')) { $detail += ", inventory $($record.inventory.findingCount)+$($record.inventory.dependentFindingCount)" }
             if ($record.status -eq 'failed') { $detail = $record.error }
@@ -737,56 +811,82 @@ try {
         }
         $records.Add([pscustomobject]$record)
     }
+
+    $notRun = @('native captures and paired comparison', 'manual side-by-side walk', 'IDE preview')
+    if (-not @($records | Where-Object { $_.name -eq 'flatpak' -and $_.status -eq 'passed' }).Count) {
+        $notRun += 'passing Flatpak smoke (use -IncludeFlatpak on an Exit gate)'
+    }
+    if ($CommentOnly) { $notRun += 'all test legs and Linux: comment-only mode requires proof, Windows build and inventory instead' }
+    if ($Level -ne 'Exit') { $notRun += @('runtime smokes', 'Linux inventory comparison') }
+    foreach ($assemblyLeg in @(@{ Name = 'focused'; Platform = 'Windows'; Trx = 'focused.trx' }, @{ Name = 'linux'; Platform = 'Linux'; Trx = 'linux-focused.trx' })) {
+        $wholeAssemblyRan = @($records | Where-Object {
+            $_.name -eq $assemblyLeg.Name -and $_.filter -eq $wholeAssemblyFilter -and
+                ($_.status -eq 'passed' -or
+                    ($_.status -eq 'failed' -and (Test-AssemblyCompleted (Join-Path $runDirectory $assemblyLeg.Trx))))
+        }).Count -gt 0
+        if (-not $wholeAssemblyRan) { $notRun += "$($assemblyLeg.Platform) whole test assembly" }
+    }
+    if ((Get-WorkTree) -ne $tree) {
+        $status = 'failed'
+        Write-Warning 'The working tree changed during the gate; this receipt cannot verify the final tree.'
+    }
+    $receipt = [pscustomobject]@{
+        schema = 1
+        id = $id
+        level = $Level
+        platformCoverage = [bool]$PlatformCoverage
+        serialWindowsPartitions = [bool]$SerialWindowsPartitions
+        commentOnly = [bool]$CommentOnly
+        partial = [bool]$Only
+        status = $status
+        head = $head
+        tree = $tree
+        base = $Base
+        filter = $Filter
+        toolTestProjects = $ToolTestProject
+        changedPaths = $changedSinceBase.Count
+        startedUtc = $started.ToUniversalTime().ToString('o')
+        seconds = [math]::Round($timer.Elapsed.TotalSeconds)
+        freeGb = Get-FreeGb
+        legs = $records
+        notRun = $notRun
+    }
+    $receiptPath = Join-Path $runDirectory 'receipt.json'
+    $receipt | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $receiptPath -Encoding utf8
+    if ($PlatformCoverage -and $status -eq 'passed' -and !$Only -and $Level -ne 'Edit' -and !$retryFlatpak -and !$skipProduct -and !$CommentOnly) {
+        try {
+            $relative = "eng/avalonia/parity-evidence/gates/$id"
+            $composition = "$relative/platform-composition.json"
+            dotnet $inventoryDll compose --repository . --ledger eng/avalonia/parity-ledger.json --families eng/avalonia/control-families.json `
+                --inventory eng/avalonia/parity-evidence/gates/latest-inventory/current-inventory.json --report $composition
+            if ($LASTEXITCODE) { throw 'Platform composition failed.' }
+            python eng/avalonia/platform-coverage.py $composition "$relative/receipt.json" "$relative/platform-summary.json"
+            if ($LASTEXITCODE) { throw 'Platform coverage summary failed.' }
+        }
+        catch {
+            $status = $receipt.status = 'failed'
+            $receipt | Add-Member -NotePropertyName coverageError -NotePropertyValue "$_"
+            Write-Warning "$_"
+        }
+        $receipt.seconds = [math]::Round($timer.Elapsed.TotalSeconds)
+        $receipt | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath $receiptPath -Encoding utf8
+    }
+    if (!$retryFlatpak) { Complete-GateCoverage $runDirectory }
+
+    # Receipts and retained evidence stay forever; prune old successful logs/results.
+    if (!$KeepEvidence) {
+        Remove-ExpiredGateLogs $gateRoot $keepPassingLogs
+    }
 }
 finally {
+    if ($linuxJob -and (Get-Job -Id $linuxJob.Id -ErrorAction SilentlyContinue)) {
+        $null = $linuxJob | Wait-Job | Remove-Job
+    }
     $env:GITEXTENSIONS_DEBUG_FAIL_FAST = $oldFailFast
     $lock.Dispose()
     Remove-Item -LiteralPath $lockPath -ErrorAction SilentlyContinue
 }
 
-$notRun = @('native captures and paired comparison', 'manual side-by-side walk', 'IDE preview', 'macOS')
-if (-not @($records | Where-Object { $_.name -eq 'flatpak' -and $_.status -eq 'passed' }).Count) {
-    $notRun += 'passing Flatpak smoke (use -IncludeFlatpak on an Exit gate)'
-}
-if ($CommentOnly) { $notRun += 'all test legs and Linux: comment-only mode requires proof, Windows build and inventory instead' }
-if ($Level -ne 'Exit') { $notRun += @('runtime smokes', 'Linux inventory comparison') }
-foreach ($assemblyLeg in @(@{ Name = 'focused'; Platform = 'Windows'; Trx = 'focused.trx' }, @{ Name = 'linux'; Platform = 'Linux'; Trx = 'linux-focused.trx' })) {
-    $wholeAssemblyRan = @($records | Where-Object {
-        $_.name -eq $assemblyLeg.Name -and $_.filter -eq $wholeAssemblyFilter -and
-            ($_.status -eq 'passed' -or
-                ($_.status -eq 'failed' -and (Test-AssemblyCompleted (Join-Path $runDirectory $assemblyLeg.Trx))))
-    }).Count -gt 0
-    if (-not $wholeAssemblyRan) { $notRun += "$($assemblyLeg.Platform) whole test assembly" }
-}
-if ((Get-WorkTree) -ne $tree) {
-    $status = 'failed'
-    Write-Warning 'The working tree changed during the gate; this receipt cannot verify the final tree.'
-}
-[pscustomobject]@{
-    schema = 1
-    id = $id
-    level = $Level
-    commentOnly = [bool]$CommentOnly
-    partial = [bool]$Only
-    status = $status
-    head = $head
-    tree = $tree
-    base = $Base
-    filter = $Filter
-    toolTestProjects = $ToolTestProject
-    changedPaths = $changedSinceBase.Count
-    startedUtc = $started.ToUniversalTime().ToString('o')
-    seconds = [math]::Round(((Get-Date) - $started).TotalSeconds)
-    freeGb = Get-FreeGb
-    legs = $records
-    notRun = $notRun
-} | ConvertTo-Json -Depth 8 | Set-Content -LiteralPath (Join-Path $runDirectory 'receipt.json') -Encoding utf8
-
-# Receipts and retained evidence stay forever; prune old successful logs/results.
-if (!$KeepEvidence) {
-    Remove-ExpiredGateLogs $gateRoot $keepPassingLogs
-}
-
-$total = [math]::Round(((Get-Date) - $started).TotalMinutes, 1)
+$total = [math]::Round($timer.Elapsed.TotalMinutes, 1)
 "$($status.ToUpperInvariant()) $Level tree $tree in $total min, $(Get-FreeGb) GB free; receipt: eng/avalonia/parity-evidence/gates/$id/receipt.json"
 if ($status -ne 'passed') { exit 1 }

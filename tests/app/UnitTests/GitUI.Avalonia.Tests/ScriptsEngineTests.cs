@@ -8,6 +8,7 @@ using Avalonia.Headless.NUnit;
 using Avalonia.Input;
 using Avalonia.Input.Raw;
 using Avalonia.Interactivity;
+using Avalonia.Media.Imaging;
 using Avalonia.Platform.Storage;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
@@ -195,6 +196,33 @@ public sealed class ScriptsEngineTests
     }
 
     [AvaloniaTest]
+    public void Script_info_should_preserve_literal_ampersands_and_invalidate_both_icon_sources()
+    {
+        ScriptInfo script = new() { Name = "&Fetch && &Review", Icon = "EditFile" };
+        script.GetDisplayName().Should().Be("Fetch & Review");
+        Bitmap embedded = script.GetIcon().Should().BeAssignableTo<Bitmap>().Which;
+        script.GetIcon().Should().BeSameAs(embedded);
+        string file = Path.Combine(Path.GetTempPath(), $"{Guid.NewGuid():N}.png");
+        try
+        {
+            embedded.Save(file, PngBitmapEncoderOptions.Default);
+            script.IconFilePath = file;
+            using Bitmap decoded = script.GetIcon().Should().BeAssignableTo<Bitmap>().Which;
+            decoded.Should().NotBeSameAs(embedded);
+            decoded.PixelSize.Should().Be(embedded.PixelSize);
+            script.GetIcon().Should().BeSameAs(decoded);
+            script.IconFilePath = null;
+            script.GetIcon().Should().BeSameAs(embedded);
+            script.Icon = "Push";
+            script.GetIcon().Should().NotBeNull().And.NotBeSameAs(embedded);
+        }
+        finally
+        {
+            File.Delete(file);
+        }
+    }
+
+    [AvaloniaTest]
     public void Script_info_should_resolve_packaged_icons_and_discard_invalid_names()
     {
         ScriptInfo packaged = new() { Name = "Edit", Icon = "EditFile" };
@@ -241,7 +269,15 @@ public sealed class ScriptsEngineTests
                     TextBox input = prompt.FindControl<TextBox>("txtUserInput")!;
                     input.IsFocused.Should().BeTrue();
                     input.Text.Should().Be("initial");
-                    prompt.PressKey(Key.A, PhysicalKey.A, RawInputModifiers.Control);
+                    input.SelectedText.Should().Be("initial");
+                    if (action == "escape")
+                    {
+                        prompt.PressKey(Key.Escape, PhysicalKey.Escape);
+                        input.SelectedText.Should().BeEmpty();
+                        prompt.IsVisible.Should().BeTrue();
+                        prompt.PressKey(Key.A, PhysicalKey.A, RawInputModifiers.Control);
+                    }
+
                     if (value.Length == 0)
                     {
                         prompt.PressKey(Key.Back, PhysicalKey.Backspace);
@@ -288,6 +324,55 @@ public sealed class ScriptsEngineTests
     }
 
     [AvaloniaTest]
+    public void Simple_prompt_should_discard_the_draft_on_close_or_a_second_escape([Values] bool close)
+    {
+        using SimplePrompt prompt = new("Script input", "Branch", "main");
+        using InitializedTestForm owner = new();
+        owner.Show();
+        Exception? failure = null;
+        bool exercised = false;
+        prompt.Opened += (_, _) => Dispatcher.UIThread.Post(() =>
+        {
+            try
+            {
+                prompt.Owner.Should().BeSameAs(owner);
+                TextBox input = prompt.FindControl<TextBox>("txtUserInput")!;
+                input.IsFocused.Should().BeTrue();
+                input.Text = "topic/feature";
+                input.SelectAll();
+                input.SelectedText.Should().Be("topic/feature");
+                if (close)
+                {
+                    prompt.Close();
+                }
+                else
+                {
+                    prompt.PressKey(Key.Escape, PhysicalKey.Escape);
+                    prompt.IsVisible.Should().BeTrue();
+                    input.SelectionEnd.Should().Be(input.SelectionStart);
+                    input.Text.Should().Be("topic/feature");
+                    prompt.PressKey(Key.Escape, PhysicalKey.Escape);
+                }
+
+                prompt.IsVisible.Should().BeFalse();
+                exercised = true;
+            }
+            catch (Exception ex)
+            {
+                failure = ex;
+                prompt.Close();
+            }
+        });
+
+        WinFormsShims.DialogResult result = prompt.ShowDialog(owner);
+        failure.Should().BeNull();
+        exercised.Should().BeTrue();
+        result.Should().Be(WinFormsShims.DialogResult.Cancel);
+        prompt.IsVisible.Should().BeFalse();
+        prompt.UserInput.Should().BeEmpty();
+    }
+
+    [AvaloniaTest]
     public void Simple_prompt_should_keep_the_default_and_return_edited_input()
     {
         SimplePrompt prompt = new("Script input", "Branch", "main");
@@ -299,6 +384,45 @@ public sealed class ScriptsEngineTests
         prompt.FindControl<Button>("btnOk")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
 
         prompt.UserInput.Should().Be("feature");
+        prompt.DialogResult.Should().Be(WinFormsShims.DialogResult.OK);
+    }
+
+    [AvaloniaTest]
+    public void Simple_prompt_should_resize_and_keep_its_input_and_accept_button_anchored()
+    {
+        using SimplePrompt prompt = new();
+        TextBox input = prompt.FindControl<TextBox>("txtUserInput")!;
+        Button accept = prompt.FindControl<Button>("btnOk")!;
+        prompt.Show();
+        Dispatcher.UIThread.RunJobs();
+
+        prompt.CanResize.Should().BeTrue();
+        prompt.CanMaximize.Should().BeTrue();
+        input.Bounds.Should().Be(new Avalonia.Rect(12, 21, 310, 23));
+        accept.Bounds.Should().Be(new Avalonia.Rect(247, 50, 75, 23));
+
+        prompt.Width = 420;
+        prompt.Height = 140;
+        Dispatcher.UIThread.RunJobs();
+
+        input.Bounds.Should().Be(new Avalonia.Rect(12, 21, 396, 23));
+        accept.Bounds.Should().Be(new Avalonia.Rect(333, 114, 75, 23));
+    }
+
+    [AvaloniaTest]
+    [TestCase(null)]
+    [TestCase("")]
+    [TestCase(" \t ")]
+    public void Simple_prompt_should_keep_the_original_captions_and_return_empty_default_input(string? caption)
+    {
+        using SimplePrompt prompt = new(caption, caption, defaultValue: null);
+        prompt.Title.Should().Be("User input");
+        prompt.FindControl<TextBlock>("labelInput")!.Text.Should().Be("Please specify your input:");
+        prompt.FindControl<TextBox>("txtUserInput")!.Text.Should().BeNullOrEmpty();
+
+        prompt.FindControl<Button>("btnOk")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+        prompt.UserInput.Should().BeEmpty();
         prompt.DialogResult.Should().Be(WinFormsShims.DialogResult.OK);
     }
 

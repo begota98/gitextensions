@@ -11,7 +11,6 @@ using GitCommands.Settings;
 using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
 using GitExtensions.Extensibility.Translations;
-using GitExtensions.Platform;
 using GitExtensions.Platform.Host;
 using GitExtUtils;
 using GitUI.Compat;
@@ -165,6 +164,8 @@ public partial class FormResolveConflicts : GitModuleForm
     {
         InitializeComponent();
 
+        // The Avalonia row list and its column headers are separate controls.
+        Compat.WinFormsControls.DataGridView.TrackCurrentColumn(ConflictedFiles, FileName);
         ConflictedFiles.ItemTemplate = new FuncDataTemplate<object>(
             (item, _) => new TextBlock { Text = item is ConflictData conflict ? conflict.Filename : string.Empty },
             supportsRecycling: false);
@@ -709,7 +710,7 @@ public partial class FormResolveConflicts : GitModuleForm
                 {
                     using (FormBusyScope.Enter(this))
                     {
-                        res = await ExternalToolLauncher.Current.CreateExecutable(_mergetoolPath, module.WorkingDir, ref arguments).ExecuteAsync(arguments, throwOnErrorExit: false);
+                        res = await ExternalToolLauncher.Current.ExecuteAsync(_mergetoolPath, module.WorkingDir, arguments);
                     }
                 }
                 catch (PlatformNotSupportedException exception)
@@ -735,12 +736,6 @@ public partial class FormResolveConflicts : GitModuleForm
 
                 if (!IsCurrentMergeToolOperation(module, cancellationToken))
                 {
-                    return;
-                }
-
-                if (res.ExitCode == 69 && AppPlatform.IsFlatpak)
-                {
-                    MessageBoxes.FailedToRunShell(this, _mergetoolPath, new PlatformNotSupportedException(res.AllOutput));
                     return;
                 }
 

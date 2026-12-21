@@ -128,6 +128,19 @@ public sealed class WorkingDirectorySelectorTests
     }
 
     [AvaloniaTest]
+    public void Working_directory_popup_should_fit_the_repository_caption_line()
+    {
+        WorkingDirectoryToolStripSplitButton selector = new() { FontSize = 26 };
+        Initialize(selector);
+        WorkingDirectoryTestSupport.Accessor accessor = selector.GetTestAccessor();
+        accessor.FillDropDown([], [new Repository("packaging-gyp")]);
+        MenuItem row = accessor.Menu.Items.OfType<MenuItem>().Single(item => item.Header is string caption && caption.Contains("packaging-gyp"));
+        TextBlock label = new() { Text = (string)row.Header!, FontFamily = row.FontFamily, FontSize = row.FontSize };
+        label.Measure(new Avalonia.Size(double.PositiveInfinity, double.PositiveInfinity));
+        accessor.Layout.TextRectangle.Height.Should().BeGreaterThanOrEqualTo(label.DesiredSize.Height);
+    }
+
+    [AvaloniaTest]
     [Category("P8.6i.126")]
     public void Working_directory_popup_should_use_source_alignment_insets_and_shortcut_spelling()
     {
@@ -906,6 +919,29 @@ public sealed class WorkingDirectorySelectorTests
             Click(TopLevel.GetTopLevel(action)!, action, MouseButton.Left);
             Dispatcher.UIThread.RunJobs();
         }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    public void FormRecentReposSettings_should_size_the_columns_from_the_checkbox_and_the_spanning_note()
+    {
+        using AppSettingsTestScope settings = new();
+        using FormRecentReposSettings form = new();
+        form.Show();
+        Dispatcher.UIThread.RunJobs();
+        double previewWidth = form.TopLB.Bounds.Width;
+        form.TopLB.Bounds.Height.Should().Be(121);
+        form.comboMinWidthEdit.Bounds.Left.Should().BeGreaterThanOrEqualTo(form.hideTopRepositoriesFromRecentList.Bounds.Right);
+
+        form.SetRenderScaling(1.5);
+        Dispatcher.UIThread.RunJobs();
+        form.comboMinWidthNote.Bounds.Width.Should().Be(328 * 1.5);
+        form.TopLB.Bounds.Width.Should().BePositive().And.BeLessThan(previewWidth);
+        form.RecentLB.Bounds.Width.Should().Be(form.TopLB.Bounds.Width);
+
+        form.SetRenderScaling(1);
+        Dispatcher.UIThread.RunJobs();
+        form.TopLB.Bounds.Width.Should().Be(previewWidth);
     }
 
     [AvaloniaTest]

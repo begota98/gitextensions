@@ -6,18 +6,15 @@ using Avalonia.Controls.Templates;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.LogicalTree;
+using Avalonia.Markup.Xaml.MarkupExtensions;
 using Avalonia.Media;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using GitCommands;
 using GitCommands.UserRepositoryHistory;
 using GitExtensions.Platform.Host;
-using GitExtUtils.GitUI.Theming;
 using GitUI.Compat;
-using GitUI.Theming;
 using Microsoft;
-using DrawingColor = System.Drawing.Color;
-using KnownColor = System.Drawing.KnownColor;
 using WinFormsShims = GitExtensions.Shims.WinForms;
 
 namespace GitUI.CommandsDialogs.BrowseDialog;
@@ -36,6 +33,11 @@ public partial class FormRecentReposSettings : GitExtensionsForm
         Dispatcher.UIThread.VerifyAccess();
 
         InitializeComponent();
+
+        // The non-AutoSize note contributes its scaled specified width to the two AutoSize columns.
+        double noteWidth = comboMinWidthNote.Width;
+        WinFormsTextMeasurer.ObserveRenderScaling(comboMinWidthNote, () => comboMinWidthNote.Width = noteWidth * RenderScaling);
+
         contextMenuStrip1.Opening += contextMenuStrip1_Opening;
         RecentLB.ContextMenu = contextMenuStrip1;
         TopLB.ItemTemplate = CreateRepositoryTemplate(Repository.RepositoryAnchor.AnchoredInTop);
@@ -179,6 +181,20 @@ public partial class FormRecentReposSettings : GitExtensionsForm
         SetComboWidth();
         TopLB.ItemsSource = topRepos;
         RecentLB.ItemsSource = recentRepos;
+        ShowGridLines(TopLB, topRepos);
+        ShowGridLines(RecentLB, recentRepos);
+
+        void ShowGridLines(ListBox list, List<RecentRepoInfo> repos)
+        {
+            double width = chdrRepository.SourceWidth;
+            if (double.IsNaN(width))
+            {
+                width = Math.Max(MinComboWidthAllowed, WinFormsListViewColumnSizer.MeasureAutoSizedColumn(
+                    list, repos.Select(repo => repo.Caption), sizeToHeader: false, firstColumn: true));
+            }
+
+            ListGridLines.SetColumns(list, [width], gridLines: true);
+        }
     }
 
     private Control GetRepositoryListViewItem(RecentRepoInfo repo, bool anchored)
@@ -188,8 +204,7 @@ public partial class FormRecentReposSettings : GitExtensionsForm
 
         if (!Directory.Exists(repo.Repo.Path))
         {
-            DrawingColor background = AvaloniaThemeResources.ResolveSystemColor(ThemeModule.Settings, KnownColor.Window);
-            item.Foreground = new SolidColorBrush(AvaloniaThemeResources.ToMediaColor(DrawingColor.Red.AdaptForeColor(background)));
+            item[!TextBlock.ForegroundProperty] = new DynamicResourceExtension("GitExtensionsWindowErrorForegroundBrush");
         }
 
         ToolTip.SetTip(item, repo.Repo.Path);

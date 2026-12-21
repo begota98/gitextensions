@@ -9,11 +9,10 @@ namespace GitExtensions.Platform.Desktop;
 /// </summary>
 internal static partial class LinuxDesktopBackend
 {
-    internal static bool SupportsProgrammaticPositioning
-        => SupportsProgrammaticPositioningFor(OperatingSystem.IsLinux(), Environment.GetEnvironmentVariable("WAYLAND_DISPLAY"));
+    // Set once by the desktop builder. Headless and non-Linux lifetimes do not select a Linux backend.
+    internal static Backend? Selected { get; set; }
 
-    internal static bool SupportsProgrammaticPositioningFor(bool isLinux, string? waylandDisplay)
-        => !isLinux || string.IsNullOrWhiteSpace(waylandDisplay);
+    internal static bool SupportsProgrammaticPositioning => Selected is null or Backend.X11;
 
     internal enum Backend
     {
@@ -63,7 +62,7 @@ internal static partial class LinuxDesktopBackend
         if (waylandFailure is not null && string.IsNullOrWhiteSpace(x11Display) && !string.IsNullOrWhiteSpace(flatpakId))
         {
             // The package's fallback-x11 socket hides X11 whenever the session has a Wayland socket.
-            diagnostic += $" To use X11 instead, run: flatpak override --user --socket=x11 {flatpakId}";
+            diagnostic += $" Start with X11 using flatpak run --nosocket=wayland {flatpakId}";
         }
 
         return (Backend.Unavailable, diagnostic);

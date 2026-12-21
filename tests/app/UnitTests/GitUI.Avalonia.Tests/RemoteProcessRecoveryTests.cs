@@ -116,6 +116,24 @@ public sealed class RemoteProcessRecoveryTests
     }
 
     [AvaloniaTest]
+    public async Task Remote_process_should_validate_the_configured_plink_before_resolving_the_command()
+    {
+        using AppSettingsTestScope settings = new();
+        string path = Path.Combine(_directory, "missing-plink");
+        AppSettings.Plink = path;
+        Action connect = () => FormRemoteProcess.TestAccessor.ConnectHost("example.invalid");
+        UserExternalOperationException error = connect.Should().Throw<UserExternalOperationException>().Which;
+        error.Context.Should().Contain(path);
+        error.InnerException.Should().BeOfType<FileNotFoundException>();
+
+        File.WriteAllText(path, string.Empty);
+        InvalidOperationException missing = new("Missing command interpreter");
+        Plink plink = new(new Executable(() => throw missing));
+        Func<Task> invoke = () => plink.ConnectAsync("example.invalid");
+        (await invoke.Should().ThrowAsync<InvalidOperationException>()).Which.Should().BeSameAs(missing);
+    }
+
+    [AvaloniaTest]
     [Platform(Include = "Win")]
     [TestCase("accepted then canceled")]
     [TestCase("blocked source edit")]
@@ -189,6 +207,55 @@ public sealed class RemoteProcessRecoveryTests
         {
             form.Close();
         }
+    }
+
+    [AvaloniaTest]
+    public void Key_picker_cancellation_should_leave_the_authentication_dialog_open_for_retry_or_cancel([Values] bool retry)
+    {
+        IStorageProvider storage = Substitute.For<IStorageProvider>();
+        FilePickerOpenOptions? options = null;
+        storage.OpenFilePickerAsync(Arg.Do<FilePickerOpenOptions>(request => options = request))
+            .Returns(Task.FromResult<IReadOnlyList<IStorageFile>>([]));
+        IStorageProviderFactory factory = Substitute.For<IStorageProviderFactory>();
+        factory.CreateProvider(Arg.Any<TopLevel>()).Returns(storage);
+        using IDisposable locator = InstallStorageFactory(factory);
+        using InitializedTestForm owner = new();
+        owner.Show();
+        Exception? failure = null;
+        bool exercised = false;
+        using IDisposable opened = ObserveWindows(window =>
+        {
+            if (window is FormPuttyError form)
+            {
+                Dispatcher.UIThread.Post(() =>
+                {
+                    try
+                    {
+                        form.Owner.Should().BeSameAs(owner);
+                        form.ClickControl(form.FindControl<Button>("LoadSSHKey")!);
+                        options.Should().NotBeNull();
+                        options!.Title.Should().Be("Browse for key");
+                        options.FileTypeFilter!.Should().ContainSingle().Which.Patterns.Should().Equal("*.ppk");
+                        form.IsVisible.Should().BeTrue();
+                        form.KeyPath.Should().BeNull();
+                        form.ClickControl(form.FindControl<Button>(retry ? "Retry" : "Cancel")!);
+                        form.IsVisible.Should().BeFalse();
+                        exercised = true;
+                    }
+                    catch (Exception ex)
+                    {
+                        failure = ex;
+                        form.Close();
+                    }
+                });
+            }
+        });
+
+        bool accepted = FormPuttyError.AskForKey(owner, out string? keyPath);
+        failure.Should().BeNull();
+        exercised.Should().BeTrue();
+        accepted.Should().Be(retry);
+        keyPath.Should().BeNull();
     }
 
     [AvaloniaTest]
@@ -320,6 +387,65 @@ public sealed class RemoteProcessRecoveryTests
         finally
         {
             form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [Platform(Include = "Win")]
+    [TestCase(true)]
+    [TestCase(false)]
+    public void Fetch_should_retry_with_noninteractive_plink_only_after_trust(bool trust)
+    {
+        GitModule source = CreateRepository();
+        string path = Path.Combine(_directory, "destination");
+        Directory.CreateDirectory(path);
+        GitModule destination = new(_services.GetRequiredService<IGitExecutorProvider>(), path);
+        destination.GitExecutable.RunCommand(new GitArgumentBuilder("init") { "--quiet" }).Should().BeTrue();
+        destination.SetSetting("remote.ssh.url", "git@fixture.invalid:source");
+        destination.SetSetting("remote.ssh.fetch", "+refs/heads/*:refs/remotes/ssh/*");
+        string trusted = Path.Combine(path, "trusted");
+        File.WriteAllText(Path.Combine(path, "fake-plink"), """
+            echo "$*" >> launches
+            if ! test -f trusted; then
+                echo "The server's host key is not cached in the registry." >&2
+                exit 1
+            fi
+            # An interactive retry waits for console input while Git waits for the advertised refs.
+            if test "$1" != -batch; then
+                read -r -t 5 answer
+                exit 1
+            fi
+            exec git upload-pack ../source
+            """.ReplaceLineEndings("\n"));
+
+        ConfirmationHost messages = new(trust);
+        WinFormsShims.ShimHost.MessageBoxHost = messages;
+        FormRemoteProcess.TestAccessor.ConnectHost = url =>
+        {
+            File.WriteAllText(trusted, url);
+            return true;
+        };
+
+        _services.RemoveService(typeof(IConsoleEmulatorsRegistry));
+        _services.AddService<IConsoleEmulatorsRegistry>(PlainTextConsoleEmulatorsRegistry.Instance);
+        using FormRemoteProcess form = new(new GitUICommands(_services, destination), "fetch ssh") { Remote = "ssh" };
+        form.ProcessEnvVariables["GIT_SSH_COMMAND"] = "sh ./fake-plink";
+        form.ProcessEnvVariables["GIT_SSH_VARIANT"] = "plink";
+        _process = form;
+        using IDisposable closeErrors = CloseFinishedErrors();
+        form.ShowDialog(owner: null);
+
+        string[] launches = File.ReadAllLines(Path.Combine(path, "launches"));
+        _timedOut.Should().BeFalse();
+        messages.Confirmations.Should().Be(1);
+        launches.Should().HaveCount(trust ? 2 : 1);
+        launches[0].Should().NotContain("-batch");
+        form.ErrorOccurred().Should().Be(!trust);
+        File.Exists(trusted).Should().Be(trust);
+        if (trust)
+        {
+            launches[1].Should().StartWith("-batch ");
+            destination.RevParse("refs/remotes/ssh/main").Should().Be(source.RevParse("HEAD"));
         }
     }
 

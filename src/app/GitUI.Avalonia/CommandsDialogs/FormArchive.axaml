@@ -12,7 +12,7 @@
         WindowStartupLocation="CenterOwner"
         Title="Archive">
   <wf:TableLayoutPanel x:Name="tableLayoutPanel4"
-        RowDefinitions="30,166,320,55">
+        RowDefinitions="30,166,*,55">
     <TextBlock x:Name="label1"
                Margin="3,7,0,0"
                Width="161"
@@ -54,14 +54,13 @@
                             Header="Filter files">
       <Canvas>
         <TextBox x:Name="textBoxPaths"
-                 Classes="gitextensions-native-disabled-edit"
+                 Classes="gitextensions-native-disabled-edit gitextensions-scroll-vertical"
                  Canvas.Left="13"
                  Canvas.Top="28"
                  Width="553"
                  Height="75"
                  AcceptsReturn="True"
-                 TextWrapping="NoWrap"
-                 ScrollViewer.VerticalScrollBarVisibility="Auto" />
+                 TextWrapping="NoWrap" />
         <TextBlock x:Name="label4"
                    Canvas.Left="16"
                    Canvas.Top="106"
@@ -139,11 +138,12 @@
       </Canvas>
     </HeaderedContentControl>
 
-    <Canvas Grid.Row="3">
+    <Grid Grid.Row="3">
       <HeaderedContentControl x:Name="groupBox1"
                               Classes="gitextensions-group-box gitextensions-native-group-border"
-                              Canvas.Left="365"
-                              Canvas.Top="6"
+                              HorizontalAlignment="Right"
+                              VerticalAlignment="Bottom"
+                              Margin="0,0,120,1"
                               Width="109"
                               Height="48"
                               Header="Archive format">
@@ -166,12 +166,13 @@
       </HeaderedContentControl>
       <compat:IconButton x:Name="buttonArchiveRevision"
                          Classes="gitextensions-dialog-action gitextensions-native-dialog-action"
-                         Canvas.Left="480"
-                         Canvas.Top="29"
+                         HorizontalAlignment="Right"
+                         VerticalAlignment="Bottom"
+                         Margin="0,0,3,1"
                          Width="111"
                          Height="25"
                          Icon="{x:Static properties:Images.SaveAs}"
                          Content="Save as..." />
-    </Canvas>
+    </Grid>
   </wf:TableLayoutPanel>
 </Window>

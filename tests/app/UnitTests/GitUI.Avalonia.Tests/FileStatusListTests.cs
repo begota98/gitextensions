@@ -41,6 +41,28 @@ namespace GitExtensionsTests;
 [TestFixture]
 public sealed class FileStatusListTests
 {
+    [Test]
+    public void Saving_revision_files_should_recreate_only_directories_below_the_common_parent()
+    {
+        using GitModuleTestHelper repository = new(nameof(FileStatusListTests));
+        string root = repository.Module.WorkingDir;
+        string target = Path.Join(root, "export");
+        IGitModule module = Substitute.For<IGitModule>();
+        RevisionDiffController controller = new(() => module, new FullPathResolver(() => root));
+        FileStatusItem first = new(default, new(ObjectId.Random()), new("src/first.txt"));
+        FileStatusItem second = new(default, new(ObjectId.Random()), new("src/sub/second.txt"));
+
+        controller.SaveFiles([first, second], directory =>
+        {
+            Path.TrimEndingDirectorySeparator(directory).Should().Be(Path.Join(root, "src"));
+            return target;
+        });
+
+        Directory.Exists(Path.Join(target, "sub")).Should().BeTrue();
+        module.Received(1).SaveBlobAs(Path.Join(target, "first.txt"), $"{first.SecondRevision.Guid}:\"src/first.txt\"");
+        module.Received(1).SaveBlobAs(Path.Join(target, "sub", "second.txt"), $"{second.SecondRevision.Guid}:\"src/sub/second.txt\"");
+    }
+
     [AvaloniaTest]
     public void File_status_context_menu_should_use_the_original_icons_and_staging_emphasis()
     {
@@ -139,6 +161,127 @@ public sealed class FileStatusListTests
         finally
         {
             flyout.Hide();
+            window.Close();
+            DiffListSortService.Instance.DiffListSorting = previousSort;
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase("tvDiffFiles")]
+    [TestCase("tvFiles")]
+    public void File_tree_keyboard_range_should_extend_and_retract_from_the_original_anchor(string viewName)
+    {
+        using FileStatusList control = new() { SelectionMode = SelectionMode.Multiple };
+        GitItemStatus[] files = Enumerable.Range(0, 5)
+            .Select(index => new GitItemStatus($"{index}.txt") { IsChanged = true, IsTracked = true }).ToArray();
+        GitRevision revision = new(ObjectId.IndexId);
+        DiffListSortType previousSort = DiffListSortService.Instance.DiffListSorting;
+        Window window = new() { Width = 600, Height = 360, Content = control };
+        try
+        {
+            DiffListSortService.Instance.DiffListSorting = DiffListSortType.FilePath;
+            control.SetDiffs([new FileStatusWithDescription(null, revision, string.Empty, files)], isFileTreeMode: viewName == "tvFiles");
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+
+            ItemsControl view = control.FindControl<ItemsControl>(viewName)!;
+            view.IsEffectivelyVisible.Should().BeTrue();
+            Point anchor = GetFileRowPoint(window, view, 1);
+            window.MouseDown(anchor, MouseButton.Left);
+            window.MouseUp(anchor, MouseButton.Left);
+            control.SelectedGitItems.Should().Equal(files[1]);
+
+            Press(Key.Down, PhysicalKey.ArrowDown, RawInputModifiers.Shift);
+            control.SelectedGitItems.Should().BeEquivalentTo(files[1..3]);
+            view.ContainerFromIndex(2)!.IsKeyboardFocusWithin.Should().BeTrue();
+            Press(Key.Down, PhysicalKey.ArrowDown, RawInputModifiers.Shift);
+            control.SelectedGitItems.Should().BeEquivalentTo(files[1..4]);
+            Press(Key.Up, PhysicalKey.ArrowUp, RawInputModifiers.Shift);
+            control.SelectedGitItems.Should().BeEquivalentTo(files[1..3]);
+            Press(Key.Up, PhysicalKey.ArrowUp, RawInputModifiers.Shift);
+            control.SelectedGitItems.Should().Equal(files[1]);
+            Press(Key.Up, PhysicalKey.ArrowUp, RawInputModifiers.Shift);
+            control.SelectedGitItems.Should().BeEquivalentTo(files[..2]);
+            view.ContainerFromIndex(0)!.IsKeyboardFocusWithin.Should().BeTrue();
+
+            Press(Key.Down, PhysicalKey.ArrowDown, RawInputModifiers.None);
+            control.SelectedGitItems.Should().Equal(files[1]);
+            view.ContainerFromIndex(1)!.IsKeyboardFocusWithin.Should().BeTrue();
+
+            Press(Key.End, PhysicalKey.End, RawInputModifiers.Shift);
+            control.SelectedGitItems.Should().BeEquivalentTo(files[1..]);
+            view.ContainerFromIndex(files.Length - 1)!.IsKeyboardFocusWithin.Should().BeTrue();
+            Press(Key.Home, PhysicalKey.Home, RawInputModifiers.Shift);
+            control.SelectedGitItems.Should().BeEquivalentTo(files[..2]);
+            view.ContainerFromIndex(0)!.IsKeyboardFocusWithin.Should().BeTrue();
+            Press(Key.PageDown, PhysicalKey.PageDown, RawInputModifiers.Shift);
+            control.SelectedGitItems.Should().BeEquivalentTo(files[1..]);
+            Press(Key.PageUp, PhysicalKey.PageUp, RawInputModifiers.Shift);
+            control.SelectedGitItems.Should().BeEquivalentTo(files[..2]);
+        }
+        finally
+        {
+            window.Close();
+            DiffListSortService.Instance.DiffListSorting = previousSort;
+        }
+
+        void Press(Key key, PhysicalKey physicalKey, RawInputModifiers modifiers)
+        {
+            window.KeyPress(key, modifiers, physicalKey, keySymbol: null);
+            window.KeyRelease(key, modifiers, physicalKey, keySymbol: null);
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase("tvDiffFiles")]
+    [TestCase("tvFiles")]
+    public void File_tree_keyboard_pages_should_move_one_viewport_with_one_row_of_overlap(string viewName)
+    {
+        using FileStatusList control = new() { SelectionMode = SelectionMode.Multiple };
+        GitItemStatus[] files = Enumerable.Range(0, 40)
+            .Select(index => new GitItemStatus($"{index:00}.txt") { IsChanged = true, IsTracked = true }).ToArray();
+        DiffListSortType previousSort = DiffListSortService.Instance.DiffListSorting;
+        Window window = new() { Width = 600, Height = 230, Content = control };
+        try
+        {
+            DiffListSortService.Instance.DiffListSorting = DiffListSortType.FilePath;
+            GitRevision revision = new(ObjectId.IndexId);
+            control.SetDiffs([new FileStatusWithDescription(null, revision, string.Empty, files)], isFileTreeMode: viewName == "tvFiles");
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+
+            TreeView view = control.FindControl<TreeView>(viewName)!;
+            ScrollContentPresenter viewport = view.GetVisualDescendants().OfType<ScrollContentPresenter>().First();
+            TreeViewItem first = (TreeViewItem)view.ContainerFromIndex(0)!;
+            TreeViewItem second = (TreeViewItem)view.ContainerFromIndex(1)!;
+            double rowHeight = second.TranslatePoint(default, first)!.Value.Y;
+            int step = (int)(viewport.Bounds.Height / rowHeight) - 1;
+            step.Should().BeInRange(2, files.Length / 2);
+
+            Point start = GetFileRowPoint(window, view, 0);
+            window.MouseDown(start, MouseButton.Left);
+            window.MouseUp(start, MouseButton.Left);
+            PressPage(Key.PageDown, PhysicalKey.PageDown, step);
+            PressPage(Key.PageDown, PhysicalKey.PageDown, step * 2);
+            PressPage(Key.PageUp, PhysicalKey.PageUp, step);
+            PressPage(Key.PageUp, PhysicalKey.PageUp, 0);
+
+            void PressPage(Key key, PhysicalKey physicalKey, int target)
+            {
+                window.KeyPress(key, RawInputModifiers.Shift, physicalKey, keySymbol: null);
+                window.KeyRelease(key, RawInputModifiers.Shift, physicalKey, keySymbol: null);
+                Dispatcher.UIThread.RunJobs();
+                window.UpdateLayout();
+                view.ContainerFromIndex(target)!.IsKeyboardFocusWithin.Should().BeTrue();
+                control.SelectedGitItems.Should().BeEquivalentTo(files[..(target + 1)]);
+            }
+        }
+        finally
+        {
             window.Close();
             DiffListSortService.Instance.DiffListSorting = previousSort;
         }
@@ -1451,6 +1594,78 @@ public sealed class FileStatusListTests
 
     [AvaloniaTest]
     [NonParallelizable]
+    public async Task FileStatusList_should_reuse_the_associated_and_missing_icons_on_the_correct_rows_after_refresh()
+    {
+        using AppSettingsTestScope settings = new();
+        using JoinableTaskContextTestScope context = new();
+        string known = $".known-{Guid.NewGuid():N}";
+        string missing = $".missing-{Guid.NewGuid():N}";
+        GitRevision revision = new(ObjectId.Random());
+        using FileStatusList control = new();
+        Window window = new() { Width = 660, Height = 380, Content = control };
+        TreeView tree = control.FindControl<TreeView>("tvFiles")!;
+        WinFormsShims.IIconExtractor? previous = WinFormsShims.ShimHost.IconExtractor;
+        WinFormsShims.IIconExtractor extractor = Substitute.For<WinFormsShims.IIconExtractor>();
+        TaskCompletionSource requested = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        IImage icon = Images.StatusBadgeSuccess;
+        extractor.Extract(Arg.Any<string>()).Returns(call =>
+        {
+            string path = call.Arg<string>();
+            string extension = Path.GetExtension(path);
+            if (extension == missing)
+            {
+                requested.TrySetResult();
+                return null;
+            }
+
+            return extension == known ? new WinFormsShims.Icon { PlatformIcon = icon } : previous?.Extract(path);
+        });
+        WinFormsShims.ShimHost.IconExtractor = extractor;
+        try
+        {
+            window.Show();
+            using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(5));
+            await RefreshAsync("a", "z");
+            await RefreshAsync("z", "a");
+            extractor.Received(1).Extract(Arg.Is<string>(path => Path.GetExtension(path) == known));
+            extractor.Received(1).Extract(Arg.Is<string>(path => Path.GetExtension(path) == missing));
+
+            async Task RefreshAsync(string first, string second)
+            {
+                GitItemStatus[] files =
+                [
+                    new(first + known) { IsTracked = true },
+                    new(second + missing) { IsTracked = true },
+                    new("second" + missing) { IsTracked = true },
+                ];
+                control.SetDiffs([new FileStatusWithDescription(null, revision, "Files", files)], isFileTreeMode: true);
+                Dispatcher.UIThread.RunJobs();
+                window.UpdateLayout();
+                await requested.Task.WaitAsync(timeout.Token);
+                FileTreeNode[] nodes = [.. tree.Items.Cast<FileTreeNode>()];
+                nodes.Should().HaveCount(3);
+                foreach (FileTreeNode node in nodes)
+                {
+                    Image image = tree.TreeContainerFromItem(node).Should().BeOfType<TreeViewItem>().Which.GetVisualDescendants().OfType<Image>().Single();
+                    IImage expected = Path.GetExtension(node.Name) == known ? icon : Images.File;
+                    while (!ReferenceEquals(image.Source, expected))
+                    {
+                        await Task.Delay(10, timeout.Token);
+                    }
+
+                    image.Source.Should().BeSameAs(expected);
+                }
+            }
+        }
+        finally
+        {
+            window.Close();
+            WinFormsShims.ShimHost.IconExtractor = previous;
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
     public async Task File_tree_should_request_associated_icons_when_a_folder_is_expanded()
     {
         using AppSettingsTestScope settings = new();
@@ -2225,16 +2440,82 @@ public sealed class FileStatusListTests
 
     [AvaloniaTest]
     [NonParallelizable]
-    [TestCase(false)]
-    [TestCase(true)]
-    public void FileStatusList_should_keep_the_neighbor_staged_when_unstaging_or_deleting_a_literal_path(bool delete)
+    public async Task FileStatusList_should_open_only_existing_worktree_files_and_report_a_missing_submodule()
+    {
+        using JoinableTaskContextTestScope context = new();
+        using GitModuleTestHelper repository = new(nameof(FileStatusListTests));
+        const string name = "worktree file.txt";
+        repository.CreateRepoFile("", name, "worktree text");
+        using ServiceContainer services = new();
+        GitExtensions.ServiceContainerRegistry.RegisterServices(services);
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(new GitUICommands(services, repository.Module));
+        using FileStatusList control = new() { UICommandsSource = source };
+        Window window = new() { Width = 360, Height = 240, Content = control };
+        FieldInfo shellField = typeof(WinFormsShims.ShimHost).GetField("_osShell", BindingFlags.Static | BindingFlags.NonPublic)!;
+        FieldInfo messageField = typeof(WinFormsShims.ShimHost).GetField("_messageBoxHost", BindingFlags.Static | BindingFlags.NonPublic)!;
+        object? previousShell = shellField.GetValue(null);
+        object? previousMessages = messageField.GetValue(null);
+        WinFormsShims.IOsShell shell = Substitute.For<WinFormsShims.IOsShell>();
+        shell.TryLaunch(Arg.Any<string>(), Arg.Any<WinFormsShims.OsShellLaunchKind>()).Returns(true);
+        WinFormsShims.IMessageBoxHost messages = Substitute.For<WinFormsShims.IMessageBoxHost>();
+        try
+        {
+            WinFormsShims.ShimHost.OsShell = shell;
+            WinFormsShims.ShimHost.MessageBoxHost = messages;
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            control.SelectedGitItems.Should().BeEmpty();
+            control.FindControl<MenuItem>("tsmiOpenInVisualStudio")!.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            shell.ReceivedCalls().Should().BeEmpty();
+
+            GitItemStatus file = new(name) { IsTracked = true };
+            GitItemStatus missing = new("absent-submodule") { IsSubmodule = true, IsTracked = true };
+            control.SetDiffs(new GitRevision(ObjectId.IndexId), new GitRevision(ObjectId.WorkTreeId), [file, missing]);
+            control.SelectedGitItem = file;
+            MenuItem open = control.FindControl<MenuItem>("tsmiOpenWorkingDirectoryFile")!;
+            open.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            shell.Received(1).TryLaunch(Path.Join(repository.Module.WorkingDir, name), WinFormsShims.OsShellLaunchKind.Open);
+
+            control.SelectedGitItem = missing;
+            open.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            shell.ReceivedCalls().Should().ContainSingle();
+            await control.OpenSubmoduleAsync();
+            messages.Received(1).Show(Arg.Any<WinFormsShims.IWin32Window?>(),
+                Arg.Is<string?>(text => text != null && text.Contains(missing.Name, StringComparison.Ordinal)),
+                Arg.Any<string?>(), Arg.Any<WinFormsShims.MessageBoxButtons>(), Arg.Any<WinFormsShims.MessageBoxIcon>(),
+                Arg.Any<WinFormsShims.MessageBoxDefaultButton>());
+        }
+        finally
+        {
+            shellField.SetValue(null, previousShell);
+            messageField.SetValue(null, previousMessages);
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public void FileStatusList_should_keep_the_neighbor_staged_when_unstaging_or_deleting_a_literal_path(bool delete, bool directory)
     {
         using JoinableTaskContextTestScope context = new();
         using GitModuleTestHelper repository = new(nameof(FileStatusListTests));
         const string selectedName = "file[1].txt";
         const string otherName = "file1.txt";
         repository.Module.GitExecutable.RunCommand("commit --quiet --allow-empty -m initial").Should().BeTrue();
-        repository.CreateRepoFile("", selectedName, "selected file");
+        if (directory)
+        {
+            Directory.CreateDirectory(Path.Join(repository.Module.WorkingDir, selectedName));
+            repository.CreateRepoFile(selectedName, "child.txt", "inside selected directory");
+        }
+        else
+        {
+            repository.CreateRepoFile("", selectedName, "selected file");
+        }
+
         repository.CreateRepoFile("", otherName, "other file");
         repository.Module.GitExecutable.RunCommand("--literal-pathspecs add -- file[1].txt file1.txt").Should().BeTrue();
 
@@ -2271,6 +2552,7 @@ public sealed class FileStatusListTests
             repository.Module.GitExecutable.GetOutput("diff --cached --name-only -z")
                 .Split('\0', StringSplitOptions.RemoveEmptyEntries).Should().Equal(otherName);
             File.Exists(Path.Combine(repository.Module.WorkingDir, selectedName)).Should().Be(!delete);
+            Directory.Exists(Path.Combine(repository.Module.WorkingDir, selectedName)).Should().BeFalse();
             File.ReadAllText(Path.Combine(repository.Module.WorkingDir, otherName)).Should().Be("other file");
         }
         finally

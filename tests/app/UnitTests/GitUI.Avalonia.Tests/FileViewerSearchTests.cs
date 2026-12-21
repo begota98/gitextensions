@@ -1,4 +1,5 @@
 using System.Reflection;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
@@ -6,6 +7,7 @@ using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Media;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using AvaloniaEdit;
 using AvaloniaEdit.Document;
 using AvaloniaEdit.Rendering;
@@ -28,6 +30,24 @@ namespace GitExtensionsTests;
 [TestFixture]
 public sealed class FileViewerSearchTests
 {
+    [AvaloniaTest]
+    public void FileViewer_should_show_the_source_images_in_the_context_menu()
+    {
+        using FileViewer viewer = new();
+
+        CheckIcon("ignoreWhitespaceAtEolToolStripMenuItem", viewer.FindControl<GitUI.Compat.IconButton>("ignoreWhitespaceAtEol")!.Icon!);
+        CheckIcon("ignoreWhitespaceChangesToolStripMenuItem", viewer.FindControl<GitUI.Compat.IconButton>("ignoreWhiteSpaces")!.Icon!);
+        CheckIcon("ignoreAllWhitespaceChangesToolStripMenuItem", viewer.FindControl<GitUI.Compat.IconButton>("ignoreAllWhitespaces")!.Icon!);
+        CheckIcon("findToolStripMenuItem", GitUI.Properties.Images.Preview);
+        return;
+
+        void CheckIcon(string name, IImage expected)
+        {
+            MenuItem item = viewer.FindControl<MenuItem>(name)!;
+            item.Icon.Should().BeOfType<Image>().Which.Source.Should().BeSameAs(expected);
+        }
+    }
+
     [AvaloniaTest]
     public void FileViewer_should_emit_no_separate_translation_for_the_continuous_scroll_caption()
     {
@@ -80,6 +100,29 @@ public sealed class FileViewerSearchTests
         FindAndReplaceForm form = accessor.FindAndReplaceForm;
         FindAndReplaceTestSupport.GetFileLoader(form).Should().BeSameAs(fileLoader);
         form.Close();
+    }
+
+    [AvaloniaTest]
+    public void User_close_should_hide_and_reuse_the_owned_find_window()
+    {
+        FileViewer viewer = new();
+        Window owner = new() { Content = viewer };
+        owner.Show();
+        try
+        {
+            viewer.Find(replace: false);
+            FindAndReplaceForm form = viewer.GetAvaloniaTestAccessor().FindAndReplaceForm;
+            form.Owner.Should().BeSameAs(owner);
+            FindAndReplaceTestSupport.HandleClosing(form, WindowCloseReason.WindowClosing).Should().BeTrue();
+            form.IsVisible.Should().BeFalse();
+            viewer.Find(replace: false);
+            viewer.GetAvaloniaTestAccessor().FindAndReplaceForm.Should().BeSameAs(form);
+            form.IsVisible.Should().BeTrue();
+        }
+        finally
+        {
+            owner.Close();
+        }
     }
 
     [AvaloniaTest]
@@ -863,20 +906,28 @@ public sealed class FileViewerSearchTests
     }
 
     [AvaloniaTest]
-    public async Task FindAndReplaceForm_should_show_the_file_name_and_render_the_scan_region()
+    [TestCase(null, "Find")]
+    [TestCase("other/sample.txt", "Find - sample.txt")]
+    public async Task FindAndReplaceForm_should_show_the_file_name_and_render_the_scan_region(string? editorFileName, string title)
     {
         FileViewer viewer = new();
-        await viewer.ViewTextAsync("folder/sample.txt", "first\nselected text\nlast");
+        await viewer.ViewTextAsync("folder/viewed.txt", "first\nselected text\nlast");
+        if (editorFileName is not null)
+        {
+            // The editor's own FileName is independent of the viewer's current document.
+            viewer.TextEditor.Tag = editorFileName;
+        }
+
         FindAndReplaceForm form = viewer.GetAvaloniaTestAccessor().FindAndReplaceForm;
         FindAndReplaceForm.TestAccessor accessor = form.GetTestAccessor();
         accessor.SetEditor(viewer.TextEditor);
         form.ReplaceMode = false;
 
-        form.Text.Should().Be("Find - sample.txt");
+        form.Text.Should().Be(title);
 
         accessor.Search.SetScanRegion(offset: 6, length: 13);
 
-        form.Text.Should().Be("Find - sample.txt (selection only)");
+        form.Text.Should().Be(title + " (selection only)");
         form.HasScanRegionRenderer().Should().BeTrue();
 
         accessor.Search.ClearScanRegion();
@@ -1163,6 +1214,49 @@ public sealed class FileViewerSearchTests
         translation.Received(1).AddTranslationItem(nameof(FormGoToLine), "okBtn", "Text", "OK");
 
         form.Close();
+    }
+
+    [AvaloniaTest]
+    public void FormGoToLine_should_use_the_original_compact_spinner_and_button_layout()
+    {
+        using FormGoToLine form = new();
+        form.SetMaxLineNumber(3);
+        form.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            form.UpdateLayout();
+
+            NumericUpDown input = form.FindControl<NumericUpDown>("_NO_TRANSLATE_LineNumberUpDown")!;
+            form.ClientSize.Should().Be(new Size(237, 91));
+            form.CanResize.Should().BeTrue();
+            form.CanMinimize.Should().BeTrue();
+            form.CanMaximize.Should().BeTrue();
+            input.Bounds.Should().Be(new Rect(15, 25, 210, 23));
+            form.FindControl<Button>("cancelBtn")!.Bounds.Should().Be(new Rect(121, 56, 75, 23));
+            Button okay = form.FindControl<Button>("okBtn")!;
+            okay.Bounds.Should().Be(new Rect(40, 56, 75, 23));
+            okay.IsDefault.Should().BeTrue();
+
+            RepeatButton increase = input.GetVisualDescendants().OfType<RepeatButton>().Single(button => button.Name == "PART_IncreaseButton");
+            RepeatButton decrease = input.GetVisualDescendants().OfType<RepeatButton>().Single(button => button.Name == "PART_DecreaseButton");
+            form.GetLineNumber().Should().Be(1);
+            decrease.IsEnabled.Should().BeFalse();
+            Point increment = increase.TranslatePoint(increase.Bounds.Center - increase.Bounds.Position, form)!.Value;
+            form.MouseDown(increment, MouseButton.Left);
+            form.GetLineNumber().Should().Be(2);
+            form.MouseUp(increment, MouseButton.Left);
+            form.GetLineNumber().Should().Be(2);
+            form.ClickControl(increase);
+            form.GetLineNumber().Should().Be(3);
+            increase.IsEnabled.Should().BeFalse();
+            form.ClickControl(decrease);
+            form.GetLineNumber().Should().Be(2);
+        }
+        finally
+        {
+            form.Close();
+        }
     }
 
     [AvaloniaTest]

@@ -142,8 +142,11 @@ public partial class FileViewer : GitModuleControl
     {
         InitializeComponent();
         ignoreWhitespaceAtEol.Icon = Properties.Images.WhitespaceIgnoreEol.AdaptLightness();
+        ((Image)ignoreWhitespaceAtEolToolStripMenuItem.Icon!).Source = ignoreWhitespaceAtEol.Icon;
         ignoreWhiteSpaces.Icon = Properties.Images.WhitespaceIgnore.AdaptLightness();
+        ((Image)ignoreWhitespaceChangesToolStripMenuItem.Icon!).Source = ignoreWhiteSpaces.Icon;
         ignoreAllWhitespaces.Icon = Properties.Images.WhitespaceIgnoreAll.AdaptLightness();
+        ((Image)ignoreAllWhitespaceChangesToolStripMenuItem.Icon!).Source = ignoreAllWhitespaces.Icon;
         Bitmap showWhitespaceImage = Properties.Images.ShowWhitespace.AdaptLightness();
         ((Image)showNonPrintChars.Content!).Source = showWhitespaceImage;
         ((Image)showNonprintableCharactersToolStripMenuItem.Icon!).Source = showWhitespaceImage;
@@ -340,7 +343,24 @@ public partial class FileViewer : GitModuleControl
 
         HotkeysEnabled = true;
         UICommandsSourceSet += OnUICommandsSourceSet;
-        AttachedToVisualTree += (_, _) => ApplyRuntimeStateIfVisible();
+        AttachedToVisualTree += (_, _) =>
+        {
+            // The Avalonia preview has no file or pointer to reveal the deferred link and diff toolbar.
+            if (Design.IsDesignMode)
+            {
+                SetVisibilityDiffContextMenu(ViewMode.Diff);
+
+                // The designer has no module to supply the initial encoding.
+                Encoding[] samples = [.. GetAvailableEncodings().Take(2)];
+                _encoding = samples.FirstOrDefault();
+                encodingToolStripComboBox.ItemsSource = samples.Select(encoding => encoding.EncodingName).ToArray();
+                UpdateEncodingSelection();
+                fileviewerToolbar.IsVisible = true;
+                _NO_TRANSLATE_lblShowPreview.IsVisible = true;
+            }
+
+            ApplyRuntimeStateIfVisible();
+        };
         LayoutUpdated += (_, _) => ApplyRuntimeStateIfVisible();
 
         bool showNonPrintingChars = AppSettings.ShowNonPrintingChars.GetValue(
@@ -1307,7 +1327,6 @@ public partial class FileViewer : GitModuleControl
     {
         _viewMode = viewMode;
         _fileName = fileName;
-        TextEditor.Tag = fileName;
         _viewItem = item;
         _openWithDifftool = openWithDifftool;
         _deferShowFunc = null;

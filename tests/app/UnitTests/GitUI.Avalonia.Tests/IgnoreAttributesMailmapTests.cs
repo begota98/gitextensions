@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Headless;
@@ -46,6 +47,9 @@ public sealed class IgnoreAttributesMailmapTests
 
         form.UpdateIgnorePreview([]);
         noMatchPanel.IsVisible.Should().BeTrue();
+        noMatchPanel.ZIndex.Should().BeLessThan(form.FindControl<Panel>("panel3")!.ZIndex);
+        preview.Classes.Should().Contain("gitextensions-settings-list-frame");
+        preview.Classes.Should().Contain("gitextensions-compact-list");
     }
 
     [AvaloniaTest]
@@ -218,11 +222,104 @@ public sealed class IgnoreAttributesMailmapTests
         FormGitIgnore form = new();
         DialogTestSupport.GitIgnoreAccessor accessor = form.GetTestAccessor();
 
+        form.FindControl<HyperlinkButton>("lnkGitIgnorePatterns")!.Classes.Should().Contain("gitextensions-system-link");
+        form.FindControl<HyperlinkButton>("lnkGitIgnoreGenerate")!.Classes.Should().Contain("gitextensions-system-link");
         accessor.Editor.Should().NotBeNull();
         accessor.Save.Should().NotBeNull();
         accessor.AddDefault.Should().NotBeNull();
         accessor.AddPattern.Should().NotBeNull();
         accessor.Cancel.Should().NotBeNull();
+    }
+
+    [AvaloniaTest]
+    public void FormGitIgnore_should_preserve_a_file_created_after_the_unnamed_draft()
+    {
+        using GitModuleTestHelper repository = new(nameof(IgnoreAttributesMailmapTests));
+        string path = Path.Combine(repository.Module.WorkingDir, ".gitignore");
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(repository.Module);
+        using FormGitIgnore form = new(commands, localExclude: false);
+        form.Show();
+        GitUI.Editor.FileViewer viewer = form.GetTestAccessor().Editor;
+        viewer.HasFileName.Should().BeFalse();
+        viewer.TextEditor.Document.Text = "# draft";
+        File.WriteAllText(path, "# external");
+        try
+        {
+            form.GetTestAccessor().AddDefault.IsEnabled.Should().BeTrue();
+            form.GetTestAccessor().AddDefault.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Dispatcher.UIThread.RunJobs();
+            viewer.GetText().Should().Be("# draft");
+            form.GetTestAccessor().Save.IsEnabled.Should().BeTrue();
+            form.GetTestAccessor().Save.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            form.IsVisible.Should().BeTrue();
+            File.ReadAllText(path).Should().Be("# external");
+        }
+        finally
+        {
+            viewer.TextEditor.Document.Text = string.Empty;
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task FormGitIgnore_should_add_defaults_without_writing_the_unnamed_draft(bool customized)
+    {
+        // parity-scaffolding: Redirect only the test host's lookup, leaving the user profile untouched.
+        [UnsafeAccessor(UnsafeAccessorKind.StaticField, Name = "DefaultIgnorePatternsFile")]
+        static extern ref string PatternsFile(FormGitIgnore instance);
+
+        using GitModuleTestHelper repository = new(nameof(IgnoreAttributesMailmapTests));
+        string path = Path.Combine(repository.Module.WorkingDir, ".gitignore");
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.Module.Returns(repository.Module);
+        using FormGitIgnore form = new(commands, localExclude: false);
+        form.Show();
+        GitUI.Editor.FileViewer viewer = form.GetTestAccessor().Editor;
+        viewer.HasFileName.Should().BeFalse();
+        string original = PatternsFile(null!);
+        original.Should().Be(Path.Join(Environment.GetFolderPath(Environment.SpecialFolder.ApplicationData), "GitExtensions/DefaultIgnorePatterns.txt"));
+        string defaults = Path.Join(repository.Module.WorkingDir, "DefaultIgnorePatterns.txt");
+        string[] expected = customized ? ["# local defaults", "*.custom-build", "subfolder/"] : ["Thumbs.db", "*.obj", "*.pdb"];
+        if (customized)
+        {
+            File.WriteAllLines(defaults, expected);
+        }
+
+        TaskCompletionSource loaded = new(TaskCreationOptions.RunContinuationsAsynchronously);
+        viewer.TextLoaded += (_, _) => loaded.TrySetResult();
+        try
+        {
+            PatternsFile(null!) = defaults;
+            try
+            {
+                form.GetTestAccessor().AddDefault.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            }
+            finally
+            {
+                PatternsFile(null!) = original;
+            }
+
+            await loaded.Task.WaitAsync(TimeSpan.FromSeconds(5));
+
+            string[] lines = viewer.GetText().Split(Environment.NewLine);
+            expected.All(lines.Contains).Should().BeTrue();
+            if (customized)
+            {
+                lines.Should().NotContain("Thumbs.db");
+            }
+
+            File.Exists(path).Should().BeFalse();
+        }
+        finally
+        {
+            viewer.TextEditor.Document.Text = string.Empty;
+            form.Close();
+        }
     }
 
     [AvaloniaTest]
@@ -235,6 +332,8 @@ public sealed class IgnoreAttributesMailmapTests
         IGitUICommands commands = Substitute.For<IGitUICommands>();
         commands.Module.Returns(repository.Module);
         using FormGitIgnore form = new(commands, localExclude: false);
+        form.AcceptButton.Should().BeNull();
+        form.FindControl<Button>("Save")!.IsDefault.Should().BeFalse();
         GitUI.Editor.FileViewer viewer = form.GetTestAccessor().Editor;
         TaskCompletionSource textLoaded = new(TaskCreationOptions.RunContinuationsAsynchronously);
         viewer.TextLoaded += OnTextLoaded;

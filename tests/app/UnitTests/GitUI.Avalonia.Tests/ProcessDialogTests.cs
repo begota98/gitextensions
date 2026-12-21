@@ -21,6 +21,7 @@ using GitExtensions.Extensibility.Settings;
 using GitExtensions.Extensibility.Translations;
 using GitExtensions.Platform;
 using GitExtensions.Platform.Desktop;
+using GitExtensions.Platform.Terminal;
 using GitExtUtils;
 using GitUI;
 using GitUI.CommandsDialogs;
@@ -29,6 +30,7 @@ using GitUI.ConsoleEmulation;
 using GitUI.ConsoleEmulation.Embedded;
 using GitUI.ConsoleEmulation.PlainText;
 using GitUI.HelperDialogs;
+using GitUI.ScriptsEngine;
 using GitUI.UserControls;
 using Iciclecreek.Terminal;
 using Microsoft.VisualStudio.Threading;
@@ -77,10 +79,144 @@ public sealed class ProcessDialogTests
         => new(_serviceContainer, new GitModule(_serviceContainer.GetRequiredService<IGitExecutorProvider>(), workingDir));
 
     [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase(false, false)]
+    [TestCase(false, true)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public async Task Flatpak_script_routes_should_respect_origin_and_the_shell_setting(bool useHost, bool embedded)
+    {
+        using AppSettingsTestScope settings = new();
+        FlatpakShellSettings.UseHostShell.Value = useHost;
+        AppSettings.UseConsoleEmulatorForCommands.Value = embedded;
+        AppSettings.ConsoleEmulatorName.Value = "ConEmu";
+        AppSettings.CloseProcessDialog.Value = true;
+        if (File.Exists("/.flatpak-info"))
+        {
+            AppPlatform.IsFlatpak.Should().BeTrue();
+        }
+
+        if (!AppPlatform.IsFlatpak)
+        {
+            FlatpakShellSettings.HostEnabled.Should().BeFalse();
+            using IDisposable simulated = AppPlatform.GetTestAccessor().Replace(isFlatpak: true);
+            ScriptLaunch.User("/bin/sh", "same.sh").Command.Should().Be(useHost ? "/app/bin/gitextensions-host-tool" : "/bin/sh");
+            ScriptLaunch.Generated("/bin/sh", "same.sh").Command.Should().Be("/bin/sh");
+            BatchScript.GitCommand.Should().Be("/app/bin/git");
+            return;
+        }
+
+        DirectoryInfo directory = Directory.CreateTempSubdirectory("ge-script-");
+        string? previous = Environment.GetEnvironmentVariable("GITEXTENSIONS_HOST_GIT_SELECTED");
+        try
+        {
+            string root = directory.FullName;
+            GitUICommands actual = CreateCommands(root);
+            IGitUICommands commands = Substitute.For<IGitUICommands>();
+            commands.Module.Returns(actual.Module);
+            commands.BrowseRepo.Returns(Substitute.For<IBrowseRepo>());
+            commands.GetService(typeof(IConsoleEmulatorsRegistry)).Returns(_serviceContainer.GetRequiredService<IConsoleEmulatorsRegistry>());
+            using InitializedTestForm owner = new();
+            owner.Show();
+            const string probe = "if test -f /.flatpak-info; then echo sandbox; else echo host; fi";
+            string expected = useHost ? "host" : "sandbox";
+            await File.WriteAllTextAsync(Path.Join(root, "same script.sh"), probe + " | tee \"$1\"");
+            foreach (string route in new[] { "direct", "window", "detached" })
+            {
+                ScriptInfo script = new()
+                {
+                    Name = route,
+                    Command = route == "direct" ? "navigateTo:/bin/sh" : "/bin/sh",
+                    Arguments = $"\"same script.sh\" {route}",
+                    RunInBackground = route == "detached",
+                };
+                ScriptsManager.ScriptRunner.RunScript(script, owner, commands, ScriptOptionsProviderBase.Default).Should().BeTrue();
+                string result = Path.Join(root, route);
+                await WaitForCommandDialogAsync(() => File.Exists(result) && new FileInfo(result).Length > 0);
+                File.ReadAllText(result).Trim().Should().Be(expected);
+            }
+
+            commands.BrowseRepo!.Received().GoToRef(expected, true);
+            foreach (string selection in new[] { "0", "1" })
+            {
+                Environment.SetEnvironmentVariable("GITEXTENSIONS_HOST_GIT_SELECTED", selection);
+                actual.StartBatchFileProcessDialog($"{probe} > generated{selection}\necho $GITEXTENSIONS_HOST_GIT_SELECTED >> generated{selection}\n{BatchScript.GitCommand} --version >> generated{selection}\n");
+                File.ReadAllLines(Path.Join(root, "generated" + selection)).Should().ContainInOrder("sandbox", "0");
+                File.ReadAllText(Path.Join(root, "generated" + selection)).Should().Contain("git version");
+            }
+
+            owner.Close();
+        }
+        finally
+        {
+            Environment.SetEnvironmentVariable("GITEXTENSIONS_HOST_GIT_SELECTED", previous);
+            TestDirectory.Delete(directory.FullName);
+        }
+    }
+
+    [AvaloniaTest]
+    [Platform("Linux")]
+    [TestCase(false)]
+    [TestCase(true)]
+    public async Task PowerShell_script_should_use_the_selected_transport(bool useHost)
+    {
+        if (!OperatingSystem.IsLinux())
+        {
+            return;
+        }
+
+        using AppSettingsTestScope settings = new();
+        FlatpakShellSettings.UseHostShell.Value = useHost;
+        string root = Directory.CreateTempSubdirectory("ge-pwsh-").FullName;
+        string[] variables = ["PATH", "GITEXTENSIONS_FLATPAK_SPAWN", "HOME", "DISPLAY", "SSH_ASKPASS", "SSH_ASKPASS_REQUIRE"];
+        Dictionary<string, string?> previous = variables.ToDictionary(name => name, Environment.GetEnvironmentVariable);
+        try
+        {
+            // Exercise the packaged proxy without requiring PowerShell to be installed on either side.
+            string spawn = Path.Join(root, "spawn");
+            string pwsh = Path.Join(root, "pwsh");
+            await File.WriteAllTextAsync(spawn, "#!/bin/sh\nwhile test \"${1#--}\" != \"$1\"; do shift; done\nexport GE_SCRIPT_TEST=host\nexec \"$@\"\n");
+            await File.WriteAllTextAsync(pwsh, "#!/bin/sh\nprintf '%s\\n' \"${GE_SCRIPT_TEST:-local}\" \"$@\" > tmp && mv tmp result\n");
+            File.SetUnixFileMode(spawn, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            File.SetUnixFileMode(pwsh, UnixFileMode.UserRead | UnixFileMode.UserExecute);
+            Environment.SetEnvironmentVariable("PATH", root + Path.PathSeparator + previous["PATH"]);
+            Environment.SetEnvironmentVariable("GITEXTENSIONS_FLATPAK_SPAWN", spawn);
+            PowerShellHelper.RunPowerShell("Write-Output", "two words", root, runInBackground: true);
+            string result = Path.Join(root, "result");
+            await WaitForCommandDialogAsync(() => File.Exists(result));
+            File.ReadAllLines(result).Should().Equal(AppPlatform.IsFlatpak && useHost ? "host" : "local",
+                "-ExecutionPolicy", "Unrestricted", "-Command", "Write-Output two words");
+        }
+        finally
+        {
+            foreach ((string key, string? value) in previous)
+            {
+                Environment.SetEnvironmentVariable(key, value);
+            }
+
+            TestDirectory.Delete(root);
+        }
+    }
+
+    [AvaloniaTest]
     public void PasswordInput_should_construct()
     {
         PasswordInput control = new();
         control.Password.Should().NotBeNull();
+    }
+
+    [AvaloniaTest]
+    public void PasswordInput_should_receive_the_first_character_as_the_initial_active_control()
+    {
+        PasswordInput input = new();
+        using InitializedTestForm owner = new() { Content = input, ActiveControl = input };
+        owner.Show();
+        Dispatcher.UIThread.RunJobs();
+
+        owner.KeyTextInput("x");
+
+        input.Password.IsFocused.Should().BeTrue();
+        input.Password.Text.Should().Be("x");
     }
 
     [AvaloniaTest]
@@ -209,6 +345,8 @@ public sealed class ProcessDialogTests
             input.IsEffectivelyVisible.Should().BeFalse();
             status.ClickControl(showPassword);
             input.IsEffectivelyVisible.Should().BeTrue();
+            input.Padding.Should().Be(new Avalonia.Thickness(8));
+            input.Background.Should().NotBeNull().And.NotBeSameAs(status.FindControl<StackPanel>("ControlsPanel")!.Background);
             TextBox password = input.Password;
             status.ClickControl(password);
             status.KeyTextInput("fixture text");
@@ -351,16 +489,37 @@ public sealed class ProcessDialogTests
         using FormStatus form = new(CreateCommands(Path.GetTempPath()), GitUI.ConsoleEmulation.PlainText.PlainTextConsoleEmulatorsRegistry.Instance, useDialogSettings: false);
         WindowIcon waiting = form.Icon ?? throw new InvalidOperationException("FormStatus has no waiting icon.");
 
-        InvokeFormStatusMethod(form, "Done", false);
+        InvokeFormStatusMethod(form, "Done", false, null);
         WindowIcon error = form.Icon ?? throw new InvalidOperationException("FormStatus has no error icon.");
         error.Should().NotBeSameAs(waiting);
+        form.Title.Should().Be(TranslatedStrings.Error);
 
         InvokeFormStatusMethod(form, "Reset");
         form.Icon.Should().BeSameAs(waiting);
 
-        InvokeFormStatusMethod(form, "Done", true);
+        InvokeFormStatusMethod(form, "Done", true, null);
         WindowIcon success = form.Icon ?? throw new InvalidOperationException("FormStatus has no success icon.");
         success.Should().NotBeSameAs(waiting).And.NotBeSameAs(error);
+        form.Title.Should().Be(TranslatedStrings.Done);
+    }
+
+    [AvaloniaTest]
+    public async Task FormStatus_should_show_progress_with_an_emulated_console_and_keep_an_explicit_error_titleAsync()
+    {
+        const string progress = "Receiving objects:  40% (4/10)";
+        const string error = "Could not fetch the branch";
+        IConsoleCommandRunner runner = Substitute.For<IConsoleCommandRunner>();
+        runner.Control.Returns(new UserControl());
+        IConsoleEmulatorsRegistry registry = Substitute.For<IConsoleEmulatorsRegistry>();
+        registry.CreateCommandController().Returns(runner);
+        using FormStatus form = new(CreateCommands(Path.GetTempPath()), registry, useDialogSettings: false);
+
+        MethodInfo setProgress = typeof(FormStatus).GetMethod("SetProgressAsync", BindingFlags.Instance | BindingFlags.NonPublic)!;
+        await (Task)setProgress.Invoke(form, [progress])!;
+        form.Title.Should().Be(progress);
+
+        InvokeFormStatusMethod(form, "Done", false, error);
+        form.Title.Should().Be(error);
     }
 
     [AvaloniaTest]
@@ -416,7 +575,7 @@ public sealed class ProcessDialogTests
             runner.Received(1).ResetConsole();
             if (completed)
             {
-                InvokeFormStatusMethod(form, "Done", true);
+                InvokeFormStatusMethod(form, "Done", true, null);
             }
 
             bool cancelled = RequestNativeClose(form, WindowCloseReason.WindowClosing);
@@ -513,7 +672,7 @@ public sealed class ProcessDialogTests
         field.SetValue(form, callback);
     }
 
-    private static void InvokeFormStatusMethod(FormStatus form, string name, params object[] arguments)
+    private static void InvokeFormStatusMethod(FormStatus form, string name, params object?[] arguments)
     {
         MethodInfo method = typeof(FormStatus).GetMethod(name, BindingFlags.Instance | BindingFlags.NonPublic)
             ?? throw new InvalidOperationException($"FormStatus.{name} could not be found.");
@@ -1313,7 +1472,7 @@ public sealed class ProcessDialogTests
             GitUI.Compat.TaskbarManager.TestAccessor.Shell = shell;
             using FormStatus form = new(CreateCommands(Path.GetTempPath()), GitUI.ConsoleEmulation.PlainText.PlainTextConsoleEmulatorsRegistry.Instance, useDialogSettings: false);
 
-            InvokeFormStatusMethod(form, "Done", false);
+            InvokeFormStatusMethod(form, "Done", false, null);
 
             shell.ProgressStates.Should().Equal((shell.OwnerHandle, TaskbarProgressBarState.Error));
             shell.ProgressValues.Should().Equal((shell.OwnerHandle, 100UL, 100UL));

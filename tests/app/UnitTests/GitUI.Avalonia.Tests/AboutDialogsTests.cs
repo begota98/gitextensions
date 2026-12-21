@@ -25,7 +25,7 @@ public sealed class AboutDialogsTests
         UserEnvironmentInformation.Initialise("9999999999999999999999999999999999abcdef", isDirty: true);
     }
 
-    [Test]
+    [AvaloniaTest]
     public void Resources_twin_should_expose_the_original_string_resources()
     {
         GitUI.Properties.Resources.Team.Should().Contain(",");
@@ -146,6 +146,19 @@ public sealed class AboutDialogsTests
 
         Dispatcher.UIThread.RunJobs();
         form.Close();
+    }
+
+    [AvaloniaTest]
+    public void FormAbout_should_refresh_the_environment_report_when_the_window_is_attached()
+    {
+        using FormAbout form = new();
+        EnvironmentInfo environment = form.FindControl<EnvironmentInfo>("environmentInfo")!;
+        TextBlock label = environment.FindControl<TextBlock>("environmentIssueInfo")!;
+        label.Text = "Before screen assignment";
+        form.Show();
+        Dispatcher.UIThread.RunJobs();
+
+        label.Text.Should().Be(UserEnvironmentInformation.GetInformation().Replace("- ", ""));
     }
 
     [AvaloniaTest]

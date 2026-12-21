@@ -7,20 +7,6 @@
              x:Class="GitUI.CommandsDialogs.BrowseDialog.DashboardControl.UserRepositoriesList">
   <UserControl.Resources>
     <ResourceDictionary>
-      <ResourceDictionary.ThemeDictionaries>
-        <ResourceDictionary x:Key="Light">
-          <SolidColorBrush x:Key="DashboardRepositoryHoverBrush" Color="#DBEBF8" />
-          <SolidColorBrush x:Key="DashboardGroupDividerBrush" Color="#B2C1E0" />
-        </ResourceDictionary>
-        <ResourceDictionary x:Key="Dark">
-          <SolidColorBrush x:Key="DashboardRepositoryHoverBrush" Color="#202020" />
-          <SolidColorBrush x:Key="DashboardGroupDividerBrush" Color="#2D2D2D" />
-        </ResourceDictionary>
-      </ResourceDictionary.ThemeDictionaries>
-      <!-- Explorer's native grouped ListView uses TEXTSTYLE, not the configurable
-           HotTrack used by the owner-drawn repository branch names. -->
-      <SolidColorBrush x:Key="DashboardGroupHeadingBrush" Color="#003399" />
-      <SolidColorBrush x:Key="DashboardGroupTaskBrush" Color="#0066CC" />
       <!-- The native ListView task is a text link, not a Fluent button. -->
       <ControlTheme x:Key="DashboardGroupActionTheme" TargetType="Button">
         <Setter Property="Template">
@@ -38,6 +24,12 @@
     </ResourceDictionary>
   </UserControl.Resources>
   <UserControl.Styles>
+    <Style Selector="ListBox#listView1:not(:disabled), MenuItem#mnuTop:not(:disabled)">
+      <Setter Property="Foreground" Value="{DynamicResource DashboardRepositoryTextBrush}" />
+    </Style>
+    <Style Selector="Grid.repository-tile-content">
+      <Setter Property="Background" Value="{StaticResource GitExtensionsTransparentBrush}" />
+    </Style>
     <Style Selector="ListBoxItem.repository-tile:pointerover Grid.repository-tile-content,
                      ListBoxItem.repository-tile:selected Grid.repository-tile-content,
                      ListBoxItem.repository-tile:selected:pointerover Grid.repository-tile-content,
@@ -53,13 +45,16 @@
     </Style>
     <Style Selector="Button.dashboard-group-action">
       <Setter Property="Theme" Value="{StaticResource DashboardGroupActionTheme}" />
-      <Setter Property="Foreground" Value="{StaticResource DashboardGroupTaskBrush}" />
+      <Setter Property="Foreground" Value="{DynamicResource GitExtensionsNativeListGroupTaskBrush}" />
       <Setter Property="MinHeight" Value="0" />
       <Setter Property="MinWidth" Value="0" />
       <Setter Property="Cursor" Value="Hand" />
       <Setter Property="Padding" Value="4,1" />
       <Setter Property="Background" Value="{StaticResource GitExtensionsTransparentBrush}" />
       <Setter Property="BorderThickness" Value="0" />
+    </Style>
+    <Style Selector="Button.dashboard-group-action:disabled">
+      <Setter Property="Foreground" Value="{DynamicResource GitExtensionsDisabledForegroundBrush}" />
     </Style>
     <Style Selector="ToggleButton.dashboard-group-toggle /template/ ContentPresenter#PART_ContentPresenter,
                      ToggleButton.dashboard-group-toggle:checked /template/ ContentPresenter#PART_ContentPresenter,
@@ -102,7 +97,6 @@
                            Margin="0">
         <TextBox x:Name="textBoxSearch"
                  Theme="{StaticResource GitExtensionsNativeSearchInputTheme}"
-                 Foreground="{DynamicResource GitExtensionsKnownColorWindowTextBrush}"
                  compat:TranslationCompat.TranslateWatermark="False"
                  Margin="3"
                  Height="23"
@@ -110,7 +104,7 @@
         <controls:NativeListView x:Name="listView1"
                                  Grid.Row="1"
                                  Margin="0,3"
-                                 Background="{DynamicResource ThemeBackgroundBrush}"
+                                 Background="{DynamicResource GitExtensionsWindowBackgroundBrush}"
                                  BorderThickness="0"
                                  Focusable="True"
                                  FocusAdorner="{x:Null}"

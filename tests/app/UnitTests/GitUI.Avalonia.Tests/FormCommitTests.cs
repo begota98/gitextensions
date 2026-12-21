@@ -24,6 +24,7 @@ using GitExtensions.Extensibility.Git;
 using GitExtensions.Extensibility.Translations;
 using GitExtensions.ParityCapture;
 using GitExtUtils;
+using GitExtUtils.GitUI.Theming;
 using GitUI;
 using GitUI.CommandsDialogs;
 using GitUI.Compat;
@@ -31,6 +32,7 @@ using GitUI.Editor;
 using GitUI.HelperDialogs;
 using GitUI.ScriptsEngine;
 using GitUI.SpellChecker;
+using GitUI.Theming;
 using GitUI.UserControls;
 using GitUIPluginInterfaces;
 using Microsoft.VisualStudio.Threading;
@@ -1663,6 +1665,100 @@ public sealed class FormCommitTests
     }
 
     [AvaloniaTest]
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(true, true)]
+    public void FormCommit_should_format_message_ranges_with_the_current_editor_colors(bool dark, bool custom)
+    {
+        using DialogThemeProbe palette = new();
+        ThemeId theme = dark ? ThemeId.DefaultDark : ThemeId.DefaultLight;
+        AppSettings.ThemeVariations = ThemeVariations.None;
+        AppSettings.ThemeId = theme;
+        AvaloniaThemeSettings.ApplyAppSettings();
+        if (custom)
+        {
+            ThemePathProvider paths = new();
+            Directory.CreateDirectory(paths.UserThemesDirectory!);
+            theme = new ThemeId("commit-message");
+            File.WriteAllText(paths.GetThemePath(theme),
+                "@import url(\"dark.css\");\n.WindowText { color: #EDDBBA; }\n.ControlText { color: #FADEAF; }");
+            AppSettings.ThemeId = theme;
+            ThemeModule.TestAccessor.ReloadThemeSettings(new ThemeRepository(
+                new ThemePersistence(new ThemeLoader(new ThemeCssUrlResolver(paths), new ThemeFileReader())), paths));
+            AvaloniaThemeResources.Apply(Application.Current!, ThemeModule.Settings);
+        }
+
+        ThemeModule.Settings.Theme.Id.Should().Be(theme);
+        AppSettings.CommitValidationMaxCntCharsFirstLine.Value = 4;
+        AppSettings.CommitValidationMaxCntCharsPerLine.Value = 3;
+        AppSettings.CommitValidationSecondLineMustBeEmpty.Value = true;
+        AppSettings.CommitValidationAutoWrap.Value = false;
+        AppSettings.CommitValidationIndentAfterFirstLine.Value = false;
+        using FormCommit form = new(new GitUICommands(_serviceContainer, CreateRepositoryWithTwoUnstagedChanges()));
+        EditNetSpell message = form.GetTestAccessor().Message;
+        message.Text = "Sample\n\nBody";
+        System.Drawing.Color background = AvaloniaThemeResources.ResolveSystemColor(
+            ThemeModule.Settings, dark ? System.Drawing.KnownColor.ControlLight : System.Drawing.KnownColor.Window);
+        Avalonia.Media.Color warning = AvaloniaThemeResources.ToMediaColor(System.Drawing.Color.Red.AdaptForeColor(background));
+        Avalonia.Media.Color normal = AvaloniaThemeResources.ToMediaColor(
+            AvaloniaThemeResources.ResolveSystemColor(ThemeModule.Settings, System.Drawing.KnownColor.WindowText));
+        Avalonia.Media.Color reset = AvaloniaThemeResources.ToMediaColor(
+            AvaloniaThemeResources.ResolveSystemColor(ThemeModule.Settings, System.Drawing.KnownColor.ControlText));
+        if (custom)
+        {
+            normal.Should().Be(Avalonia.Media.Color.Parse("#EDDBBA"));
+            reset.Should().Be(Avalonia.Media.Color.Parse("#FADEAF"));
+        }
+
+        IReadOnlyList<SpellCheckAdorner.TextColorRange> ranges = message.GetSpellTestAccessor().ForegroundRanges;
+        ranges.Should().Contain(new SpellCheckAdorner.TextColorRange(new TextPos(0, 4), normal));
+        ranges.Should().Contain(new SpellCheckAdorner.TextColorRange(new TextPos(4, 6), warning));
+        ranges.Should().Contain(new SpellCheckAdorner.TextColorRange(new TextPos(8, 12), reset));
+        ranges.Should().Contain(new SpellCheckAdorner.TextColorRange(new TextPos(8, 11), normal));
+        ranges.Should().Contain(new SpellCheckAdorner.TextColorRange(new TextPos(11, 12), warning));
+    }
+
+    [AvaloniaTest]
+    public async Task FormCommit_should_keep_the_message_highlights_after_the_editor_dispatches_its_text_change()
+    {
+        AppSettings.CommitValidationMaxCntCharsFirstLine.Value = 4;
+        AppSettings.CommitValidationMaxCntCharsPerLine.Value = 3;
+        AppSettings.CommitValidationSecondLineMustBeEmpty.Value = false;
+        AppSettings.CommitValidationAutoWrap.Value = false;
+        using FormCommit form = new(new GitUICommands(_serviceContainer, CreateRepositoryWithTwoUnstagedChanges()));
+        form.Show();
+        try
+        {
+            await WaitForCountsAsync(form.FindControl<FileStatusList>("Unstaged")!, 2, form.FindControl<FileStatusList>("Staged")!, 0);
+            EditNetSpell message = form.GetTestAccessor().Message;
+            EditNetSpellTestSupport.Accessor editor = message.GetSpellTestAccessor();
+            message.Text = "Sample\nBody";
+            AssertPainted(6);
+            editor.TextBox.Text = "Samples\nBody";
+            AssertPainted(7);
+            editor.TextBox.Text = "Samples\nOK";
+            Dispatcher.UIThread.RunJobs();
+            editor.ForegroundRanges.Should().OnlyContain(range => range.Range.End <= message.Text.Length);
+            editor.ForegroundRanges.Should().Contain(range => range.Range.Start == 4 && range.Range.End == 7);
+
+            void AssertPainted(int subjectLength)
+            {
+                Dispatcher.UIThread.RunJobs();
+                using Avalonia.Media.Imaging.WriteableBitmap frame = form.CaptureRenderedFrame()
+                    ?? throw new AssertionException("The Commit dialog should render.");
+                editor.ForegroundRanges.Should().Contain(range => range.Range.Start == 4 && range.Range.End == subjectLength);
+                editor.ForegroundRanges.Should().Contain(range => range.Range.Start == subjectLength + 4 && range.Range.End == subjectLength + 5);
+                editor.RenderedForegroundRangeCount.Should().BeGreaterThanOrEqualTo(4);
+            }
+        }
+        finally
+        {
+            form.Close();
+            await form.WaitForClosePersistenceAsync();
+        }
+    }
+
+    [AvaloniaTest]
     public void FormCommit_should_apply_commit_font_auto_wrap_and_second_line_indentation()
     {
         WinFormsShims.Font commitFont = AppSettings.CommitFont;
@@ -1874,7 +1970,10 @@ public sealed class FormCommitTests
             await WaitUntilAsync(() => commit.IsEnabled);
             commit.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
 
-            await WaitUntilAsync(() => module.GetCurrentCheckout() != initialCommit);
+            using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(15));
+            await ThreadHelper.JoinPendingOperationsAsync(deadline.Token);
+            deadline.Token.ThrowIfCancellationRequested();
+            module.GetCurrentCheckout().Should().NotBe(initialCommit);
             dialogs.Count.Should().Be(1);
             dialogs.Failure.Should().BeNull();
             module.GitExecutable.GetOutput("diff-tree --no-commit-id --name-only -r -z HEAD")
@@ -3066,6 +3165,77 @@ public sealed class FormCommitTests
             list.SelectedGitItem.Should().BeSameAs(item.Item);
             form.MouseDown(point, Avalonia.Input.MouseButton.Left, modifiers);
             form.MouseUp(point, Avalonia.Input.MouseButton.Left, modifiers);
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Desktop_route_should_reset_soft_and_keep_the_index()
+    {
+        GitModule module = CreateRepositoryWithStagedAndUnstagedChanges();
+        string previous = module.RevParse("HEAD").ToString();
+        module.GitExecutable.RunCommand("commit --quiet -m second").Should().BeTrue();
+        AppSettings.DontConfirmAmend.Value = true;
+        FormCommit form = new(new GitUICommands(_serviceContainer, module));
+        try
+        {
+            form.Show();
+            FileStatusList staged = form.FindControl<FileStatusList>("Staged")!;
+            FileStatusList unstaged = form.FindControl<FileStatusList>("Unstaged")!;
+            await WaitForCountsAsync(unstaged, 1, staged, 0);
+            form.GetTestAccessor().ResetSoft.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(Button.ClickEvent));
+            await WaitForCountsAsync(unstaged, 1, staged, 1);
+            module.RevParse("HEAD").ToString().Should().Be(previous);
+            staged.GitItemStatuses.Single().Name.Should().Be("tracked.txt");
+        }
+        finally
+        {
+            form.Close();
+            await form.WaitForClosePersistenceAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task Desktop_route_should_generate_the_staged_submodule_log_and_open_the_commit_guide()
+    {
+        using DesktopRouteTests.RecordingShell shell = new();
+        GitModule module = CreateCleanRepository();
+        string path = Path.Join(_workingDirectory, "component");
+        Directory.CreateDirectory(path);
+        GitModule child = new(_serviceContainer.GetRequiredService<IGitExecutorProvider>(), path);
+        child.GitExecutable.RunCommand("init --quiet").Should().BeTrue();
+        child.SetSetting("user.name", "Submodule Author");
+        child.SetSetting("user.email", "author@example.invalid");
+        child.GitExecutable.RunCommand("commit --allow-empty --quiet -m base").Should().BeTrue();
+        File.WriteAllText(Path.Join(_workingDirectory, ".gitmodules"), "[submodule \"component\"]\n\tpath = component\n\turl = ./component\n");
+        module.GitExecutable.RunCommand("add -- .gitmodules component").Should().BeTrue();
+        module.GitExecutable.RunCommand("commit --quiet -m component").Should().BeTrue();
+        child.GitExecutable.RunCommand("commit --allow-empty --quiet -m update-component").Should().BeTrue();
+        module.GitExecutable.RunCommand("add -- component").Should().BeTrue();
+
+        FormCommit form = new(new GitUICommands(_serviceContainer, module));
+        try
+        {
+            form.Show();
+            await WaitForCountsAsync(form.FindControl<FileStatusList>("Unstaged")!, 0, form.FindControl<FileStatusList>("Staged")!, 1);
+            DropDownButton history = form.FindControl<DropDownButton>("commitMessageToolStripMenuItem")!;
+            MenuFlyout flyout = (MenuFlyout)history.Flyout!;
+            flyout.ShowAt(history);
+            Dispatcher.UIThread.RunJobs();
+            flyout.Items.OfType<MenuItem>().Single(item => item.Name == "generateListOfChangesInSubmodulesChangesToolStripMenuItem")
+                .RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
+            flyout.Hide();
+            form.GetTestAccessor().Message.Text.Should().Contain("Submodule component updated").And.Contain("update-component");
+
+            form.PopulateCommitTemplates();
+            MenuFlyout templates = (MenuFlyout)form.FindControl<DropDownButton>("commitTemplatesToolStripMenuItem")!.Flyout!;
+            MenuItem conventional = templates.Items.OfType<MenuItem>().Last(item => item.Items.OfType<MenuItem>().Any());
+            conventional.Items.OfType<MenuItem>().Last().RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
+            shell.Targets.Should().ContainSingle().Which.Should().Be("https://www.conventionalcommits.org");
+        }
+        finally
+        {
+            form.Close();
+            await form.WaitForClosePersistenceAsync();
         }
     }
 

@@ -21,6 +21,7 @@ using GitCommands.UserRepositoryHistory;
 using GitExtensions.Extensibility.Git;
 using GitExtensions.Extensibility.Translations;
 using GitExtensions.ParityCapture;
+using GitExtensions.Platform.Host;
 using GitExtUtils;
 using GitExtUtils.GitUI.Theming;
 using GitUI;
@@ -39,6 +40,21 @@ namespace GitExtensionsTests;
 [TestFixture]
 public sealed class DashboardTests
 {
+    [AvaloniaTest]
+    public void UserRepositoriesList_should_use_the_original_dashboard_colors_before_attachment()
+    {
+        UserRepositoriesList list = new();
+        list.BranchNameColor.Should().Be(Color.FromRgb(100, 127, 210));
+        list.HoverColor.Should().Be(Color.FromRgb(219, 235, 248));
+        list.HeaderBackColor.Should().Be(Color.FromRgb(172, 208, 239));
+        list.MainBackColor.Should().Be(AvaloniaThemeResources.ToMediaColor(
+            AvaloniaThemeResources.ResolveSystemColor(ThemeModule.Settings, System.Drawing.KnownColor.Window)));
+        list.FavouriteColor.Should().Be(Colors.DarkGoldenrod);
+        list.HeaderColor.Should().Be(Colors.DimGray);
+        list.ForeColor.Should().Be(Color.FromRgb(30, 30, 30));
+        list.SearchBackColor.Should().Be(Color.FromRgb(248, 248, 255));
+    }
+
     [AvaloniaTest]
     [Category("P8.6i.126")]
     [TestCase("flpnlStart", "_createRepository")]
@@ -297,7 +313,7 @@ public sealed class DashboardTests
             Dispatcher.UIThread.RunJobs();
             window.UpdateLayout();
             ((Avalonia.Media.SolidColorBrush)caption.Foreground!).Color.Should().Be(Avalonia.Media.Color.Parse("#003399"));
-            ((Avalonia.Media.SolidColorBrush)task.Foreground!).Color.Should().Be(Avalonia.Media.Color.Parse("#0066CC"));
+            ((Avalonia.Media.SolidColorBrush)task.Foreground!).Color.Should().Be(Avalonia.Media.Color.Parse("#426B9F"));
             ((Avalonia.Media.SolidColorBrush)divider.Background!).Color.Should().Be(Avalonia.Media.Color.Parse("#2D2D2D"));
             task.Parent.Should().BeSameAs(header, "theme changes must repaint the existing group, not clear repository selection");
         }
@@ -1481,6 +1497,48 @@ public sealed class DashboardTests
 
     [AvaloniaTest]
     [Category("P4.5")]
+    public void Recent_repositories_should_show_the_task_link_without_hover()
+    {
+        Repository recent = new(@"C:\repos\recent");
+        RepositoryHistorySnapshot snapshot = new(
+            [new RepositoryHistoryEntry(recent, "recent", "main", IsFavourite: false, IsAnchored: false)],
+            []);
+        UserRepositoriesList list = new();
+        Initialize(list, CreateController(snapshot), CreateHistory(snapshot));
+        list.ShowRecentRepositories(reloadData: false);
+        Window window = new() { Width = 700, Height = 500, Content = list };
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            Button task = list.GetVisualDescendants().OfType<Button>()
+                .Single(button => button.Classes.Contains("dashboard-group-action"));
+            task.IsEffectivelyVisible.Should().BeTrue();
+            task.Bounds.Width.Should().BeGreaterThan(0);
+            Grid header = (Grid)task.Parent!;
+            window.MouseMove(header.TranslatePoint(new Point(20, 10), window)!.Value);
+            window.MouseMove(new Point(window.Bounds.Width - 1, window.Bounds.Height - 1));
+            Dispatcher.UIThread.RunJobs();
+            task.IsEffectivelyVisible.Should().BeTrue();
+
+            Point point = task.TranslatePoint(new Point(task.Bounds.Width / 2, task.Bounds.Height / 2), window)!.Value;
+            window.MouseDown(point, MouseButton.Left);
+            window.MouseUp(point, MouseButton.Left);
+            Dispatcher.UIThread.RunJobs();
+            ContextMenu menu = list.FindControl<ContextMenu>("contextMenuStripCategory")!;
+            menu.IsOpen.Should().BeTrue();
+            list.FindControl<MenuItem>("tsmiCategoryClear")!.IsVisible.Should().BeTrue();
+            list.FindControl<MenuItem>("tsmiCategoryDelete")!.IsVisible.Should().BeFalse();
+            menu.Close();
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [Category("P4.5")]
     public void Category_header_action_should_remain_enabled_and_hover_color_should_be_applied()
     {
         Repository favourite = new(@"C:\repos\favourite") { Category = "Team" };
@@ -1840,7 +1898,9 @@ public sealed class DashboardTests
 
     [AvaloniaTest]
     [Category("P4.5")]
-    public void Selecting_a_valid_dashboard_repository_should_raise_the_module_transition()
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Selecting_a_valid_dashboard_repository_should_raise_the_module_transition(bool drop)
     {
         string repositoryPath = FindRepositoryRoot();
         Repository repository = new(repositoryPath);
@@ -1867,11 +1927,22 @@ public sealed class DashboardTests
             .OfType<UserRepositoriesList.RepositoryListItem>()
             .Single();
 
-        list.listView1.RaiseEvent(new KeyEventArgs
+        if (drop)
         {
-            RoutedEvent = InputElement.KeyDownEvent,
-            Key = Key.Enter,
-        });
+            using DataTransfer data = new();
+            IStorageFolder folder = Substitute.For<IStorageFolder>();
+            folder.Path.Returns(new Uri(repositoryPath));
+            data.Add(DataTransferItem.CreateFile(folder));
+            list.RaiseEvent(new DragEventArgs(DragDrop.DropEvent, data, list, default, KeyModifiers.None));
+        }
+        else
+        {
+            list.listView1.RaiseEvent(new KeyEventArgs
+            {
+                RoutedEvent = InputElement.KeyDownEvent,
+                Key = Key.Enter,
+            });
+        }
 
         transition.Should().NotBeNull();
         Path.TrimEndingDirectorySeparator(transition!.GitModule.WorkingDir)
@@ -2320,6 +2391,82 @@ public sealed class DashboardTests
     }
 
     [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase(false, false)]
+    [TestCase(true, false)]
+    [TestCase(false, true)]
+    public async Task Repository_menu_should_apply_actions_to_the_selected_history(bool favourite, bool clear)
+    {
+        using AppSettingsTestScope settings = new();
+        using CommonTestUtils.GitModuleTestHelper repository = new(nameof(DashboardTests));
+        Repository selected = new(repository.Module.WorkingDir);
+        RepositoryHistoryEntry entry = new(selected, "selected", "main", favourite, IsAnchored: false);
+        RepositoryHistorySnapshot snapshot = favourite ? new([], [entry]) : new([entry], []);
+        UserRepositoriesList list = new();
+        Initialize(list, CreateController(snapshot), CreateHistory(snapshot));
+        list.ShowRecentRepositories(reloadData: false);
+        Window window = new() { Width = 700, Height = 500, Content = list };
+        WinFormsShims.IOsShell shell = Substitute.For<WinFormsShims.IOsShell>();
+        shell.TryLaunch(Arg.Any<string>(), WinFormsShims.OsShellLaunchKind.OpenDirectory).Returns(true);
+        WinFormsShims.IMessageBoxHost host = Substitute.For<WinFormsShims.IMessageBoxHost>();
+        host.Show(Arg.Any<WinFormsShims.IWin32Window>(), Arg.Any<string>(), Arg.Any<string>(), WinFormsShims.MessageBoxButtons.YesNo,
+            WinFormsShims.MessageBoxIcon.Question, WinFormsShims.MessageBoxDefaultButton.Button2).Returns(WinFormsShims.DialogResult.Yes);
+        FieldInfo shellField = typeof(WinFormsShims.ShimHost).GetField("_osShell", BindingFlags.Static | BindingFlags.NonPublic)!;
+        FieldInfo hostField = typeof(WinFormsShims.ShimHost).GetField("_messageBoxHost", BindingFlags.Static | BindingFlags.NonPublic)!;
+        object? previousShell = shellField.GetValue(null);
+        object? previousHost = hostField.GetValue(null);
+        ILocalRepositoryManager history = LocalRepositoryHistory.Manager;
+        try
+        {
+            await history.SaveRecentHistoryAsync([selected]);
+            await history.SaveFavouriteHistoryAsync([selected]);
+            WinFormsShims.ShimHost.OsShell = shell;
+            WinFormsShims.ShimHost.MessageBoxHost = host;
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            if (clear)
+            {
+                Button task = list.GetVisualDescendants().OfType<Button>().Single(button => button.Classes.Contains("dashboard-group-action"));
+                task.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+                list.FindControl<MenuItem>("tsmiCategoryClear")!.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                host.ReceivedCalls().Should().ContainSingle();
+            }
+            else
+            {
+                OpenMenu();
+                list.FindControl<MenuItem>("tsmiOpenFolder")!.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+                shell.Received(1).TryLaunch(selected.Path, WinFormsShims.OsShellLaunchKind.OpenDirectory);
+                list.contextMenuStripRepository.Close();
+                Dispatcher.UIThread.RunJobs();
+                OpenMenu();
+                list.FindControl<MenuItem>("tsmiRemoveFromList")!.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent));
+            }
+
+            (await history.LoadRecentHistoryAsync()).Any(item => item.Path == selected.Path).Should().Be(favourite);
+            (await history.LoadFavouriteHistoryAsync()).Any(item => item.Path == selected.Path).Should().Be(!favourite);
+        }
+        finally
+        {
+            shellField.SetValue(null, previousShell);
+            hostField.SetValue(null, previousHost);
+            list.contextMenuStripRepository.Close();
+            list.FindControl<ContextMenu>("contextMenuStripCategory")!.Close();
+            window.Close();
+        }
+
+        void OpenMenu()
+        {
+            ListBoxItem tile = list.GetVisualDescendants().OfType<ListBoxItem>()
+                .Single(item => item.Content is UserRepositoriesList.RepositoryListItem);
+            Point point = tile.TranslatePoint(new Point(20, 10), window)!.Value;
+            window.MouseDown(point, MouseButton.Right);
+            window.MouseUp(point, MouseButton.Right);
+            Dispatcher.UIThread.RunJobs();
+            list.contextMenuStripRepository.IsOpen.Should().BeTrue();
+        }
+    }
+
+    [AvaloniaTest]
     [Category("P4.5")]
     public void Repository_drop_should_accept_exactly_one_existing_directory()
     {
@@ -2348,6 +2495,13 @@ public sealed class DashboardTests
             };
             list.RaiseEvent(enter);
             enter.DragEffects.Should().Be(expected);
+            if (expected == DragDropEffects.None)
+            {
+                int opened = 0;
+                list.GitModuleChanged += (_, _) => opened++;
+                list.RaiseEvent(new DragEventArgs(DragDrop.DropEvent, data, list, default, KeyModifiers.None));
+                opened.Should().Be(0);
+            }
         }
     }
 
@@ -2359,6 +2513,18 @@ public sealed class DashboardTests
         DashboardTheme.Light.StartBackColor.Should().Be(System.Drawing.Color.FromArgb(219, 235, 248));
         DashboardTheme.Light.ContributeBackColor.Should().Be(System.Drawing.Color.FromArgb(230, 241, 250));
         DashboardTheme.Light.SearchBackColor.Should().Be(System.Drawing.Color.FromArgb(248, 248, 255));
+    }
+
+    [AvaloniaTest]
+    public void Dashboard_palette_should_accept_only_defined_roles_and_keep_the_selected_palette()
+    {
+        DashboardTheme light = DashboardTheme.Light;
+        AvaloniaThemeResources.DashboardPaletteBrush(light, "LinkForeground").Color.Should().Be(
+            AvaloniaThemeResources.ToMediaColor(light.PrimaryText));
+        AvaloniaThemeResources.DashboardPaletteBrush(light, "LinkHoverForeground").Color.Should().Be(
+            AvaloniaThemeResources.ToMediaColor(light.AccentedText));
+        Action unknown = () => AvaloniaThemeResources.DashboardPaletteBrush(light, "Unknown");
+        unknown.Should().Throw<ArgumentOutOfRangeException>();
     }
 
     [AvaloniaTest]
@@ -2429,6 +2595,7 @@ public sealed class DashboardTests
             Color start = ((ISolidColorBrush)dashboard.FindControl<Border>("flpnlStart")!.Background!).Color;
             start.Should().Be(expectedControl);
             UserRepositoriesList repositories = dashboard.FindControl<UserRepositoriesList>("userRepositoriesList")!;
+            ((ISolidColorBrush)dashboard.Background!).Color.Should().Be(repositories.MainBackColor);
             (System.Drawing.KnownColor Name, System.Drawing.Color Palette, Color Applied)[] colors =
             [
                 (System.Drawing.KnownColor.Control, dark.SearchBackColor, repositories.SearchBackColor),
@@ -2577,6 +2744,29 @@ public sealed class DashboardTests
         IRepositoryHistoryUIService history = Substitute.For<IRepositoryHistoryUIService>();
         RepositoryHistoryTestHelper.SetSnapshot(history, snapshot);
         return history;
+    }
+
+    // parity-scaffolding: Exercise the real group and tile templates in both the state and theme runs.
+    internal static void PopulatePreview(Control control)
+    {
+        UserRepositoriesList? list = control is Dashboard dashboard ? dashboard.userRepositoriesList : control as UserRepositoriesList;
+        if (list is null)
+        {
+            return;
+        }
+
+        Repository repository = new(@"C:\repos\recent");
+        RepositoryHistorySnapshot snapshot = new(
+            [new RepositoryHistoryEntry(repository, "recent", "main", IsFavourite: false, IsAnchored: false)], []);
+        Initialize(list, CreateController(snapshot), CreateHistory(snapshot));
+        if (control is Dashboard owner)
+        {
+            owner.RefreshContent();
+        }
+        else
+        {
+            list.ShowRecentRepositories(reloadData: false);
+        }
     }
 
     private static Dashboard CreateDashboard()

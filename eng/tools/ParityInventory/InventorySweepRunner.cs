@@ -155,6 +155,7 @@ internal static class InventorySweepRunner
             .SelectMany(report => report.DependentFindings)
             .ToArray();
         manifest.ValidateAllApplied(appliedManifestEntries);
+        manifest.ValidateMappingReviews(mappingResults);
         InventorySweepResult result = new()
         {
             SchemaVersion = InventorySweepResult.CurrentSchemaVersion,
@@ -199,6 +200,11 @@ internal static class InventorySweepRunner
         if (!File.Exists(mapping.Source))
         {
             return ("unsupported", "Original source file is missing.");
+        }
+
+        if (linkedExact && NormalizePath(mapping.Source).StartsWith("src/app/GitUI.Avalonia/Compat/", StringComparison.Ordinal))
+        {
+            return ("portOnly", "This adapter has no WinForms original. Its physical source is the evidence target.");
         }
 
         if (linkedExact)

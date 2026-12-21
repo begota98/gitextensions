@@ -431,6 +431,25 @@ public sealed class CloneAndInitTests
     }
 
     [AvaloniaTest]
+    public void FormClone_should_use_the_info_contrast_and_control_text_roles_at_runtime()
+    {
+        using DialogThemeProbe palette = new();
+        using FormClone form = new(CreateCommands().Commands, url: null, openedFromProtocolHandler: false, gitModuleChanged: null);
+        form.Show();
+        TextBlock info = form.FindControl<TextBlock>("Info")!;
+        TextBox directory = form.FindControl<TextBox>("_NO_TRANSLATE_NewDirectory")!;
+        form.FindControl<ComboBox>("_NO_TRANSLATE_To")!.Text = _workingDirectory;
+        directory.Text = "new";
+        palette.Check(() => info.Foreground, "GitExtensionsKnownColorControlTextBrush");
+        directory.Text = "";
+        palette.Check(() => info.Foreground, "GitExtensionsInfoErrorForegroundBrush");
+        string occupied = Directory.CreateDirectory(Path.Combine(_workingDirectory, "occupied")).FullName;
+        File.WriteAllText(Path.Combine(occupied, "file"), "contents");
+        directory.Text = "occupied";
+        palette.Check(() => info.Foreground, "GitExtensionsInfoErrorForegroundBrush");
+    }
+
+    [AvaloniaTest]
     public void FormClone_should_construct_with_the_default_branch_items()
     {
         FormClone form = new(CreateCommands().Commands, url: null, openedFromProtocolHandler: false, gitModuleChanged: null);
@@ -458,12 +477,19 @@ public sealed class CloneAndInitTests
 
             TextBlock info = form.FindControl<TextBlock>("Info")!;
             info.Bounds.Height.Should().BeGreaterThanOrEqualTo(info.FontSize * 2);
+            info.Parent.Should().BeOfType<Border>().Which.BorderThickness.Should().Be(new Avalonia.Thickness(1));
             form.MinHeight.Should().Be(form.MaxHeight);
             form.CanResize.Should().BeTrue();
             foreach (string name in new[] { "Ok", "LoadSSHKey", "FromBrowse", "ToBrowse" })
             {
                 Button button = form.FindControl<Button>(name)!;
                 button.Measure(Avalonia.Size.Infinity);
+                button.GetVisualDescendants().OfType<Border>().Should().ContainSingle(border => border.Name == "PART_NativeButtonChrome");
+                if (name is "FromBrowse" or "ToBrowse")
+                {
+                    button.HorizontalContentAlignment.Should().Be(Avalonia.Layout.HorizontalAlignment.Stretch);
+                }
+
                 button.Bounds.Height.Should().BeGreaterThanOrEqualTo(button.DesiredSize.Height - button.Margin.Top - button.Margin.Bottom);
                 button.Bounds.Width.Should().BeGreaterThanOrEqualTo(button.DesiredSize.Width - button.Margin.Left - button.Margin.Right);
             }
@@ -613,6 +639,30 @@ public sealed class CloneAndInitTests
         finally
         {
             clipboardField.SetValue(null, previousClipboard);
+        }
+    }
+
+    [AvaloniaTest]
+    public void FormClone_should_use_an_existing_non_repository_folder_as_the_destination()
+    {
+        string folder = Directory.CreateDirectory(Path.Join(_workingDirectory, "clone destination")).FullName;
+        using FormClone form = new(CreateCommands().Commands, url: folder, openedFromProtocolHandler: false, gitModuleChanged: null);
+        form.Show();
+        Dispatcher.UIThread.RunJobs();
+
+        form.FindControl<ComboBox>("_NO_TRANSLATE_To")!.Text.Should().Be(folder);
+        form.GetCloneTestAccessor().Source.Text.Should().NotBe(folder);
+        Button loadKey = form.FindControl<Button>("LoadSSHKey")!;
+        if (!OperatingSystem.IsWindows())
+        {
+            loadKey.IsVisible.Should().BeFalse();
+
+            // Even a stale click from a visible button must stop before the picker on a system without Plink.
+            loadKey.IsVisible = true;
+            loadKey.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Dispatcher.UIThread.RunJobs();
+            form.IsEnabled.Should().BeTrue();
+            form.FindControl<ComboBox>("_NO_TRANSLATE_To")!.Text.Should().Be(folder);
         }
     }
 

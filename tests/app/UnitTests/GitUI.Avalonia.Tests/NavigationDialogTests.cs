@@ -35,6 +35,50 @@ namespace GitExtensionsTests;
 public sealed class NavigationDialogTests
 {
     [AvaloniaTest]
+    public void CommitPickerSmallControl_should_restore_invalid_input_and_skip_validation_on_close()
+    {
+        (IGitUICommands commands, IGitModule module) = CreateCommands();
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(commands);
+        ObjectId original = ObjectId.Parse("1111111111111111111111111111111111111111");
+        module.RevParse("topic").Returns(original);
+        GitUI.UserControls.CommitPickerSmallControl picker = new() { UICommandsSource = source };
+        Window host = new() { Width = 400, Height = 90, Content = picker };
+        int changed = 0;
+        picker.SelectedObjectIdChanged += (_, _) => changed++;
+        try
+        {
+            host.Show();
+            TextBox edit = picker.FindControl<TextBox>("textBoxCommitHash")!;
+            Button pick = picker.FindControl<Button>("buttonPickCommit")!;
+            edit.Focus();
+            edit.Text = "  topic  ";
+            pick.Focus();
+            picker.SelectedObjectId.Should().Be(original);
+            changed.Should().Be(1);
+            edit.Focus();
+            edit.Text = "invalid";
+            pick.Focus();
+            _messageBoxes.Messages.Should().ContainSingle().Which.Should().Contain("not valid");
+            picker.SelectedObjectId.Should().Be(original);
+            edit.Text.Should().Be(original.ToShortString());
+            changed.Should().Be(1);
+            edit.Focus();
+            edit.Text = "discarded";
+            host.Close();
+            module.DidNotReceive().RevParse("discarded");
+            _messageBoxes.Messages.Should().ContainSingle();
+        }
+        finally
+        {
+            if (host.IsVisible)
+            {
+                host.Close();
+            }
+        }
+    }
+
+    [AvaloniaTest]
     [Category("P8.6i.126")]
     public void CommitPickerSmallControl_should_auto_size_empty_and_populated_commit_count_labels()
     {
@@ -174,6 +218,8 @@ public sealed class NavigationDialogTests
 
         goToCommit.FindControl<TextBox>("textboxCommitExpression").Should().NotBeNull();
         goToCommit.FindControl<ComboBox>("comboBoxTags").Should().NotBeNull();
+        goToCommit.FindControl<ComboBox>("comboBoxTags")!.Classes.Should().Contain("gitextensions-native-editable-list");
+        goToCommit.FindControl<ComboBox>("comboBoxBranches")!.Classes.Should().Contain("gitextensions-native-editable-list");
         checkoutRevision.FindControl<GitUI.UserControls.CommitPickerSmallControl>("commitPickerSmallControl1").Should().NotBeNull();
         checkoutRevision.FindControl<CheckBox>("Force").Should().NotBeNull();
         searchControl.FindControl<TextBox>("txtSearchBox").Should().NotBeNull();
@@ -239,6 +285,102 @@ public sealed class NavigationDialogTests
         {
             form.Close();
         }
+    }
+
+    [AvaloniaTest]
+    public void FormDonate_should_open_the_original_uri_only_on_a_completed_badge_click()
+    {
+        using FormDonate form = new();
+        AssertDonationClick(form, "pbxDonate");
+    }
+
+    [AvaloniaTest]
+    public void FormAbout_should_open_the_original_links_and_require_a_completed_donation_click()
+    {
+        UserEnvironmentInformation.Initialise("9999999999999999999999999999999999abcdef", isDirty: true);
+        using FormAbout form = new();
+        AssertDonationClick(form, "pictureDonate");
+        form.ClickControl(form.FindControl<HyperlinkButton>("_NO_TRANSLATE_labelProductName")!);
+        _shell.Target.Should().Be("https://github.com/gitextensions/gitextensions");
+        form.ClickControl(form.FindControl<HyperlinkButton>("linkLabelIcons")!);
+        _shell.Target.Should().Be("http://p.yusukekamiyamane.com/");
+    }
+
+    private void AssertDonationClick(GitExtensionsForm form, string name)
+    {
+        form.Show();
+        Dispatcher.UIThread.RunJobs();
+        Border badge = form.FindControl<Border>(name)!;
+        Point center = badge.TranslatePoint(new Rect(badge.Bounds.Size).Center, form)!.Value;
+        form.MouseDown(center, MouseButton.Left);
+        _shell.Target.Should().BeNull();
+        form.MouseMove(new Point(2, 2), RawInputModifiers.LeftMouseButton);
+        form.MouseUp(new Point(2, 2), MouseButton.Left);
+        _shell.Target.Should().BeNull();
+
+        Point edge = badge.TranslatePoint(new Point(2, 2), form)!.Value;
+        form.MouseDown(edge, MouseButton.Left);
+        _shell.Target.Should().BeNull();
+        form.MouseUp(edge, MouseButton.Left);
+        _shell.Target.Should().Be(FormDonate.DonationUrl);
+        _shell.Kind.Should().Be(WinFormsShims.OsShellLaunchKind.OpenUri);
+    }
+
+    [AvaloniaTest]
+    public void FormGoToCommit_should_trim_expressions_and_discard_a_canceled_draft()
+    {
+        (IGitUICommands commands, IGitModule module) = CreateCommands();
+        const string missing = "missing-revision";
+        const string valid = "HEAD~1";
+        ObjectId target = ObjectId.Parse("3333333333333333333333333333333333333333");
+        module.RevParse(missing).Returns(default(ObjectId));
+        module.RevParse(valid).Returns(target);
+        using (FormGoToCommit canceled = new(commands))
+        {
+            canceled.Show();
+            Dispatcher.UIThread.RunJobs();
+            TextBox edit = canceled.FindControl<TextBox>("textboxCommitExpression")!;
+            edit.Focus();
+            canceled.KeyTextInput($"  {missing}  ");
+            Dispatcher.UIThread.RunJobs();
+            canceled.ValidateAndGetSelectedObjectId().IsZero.Should().BeTrue();
+            module.Received().RevParse(missing);
+            canceled.PressKey(Key.Escape, PhysicalKey.Escape);
+            canceled.IsVisible.Should().BeFalse();
+            canceled.DialogResult.Should().NotBe(WinFormsShims.DialogResult.OK);
+        }
+
+        using FormGoToCommit reopened = new(commands);
+        reopened.Show();
+        Dispatcher.UIThread.RunJobs();
+        TextBox input = reopened.FindControl<TextBox>("textboxCommitExpression")!;
+        input.Text.Should().BeNullOrEmpty();
+        input.Focus();
+        reopened.KeyTextInput($"  {valid}  ");
+        Dispatcher.UIThread.RunJobs();
+        reopened.PressKey(Key.Enter, PhysicalKey.Enter);
+        reopened.IsVisible.Should().BeFalse();
+        reopened.DialogResult.Should().Be(WinFormsShims.DialogResult.OK);
+        reopened.ValidateAndGetSelectedObjectId().Should().Be(target);
+    }
+
+    [AvaloniaTest]
+    public void FormChangeLog_should_scroll_the_packaged_text_and_reject_typed_edits()
+    {
+        using FormChangeLog form = new();
+        form.Show();
+        Dispatcher.UIThread.RunJobs();
+        TextBox log = form.FindControl<TextBox>("ChangeLog")!;
+        log.Focus();
+        ScrollViewer viewer = log.GetVisualDescendants().OfType<ScrollViewer>().Single();
+        form.PressKey(Key.End, PhysicalKey.End, RawInputModifiers.Control);
+        form.UpdateLayout();
+        viewer.Offset.Y.Should().BeGreaterThan(0);
+        form.KeyTextInput("discard");
+        log.Text.Should().Be(GitUI.Properties.Resources.ChangeLog);
+        form.PressKey(Key.Home, PhysicalKey.Home, RawInputModifiers.Control);
+        form.UpdateLayout();
+        viewer.Offset.Y.Should().Be(0);
     }
 
     [AvaloniaTest]
@@ -394,6 +536,23 @@ public sealed class NavigationDialogTests
     }
 
     [AvaloniaTest]
+    public void SearchWindow_should_round_the_list_to_complete_rows_at_high_DPI()
+    {
+        using SearchWindow<string> window = new(_ => []);
+        window.Show();
+        window.SetRenderScaling(1.5);
+        Dispatcher.UIThread.RunJobs();
+        SearchControl<string> search = window.GetLogicalDescendants().OfType<SearchControl<string>>().Single();
+        Invoke(search, "SearchForCandidates", (object)new[] { "src/App.cs" });
+        Dispatcher.UIThread.RunJobs();
+
+        ListBox results = search.FindControl<ListBox>("listBoxSearchResult")!;
+        Control item = results.ContainerFromIndex(0)!;
+        results.Bounds.Height.Should().BeInRange(item.Bounds.Height - 1, item.Bounds.Height + 3);
+        window.Bounds.Height.Should().BeLessThan(75);
+    }
+
+    [AvaloniaTest]
     public void SearchWindow_should_match_the_reference_one_result_geometry()
     {
         SearchWindow<string> window = new(_ => []);
@@ -413,6 +572,26 @@ public sealed class NavigationDialogTests
         {
             window.Close();
         }
+    }
+
+    [AvaloniaTest]
+    public async Task SearchWindow_should_return_only_the_confirmed_keyboard_selection([Values] bool confirm)
+    {
+        using JoinableTaskContextTestScope context = new();
+        using SearchWindow<string> window = new(query => [$"{query}/One.cs", $"{query}/Two.cs"]);
+        window.Show();
+        Dispatcher.UIThread.RunJobs();
+        SearchControl<string> search = window.GetLogicalDescendants().OfType<SearchControl<string>>().Single();
+        search.FindControl<TextBox>("txtSearchBox")!.IsFocused.Should().BeTrue();
+        window.KeyTextInput("src");
+        Dispatcher.UIThread.RunJobs();
+        await search.PendingSearch.WaitAsync(TimeSpan.FromSeconds(8));
+        window.SelectedItem.Should().Be("src/One.cs");
+        window.PressKey(Key.Down, PhysicalKey.ArrowDown);
+        window.SelectedItem.Should().Be("src/Two.cs");
+        window.PressKey(confirm ? Key.Enter : Key.Escape, confirm ? PhysicalKey.Enter : PhysicalKey.Escape);
+        window.IsVisible.Should().BeFalse();
+        window.SelectedItem.Should().Be(confirm ? "src/Two.cs" : null);
     }
 
     [AvaloniaTest]
@@ -626,7 +805,41 @@ public sealed class NavigationDialogTests
             AvaloniaThemeSettings.ApplyAppSettings();
             using GitUI.LeftPanel.RepoObjectsTree tree = new();
             SearchControl<string> search = tree.GetLogicalDescendants().OfType<SearchControl<string>>().Single();
+            using InitializedTestForm host = new() { Content = tree };
+            host.Show();
+            search.TryFindResource("GitExtensionsTransparentBrush", search.ActualThemeVariant, out object? transparent).Should().BeTrue();
+            search.Background.Should().BeSameAs(transparent);
             search.SearchBoxBorderDefaultColor.ToArgb().Should().Be(expected.ToArgb(), "the native branch search uses the theme's invariant color adaptation");
+        }
+    }
+
+    [AvaloniaTest]
+    public void SearchControl_should_resolve_system_colors_before_attachment_and_track_the_host_resource()
+    {
+        using SearchControl<string> search = new(_ => [], _ => { })
+        {
+            SearchBoxBorderDefaultColor = System.Drawing.SystemColors.Control,
+            SearchBoxBorderFocusedColor = System.Drawing.SystemColors.Control,
+            SearchBoxBorderHoveredColor = System.Drawing.SystemColors.Control,
+            SearchBoxBorderStyle = WinFormsShims.BorderStyle.FixedSingle,
+        };
+        Border border = (Border)search.FindControl<TextBox>("txtSearchBox")!.Parent!;
+        border.BorderBrush.Should().BeOfType<Avalonia.Media.SolidColorBrush>().Which.Color.Should().Be(
+            AvaloniaThemeResources.ToMediaColor(AvaloniaThemeResources.ResolveSystemColor(GitUI.Theming.ThemeModule.Settings, System.Drawing.KnownColor.Control)));
+
+        const string Key = AvaloniaThemeResources.KnownColorPrefix + "ControlBrush";
+        Window host = new() { Content = search };
+        host.Resources[Key] = Avalonia.Media.Brushes.Red;
+        try
+        {
+            host.Show();
+            border.BorderBrush.Should().BeSameAs(Avalonia.Media.Brushes.Red);
+            host.Resources[Key] = Avalonia.Media.Brushes.Blue;
+            border.BorderBrush.Should().BeSameAs(Avalonia.Media.Brushes.Blue);
+        }
+        finally
+        {
+            host.Close();
         }
     }
 

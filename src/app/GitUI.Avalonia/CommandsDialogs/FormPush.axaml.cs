@@ -5,6 +5,7 @@ using Avalonia.Controls;
 using Avalonia.Controls.Templates;
 using Avalonia.Input;
 using Avalonia.Interactivity;
+using Avalonia.Markup.Xaml.MarkupExtensions;
 using Avalonia.VisualTree;
 using GitCommands;
 using GitCommands.Config;
@@ -16,7 +17,6 @@ using GitExtensions.Extensibility;
 using GitExtensions.Extensibility.Git;
 using GitExtensions.Extensibility.Plugins;
 using GitExtensions.Extensibility.Translations;
-using GitExtensions.Platform;
 using GitExtensions.Platform.Ssh;
 using GitUI.Compat;
 using GitUI.HelperDialogs;
@@ -970,7 +970,7 @@ public sealed partial class FormPush : GitModuleForm
 
     private void EnableLoadSshButton()
     {
-        LoadSSHKey.IsVisible = AppPlatform.IsWindows
+        LoadSSHKey.IsVisible = PuttyTools.Available
             && !string.IsNullOrWhiteSpace(_selectedRemote?.PuttySshKey);
     }
 
@@ -1337,7 +1337,7 @@ public sealed partial class FormPush : GitModuleForm
         {
             Border separator = new()
             {
-                BorderBrush = LocalColumn.BorderBrush,
+                [!Border.BorderBrushProperty] = new DynamicResourceExtension("GitExtensionsKnownColorControlDarkBrush"),
                 BorderThickness = new Thickness(column == 0 ? 1 : 0, 0, 1, 0),
                 IsHitTestVisible = false,
             };
@@ -1347,7 +1347,7 @@ public sealed partial class FormPush : GitModuleForm
 
         return new Border
         {
-            BorderBrush = LocalColumn.BorderBrush,
+            [!Border.BorderBrushProperty] = new DynamicResourceExtension("GitExtensionsKnownColorControlDarkBrush"),
             BorderThickness = new Thickness(0, 0, 0, 1),
             Child = grid,
         };

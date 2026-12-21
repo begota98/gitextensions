@@ -5,6 +5,7 @@ using Avalonia.Controls;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.LogicalTree;
+using Avalonia.VisualTree;
 using GitCommands;
 using GitExtensions.Extensibility.Git;
 using GitExtensions.Extensibility.Translations;
@@ -46,6 +47,13 @@ public class GitExtensionsFormBase : Window, ITranslate, WinFormsShims.IWin32Win
         {
             // Avalonia activates a focused CheckBox on Enter before the form can invoke its default button.
             if (e.Source is CheckBox && e.Key == Key.Enter && e.KeyModifiers == KeyModifiers.None && AcceptButton is { IsEnabled: true })
+            {
+                e.Handled = ProcessCmdKey(e.Key, e.KeyModifiers);
+            }
+
+            // Avalonia consumes Escape in an editable drop-down before the modal form sees it.
+            if (_isShownModally && e.Key == Key.Escape && e.KeyModifiers == KeyModifiers.None
+                && this.GetVisualDescendants().OfType<ComboBox>().Any(comboBox => comboBox is { IsEditable: true, IsDropDownOpen: true }))
             {
                 e.Handled = ProcessCmdKey(e.Key, e.KeyModifiers);
             }
@@ -135,7 +143,16 @@ public class GitExtensionsFormBase : Window, ITranslate, WinFormsShims.IWin32Win
         set
         {
             field = value;
-            value?.Focus();
+            FocusActiveControl();
+        }
+    }
+
+    private void FocusActiveControl()
+    {
+        // WinForms selects a child when ActiveControl is a non-focusable container.
+        if (ActiveControl is { } control && TopLevel.GetTopLevel(control) == this)
+        {
+            (control.Focusable ? control : Avalonia.Input.FocusManager.FindFirstFocusableElement(control))?.Focus();
         }
     }
 
@@ -146,19 +163,23 @@ public class GitExtensionsFormBase : Window, ITranslate, WinFormsShims.IWin32Win
     ///  window closes, pumping the UI with a nested dispatcher frame meanwhile.
     /// </summary>
     public WinFormsShims.DialogResult ShowDialog(WinFormsShims.IWin32Window? owner = null)
+        => ShowDialogWithResult(owner, () => DialogResult, WinFormsShims.DialogResult.Cancel);
+
+    /// <summary>Returns the form's own result when the modal owner is still open.</summary>
+    protected TResult ShowDialogWithResult<TResult>(WinFormsShims.IWin32Window? owner, Func<TResult> readResult, TResult canceled)
         => ModalDialog.Show(owner, async ownerWindow =>
         {
             _isShownModally = true;
             try
             {
                 await ModalDialog.ShowAsync<object>(this, ownerWindow);
-                return DialogResult;
+                return readResult();
             }
             finally
             {
                 _isShownModally = false;
             }
-        }, WinFormsShims.DialogResult.Cancel, dialog: this);
+        }, canceled, dialog: this);
 
     protected override void OnOpened(EventArgs e)
     {
@@ -181,14 +202,48 @@ public class GitExtensionsFormBase : Window, ITranslate, WinFormsShims.IWin32Win
             if (!HasClosed)
             {
                 // A control assigned before Show cannot receive Avalonia focus until it is attached.
-                ActiveControl?.Focus();
+                FocusActiveControl();
+
+                // WinForms chooses the first tab stop on entry even when no ActiveControl was assigned.
+                if (ActiveControl is null && !IsKeyboardFocusWithin && Content is InputElement client)
+                {
+                    IInputElement? first = client is { Focusable: true, IsEffectivelyEnabled: true } && KeyboardNavigation.GetIsTabStop(client)
+                        ? client
+                        : Avalonia.Input.FocusManager.FindFirstFocusableElement(client);
+
+                    // The Designer orders each container separately. A footer button at index zero
+                    // must not precede the first edit inside an earlier panel.
+                    if (first is Menu or MenuItem || (first is InputElement initial && initial.IsSet(InputElement.TabIndexProperty)))
+                    {
+                        first = InputAccessibility.FindFirstTabStop(client) ?? first;
+                    }
+
+                    first?.Focus(first is TextBox ? NavigationMethod.Tab : NavigationMethod.Unspecified);
+                }
+
                 OnShown(e);
+
+                // WinForms selects the initial text even when Load or Shown focused the edit programmatically.
+                if (!HasClosed && FocusManager?.GetFocusedElement() is TextBox { AcceptsReturn: false, IsReadOnly: false } edit
+                    && edit.SelectionStart == edit.SelectionEnd && edit.CaretIndex == 0)
+                {
+                    edit.SelectAll();
+                }
             }
         }
     }
 
     // Avalonia supplies OnClosed and the ported forms retain the original OnFormClosed hook.
-    protected override void OnClosed(EventArgs e) => OnFormClosed(e);
+    protected override void OnClosed(EventArgs e)
+    {
+        // WinForms reports Cancel when a modal window closes without an explicit result.
+        if (_isShownModally && DialogResult == WinFormsShims.DialogResult.None)
+        {
+            SetDialogResultOnClose(WinFormsShims.DialogResult.Cancel);
+        }
+
+        OnFormClosed(e);
+    }
 
     // Avalonia clears PlatformImpl before invoking the derived close hooks.
     protected bool HasClosed => PlatformImpl is null;

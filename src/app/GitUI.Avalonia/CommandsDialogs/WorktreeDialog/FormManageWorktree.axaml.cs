@@ -31,6 +31,9 @@ public partial class FormManageWorktree : GitExtensionsDialog
     {
         InitializeComponent();
         WireControls();
+
+        // Worktrees.Select() takes effect when the native list is attached.
+        ActiveControl = Worktrees;
         AcceptButton = buttonOpenSelectedWorktree;
         InitializeComplete();
     }
@@ -43,6 +46,8 @@ public partial class FormManageWorktree : GitExtensionsDialog
 
     private void WireControls()
     {
+        // The Avalonia row list and its column headers are separate controls.
+        Compat.WinFormsControls.DataGridView.TrackCurrentColumn(Worktrees, Path);
         WinFormsShims.Font font = AppSettings.MonospaceFont;
         Worktrees.ItemTemplate = new FuncDataTemplate<GitWorktree>(
             (worktree, _) => CreateWorktreeRow(worktree, font),
@@ -97,6 +102,7 @@ public partial class FormManageWorktree : GitExtensionsDialog
         sha1.FontWeight = font.Bold ? FontWeight.Bold : FontWeight.Normal;
         sha1.TextWrapping = TextWrapping.Wrap;
         row.Children.Add(sha1);
+        ListGridLines.AddColumnDividers(row);
         return row;
 
         static TextBlock CreateCell(string text, int column, TextDecorationCollection? textDecorations)

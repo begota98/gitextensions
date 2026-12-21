@@ -836,7 +836,8 @@ public partial class FileStatusList : GitModuleControl
             SelectFirstVisibleItem();
         }
 
-        if (!GetTarget().Focus())
+        // A selected tab can already own its content logically before its presenter joins the visual tree.
+        if (!GetTarget().Focus() && (TopLevel.GetTopLevel(this) is not null || this.FindLogicalAncestorOfType<TabItem>() is not null))
         {
             // Framework constraint: a newly selected tab lays out its native presenter after the focus request.
             Dispatcher.UIThread.Post(() => GetTarget().Focus(), DispatcherPriority.Loaded);

@@ -17,7 +17,7 @@ host_home=$3
 app=${GITEXTENSIONS_FLATPAK_APP_ID:-com.github.gitextensions.GitExtensions.Avalonia.P83Smoke}
 mkdir -p "$evidence"
 : > "$evidence/results.txt"
-fixture=$(mktemp -d "$host_home/.local/share/ge-credential-smoke.XXXXXXXX")
+fixture=$(mktemp -d "${GITEXTENSIONS_WSL_MIRROR_PARENT:-$host_home/.local/share}/ge-credential-smoke.XXXXXXXX")
 helper_dir=$(mktemp -d /tmp/ge-credential-host-path.XXXXXXXX)
 portal_dir=$(mktemp -d /tmp/ge-credential-portal.XXXXXXXX)
 weston_pid=
@@ -42,8 +42,9 @@ git -C "$fixture/seed" -c user.name=Fixture -c user.email=fixture@example.invali
 git clone -q --bare "$fixture/seed" "$fixture/repos/private.git"
 git -C "$fixture/seed" rev-parse HEAD >"$evidence/expected-head.txt"
 git config --file "$fixture/host.gitconfig" credential.helper ge-smoke-host
+git config --file "$fixture/miss.gitconfig" credential.helper '!cat >/dev/null'
 touch "$fixture/empty.gitconfig"
-(cd "$fixture" && sha256sum host.gitconfig empty.gitconfig >"$evidence/config-before.sha256")
+(cd "$fixture" && sha256sum host.gitconfig empty.gitconfig miss.gitconfig >"$evidence/config-before.sha256")
 
 cat >"$helper_dir/git-credential-ge-smoke-host" <<'EOF'
 #!/bin/bash
@@ -161,9 +162,80 @@ clone_with_prompt()
     accept fixture-user
     password_prompt=$(wait_for_prompt "$username_prompt")
     accept "$GITEXTENSIONS_AUTH_FIXTURE_TOKEN"
+    if [[ $2 == host && $3 != miss ]]; then
+        wait_for_prompt "$password_prompt" >/dev/null
+        # No has initial focus. Only an explicit move to Yes authorizes a write.
+        if [[ $4 == *-decline ]]; then xdotool key Return; else xdotool key shift+Tab Return; fi
+    fi
     wait "$cloning"
     cloning=
 }
+
+# Only a stdio connection to the packaged server can reach this disposable repository.
+ssh-keygen -q -t ed25519 -N '' -f "$fixture/host_key"
+ssh-keygen -q -t ed25519 -N fixturepass -f "$fixture/identity"
+printf 'restrict,command="/app/bin/git-upload-pack %s/repos/private.git" %s\n' "$fixture" "$(cat "$fixture/identity.pub")" >"$HOME/fixture_authorized_keys"
+cat >"$fixture/sshd_config" <<EOF
+HostKey $fixture/host_key
+# Stay under the private HOME so sshd can verify the directory permissions.
+AuthorizedKeysFile $HOME/fixture_authorized_keys
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+AuthenticationMethods publickey
+DisableForwarding yes
+PermitTTY no
+EOF
+cat >"$fixture/ssh_config" <<EOF
+Host fixture.invalid
+    ProxyCommand /app/sbin/sshd -i -e -f $fixture/sshd_config
+    IdentityAgent none
+    IdentitiesOnly yes
+    IdentityFile $fixture/identity
+    UserKnownHostsFile $fixture/known_hosts
+    GlobalKnownHostsFile /dev/null
+    StrictHostKeyChecking ask
+    NumberOfPasswordPrompts 1
+EOF
+
+ssh_fetch()
+{
+    local step=$1
+    timeout -k 3 40 flatpak run --user --command=/app/bin/git --env=GIT_CONFIG_NOSYSTEM=1 \
+        --env="GIT_CONFIG_GLOBAL=$fixture/empty.gitconfig" --env=GITEXTENSIONS_HOST_GIT_SELECTED=0 \
+        --env=SSH_ASKPASS=ssh-askpass --env="GIT_SSH_COMMAND=/app/bin/ssh -F $fixture/ssh_config" \
+        "$app" -C "$fixture/ssh" fetch fixture.invalid:private.git HEAD >"$evidence/ssh-$step.log" 2>&1
+}
+
+git init -q "$fixture/ssh"
+ssh_fetch reject &
+cloning=$!
+question=$(wait_for_prompt)
+xdotool key Tab Return
+status=0
+wait "$cloning" || status=$?
+cloning=
+[[ $status == 128 && ! -s "$fixture/known_hosts" ]]
+grep -F 'Host key verification failed' "$evidence/ssh-reject.log" >/dev/null
+ssh_fetch accept &
+cloning=$!
+question=$(wait_for_prompt "$question")
+xdotool key Return
+password=$(wait_for_prompt "$question")
+accept fixturepass
+wait "$cloning"
+cloning=
+git -C "$fixture/ssh" rev-parse FETCH_HEAD | cmp "$evidence/expected-head.txt"
+[[ -s "$fixture/known_hosts" ]]
+ssh_fetch cancel &
+cloning=$!
+wait_for_prompt "$password" >/dev/null
+xdotool key Escape
+status=0
+wait "$cloning" || status=$?
+cloning=
+[[ $status == 128 ]]
+grep -F 'Permission denied' "$evidence/ssh-cancel.log" >/dev/null
+printf 'bundled ssh host-reject=passed trust=passed encrypted-key=passed known-host-cancel=passed\n' | tee -a "$evidence/results.txt"
 
 portal_requests()
 {
@@ -197,11 +269,18 @@ for mode in bundled host; do
     clone_repo "$mode" host host "$mode-helper"
     [[ $(portal_requests) == "$opened" ]]
 
-    # No host helper: the built-in storage takes the prompted credentials and answers next time.
+    # A refusal leaves the next clone needing both credentials and fresh consent.
+    clone_with_prompt "$mode" host empty "$mode-decline"
     clone_with_prompt "$mode" host empty "$mode-fallback"
     [[ -s "$store_file" ]]
     if grep -qF -- "$GITEXTENSIONS_AUTH_FIXTURE_TOKEN" "$store_file"; then exit 1; fi
     clone_repo "$mode" host empty "$mode-fallback-stored"
+
+    # A configured helper miss must still prompt despite the valid sandbox credential.
+    opened=$(portal_requests)
+    clone_with_prompt "$mode" host miss "$mode-configured-miss"
+    [[ $(portal_requests) == "$opened" ]]
+    printf '%s consent-declined=passed consent-granted=passed configured-miss=passed\n' "$mode" | tee -a "$evidence/results.txt"
 
     # Forget erases only the built-in storage: the next built-in clone prompts again.
     forget

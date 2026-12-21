@@ -251,6 +251,9 @@ public sealed class DeleteUnusedBranchesPluginTests
             Button delete = form.FindControl<Button>("Delete")!;
             Button cancel = form.FindControl<Button>("Cancel")!;
             await WaitForRowsAsync(list, 2);
+            NumericUpDown age = form.FindControl<NumericUpDown>("olderThanDays")!;
+            age.IsKeyboardFocusWithin.Should().BeFalse();
+            age.GetVisualDescendants().OfType<TextBox>().Single().SelectedText.Should().BeNullOrEmpty();
             foreach (string name in new[]
             {
                 "useRegexFilter", "useRegexCaseInsensitive", "regexDoesNotMatch",
@@ -424,6 +427,8 @@ public sealed class DeleteUnusedBranchesPluginTests
                 Dispatcher.UIThread.RunJobs();
                 form.UpdateLayout();
                 Border header = form.FindControl<Border>(name)!;
+                header.TryFindResource("GitExtensionsTransparentBrush", header.ActualThemeVariant, out object? transparent).Should().BeTrue();
+                header.Background.Should().BeSameAs(transparent);
                 Point target = header.TranslatePoint(new Point(header.Bounds.Width / 2, header.Bounds.Height / 2), form)!.Value;
                 form.MouseDown(target, MouseButton.Left);
                 form.MouseUp(target, MouseButton.Left);

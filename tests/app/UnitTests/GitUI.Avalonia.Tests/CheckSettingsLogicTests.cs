@@ -72,6 +72,16 @@ public sealed class CheckSettingsLogicTests
     }
 
     [Test]
+    [Platform("Linux")]
+    public void SolveGitExtensionsDir_should_leave_the_install_setting_alone_outside_Windows()
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.SetInstallDir(_directory);
+        CheckSettingsLogic.SolveGitExtensionsDir().Should().BeTrue();
+        AppSettings.GetInstallDir().Should().Be(_directory);
+    }
+
+    [Test]
     [TestCase(true, true, false)]
     [TestCase(true, false, false)]
     [TestCase(false, true, false)]
@@ -99,7 +109,7 @@ public sealed class CheckSettingsLogicTests
             application + Path.DirectorySeparatorChar,
             GetInstallDirectory,
             path => persistedDirectory = path,
-            portableWindows);
+            canRegister: !portableWindows);
 
         valid.Should().Be(applicationExists);
         CheckSettingsLogic.IsExistingWinFormsInstallDirectory(registered).Should().Be(winFormsExists);
@@ -112,6 +122,24 @@ public sealed class CheckSettingsLogicTests
         {
             readRegistration = true;
             return registered;
+        }
+    }
+
+    [Test]
+    public void SolveLinuxToolsDir_should_keep_an_explicit_shell_directory_only_on_Windows()
+    {
+        string previousTools = AppSettings.LinuxToolsDir;
+        try
+        {
+            File.WriteAllText(Path.Combine(_directory, "sh.exe"), string.Empty);
+            AppSettings.LinuxToolsDir = Path.Join(_directory, "stale");
+
+            CheckSettingsLogic.SolveLinuxToolsDir(_directory).Should().BeTrue();
+            Path.TrimEndingDirectorySeparator(AppSettings.LinuxToolsDir).Should().Be(OperatingSystem.IsWindows() ? _directory : string.Empty);
+        }
+        finally
+        {
+            AppSettings.LinuxToolsDir = previousTools;
         }
     }
 

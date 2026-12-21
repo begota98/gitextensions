@@ -246,8 +246,8 @@ public class RecentRepoSplitterTests
         recentRepoList.Should().ContainSingle();
     }
 
-    [Platform(Include = "Win")]
     [Test]
+    [Platform(Include = "Win")]
     public void SplitRecentRepos_Should_not_shorten_but_handle_user_folder_as_caption()
     {
         PathUtil.IsInUserProfile(repoPathInUserFolder).Should().BeTrue();
@@ -271,8 +271,8 @@ public class RecentRepoSplitterTests
         recentRepoList.Should().ContainSingle();
     }
 
-    [Platform(Include = "Win")]
     [Test]
+    [Platform(Include = "Win")]
     public void SplitRecentRepos_Should_display_middle_dots_in_caption()
     {
         // Warning: Able to shorten only an existing folder path

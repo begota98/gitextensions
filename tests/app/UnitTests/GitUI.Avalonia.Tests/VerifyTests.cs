@@ -146,8 +146,12 @@ public sealed class VerifyTests
         {
             await WaitForWarningsAsync(warnings);
             warnings.ItemCount.Should().Be(2);
+            Border date = form.FindControl<Border>("columnDate")!;
+            Grid.GetColumn(((Grid)date.Parent!).Children.OfType<PathIcon>().Single()).Should().Be(1);
             ListBoxItem firstRow = warnings.ContainerFromIndex(0).Should().BeOfType<ListBoxItem>().Subject;
             CheckBox rowCheckBox = firstRow.GetVisualDescendants().OfType<CheckBox>().Single();
+            rowCheckBox.Classes.Should().Contain("gitextensions-grid-check");
+            ((Grid)rowCheckBox.Parent!).Children.OfType<Border>().Where(item => !item.IsHitTestVisible).Should().HaveCount(6);
             Click(rowCheckBox);
             accessor.SelectedCount.Should().Be(1);
             header.IsChecked.Should().BeNull();
@@ -646,6 +650,53 @@ public sealed class VerifyTests
         {
             form.Close();
             field.SetValue(null, previousHost);
+        }
+    }
+
+    [AvaloniaTest]
+    public void FormVerify_should_preserve_readable_metadata_when_a_commit_is_missing_and_read_annotated_tags()
+    {
+        GitModule module = CreateRepositoryWithUnreachableCommit();
+        ObjectId commit = module.RevParse("HEAD@{1}");
+        module.GitExecutable.RunCommand("tag -a sample -m annotation -m body").Should().BeTrue();
+        ObjectId tag = ObjectId.Parse(module.GitExecutable.GetOutput("rev-parse refs/tags/sample").Trim())!;
+        module.GitExecutable.RunCommand("tag -d sample").Should().BeTrue();
+        ObjectId missing = ObjectId.Random();
+        string output = $"unreachable commit {commit}\nunreachable commit {missing}\nunreachable tag {tag}\n";
+
+        IReadOnlyList<(string RawType, string ObjectId, string? Subject)> objects = FormVerifyTestSupport.Accessor.Parse(module, output);
+
+        objects.Should().Contain(item => item.ObjectId == commit.ToString() && item.Subject == "lost change");
+        objects.Should().Contain(item => item.ObjectId == tag.ToString() && item.Subject == "sample:annotation");
+    }
+
+    [AvaloniaTest]
+    public async Task FormVerify_should_copy_the_selected_commit_and_its_parent()
+    {
+        GitModule module = CreateRepositoryWithUnreachableCommit();
+        using FormVerify form = new(new GitUICommands(_serviceContainer, module));
+        using IDisposable clipboard = DialogTestSupport.UseNativeClipboard(form);
+        FormVerifyTestSupport.Accessor accessor = form.GetTestAccessor();
+        ListBox warnings = accessor.Warnings;
+        form.Show();
+        try
+        {
+            await WaitForWarningsAsync(warnings);
+            warnings.SelectedIndex = accessor.RawTypes.ToList().FindIndex(type => type.EndsWith("commit", StringComparison.Ordinal));
+            warnings.SelectedIndex.Should().BeGreaterThanOrEqualTo(0);
+            await CopyAsync("copyHashToolStripMenuItem", module.RevParse("HEAD@{1}"));
+            await CopyAsync("copyParentHashToolStripMenuItem", module.RevParse("HEAD"));
+        }
+        finally
+        {
+            form.Close();
+        }
+
+        async Task CopyAsync(string name, ObjectId expected)
+        {
+            MenuItem command = warnings.ContextMenu!.Items.OfType<MenuItem>().Single(item => item.Name == name);
+            command.RaiseEvent(new Avalonia.Interactivity.RoutedEventArgs(MenuItem.ClickEvent));
+            (await form.Clipboard!.TryGetTextAsync()).Should().Be(expected.ToString());
         }
     }
 

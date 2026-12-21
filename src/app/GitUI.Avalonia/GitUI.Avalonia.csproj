@@ -51,6 +51,10 @@
   <ItemGroup>
     <!-- Framework-free GitUI sources compiled unchanged (update
          eng/avalonia/portmap.json when this list changes). -->
+    <PackageReference Include="AppInsights.WindowsDesktop" />
+    <None Include="..\GitUI\ApplicationInsights.config" Link="ApplicationInsights.config" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" />
+    <Compile Include="..\GitUI\Infrastructure\Telemetry\AppEnvironmentTelemetryInitializer.cs" Link="Infrastructure\Telemetry\AppEnvironmentTelemetryInitializer.cs" />
+    <Compile Include="..\GitUI\Infrastructure\Telemetry\AppInfoTelemetryInitializer.cs" Link="Infrastructure\Telemetry\AppInfoTelemetryInitializer.cs" />
     <Compile Include="..\GitExtUtils\Validates.cs" Link="Validates.cs" />
     <Compile Include="..\GitUI\Avatars\CustomAvatarProvider.UriTemplateData.cs" Link="Avatars\CustomAvatarProvider.UriTemplateData.cs" />
     <Compile Include="..\GitUI\Avatars\HexString.cs" Link="Avatars\HexString.cs" />
@@ -64,6 +68,7 @@
     <Compile Include="..\GitUI\AutoCompletion\IAutoCompleteProvider.cs" Link="AutoCompletion\IAutoCompleteProvider.cs" />
     <Compile Include="..\GitUI\CommandsDialogs\FormClone.RemoteActionResult.cs" Link="CommandsDialogs\FormClone.RemoteActionResult.cs" />
     <Compile Include="..\GitUI\CommandsDialogs\FormFileHistoryController.cs" Link="CommandsDialogs\FormFileHistoryController.cs" />
+    <Compile Include="..\GitUI\CommandsDialogs\WorktreeListProvider.cs" Link="CommandsDialogs\WorktreeListProvider.cs" />
     <Compile Include="..\GitUI\CommandsDialogs\BrowseDialog\ReleaseVersion.cs" Link="CommandsDialogs\BrowseDialog\ReleaseVersion.cs" />
     <Compile Include="..\GitUI\CommandsDialogs\BrowseDialog\ReleaseType.cs" Link="CommandsDialogs\BrowseDialog\ReleaseType.cs" />
     <Compile Include="..\GitUI\CommandsDialogs\BrowseDialog\GitStatusMonitorState.cs" Link="CommandsDialogs\BrowseDialog\GitStatusMonitorState.cs" />
@@ -209,6 +214,7 @@
     <Content Include="..\GitUI\Themes\README.md" Link="Themes\README.md" CopyToOutputDirectory="PreserveNewest" />
     <!-- Images.resx's existing file-backed assets. Properties/Images.g.cs exposes the same
          property names as the WinForms resource designer and loads these packaged PNGs. -->
+    <AvaloniaResource Include="..\BugReporter\Resources\bug.png" Link="Resources\BugReporter\bug.png" />
     <AvaloniaResource Include="..\GitUI\Resources\Backgrounds\*.png" Link="Resources\Backgrounds\%(Filename)%(Extension)" />
     <AvaloniaResource Include="..\GitUI\Resources\Help\*.png" Link="Resources\Help\%(Filename)%(Extension)" />
     <AvaloniaResource Include="..\GitUI\Resources\Icons\*.png" Link="Resources\Icons\%(Filename)%(Extension)" />

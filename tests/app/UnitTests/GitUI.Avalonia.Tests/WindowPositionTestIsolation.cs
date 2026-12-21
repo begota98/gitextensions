@@ -61,6 +61,8 @@ public sealed class WindowPositionTestIsolation
             DistributedSettings settings = new(lowerPriority: null, _isolatedSettingsCache, SettingLevel.Unknown);
             accessor.ApplicationDataPath = new Lazy<string?>(() => _settingsDirectory);
             SetSettingsContainer(settings);
+            AppSettings.TelemetryEnabled.Value = false;
+            AppSettings.CheckForUpdates.Value = false;
             WindowPositionList.ConfigFilePathProvider = () => Path.Combine(_settingsDirectory, "WindowPositions.xml");
 
             AppSettings.SettingsFilePath.Should().Be(settingsPath);

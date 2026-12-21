@@ -204,6 +204,8 @@ public sealed class BlameAndLogTests
         cacheTab.Classes.Should().Contain("gitextensions-dialog-tab");
         form.LogItems.BorderThickness.Should().Be(default(Thickness));
         form.CommandCacheItems.BorderThickness.Should().Be(default(Thickness));
+        form.LogItems.Classes.Should().Contain("gitextensions-native-list-box-selection");
+        form.CommandCacheItems.Classes.Should().Contain("gitextensions-native-list-box-selection");
         form.LogItems.Focusable.Should().BeTrue();
         form.CommandCacheItems.Focusable.Should().BeTrue();
         form.LogItems.FontSize.Should().Be(12);
@@ -499,8 +501,8 @@ public sealed class BlameAndLogTests
     public async Task Command_log_input_should_copy_export_clear_and_reopen_with_its_original_default()
     {
         using AppSettingsTestScope settings = new();
-        using GitModuleTestHelper repository = new("command log interaction");
-        string path = Path.Combine(repository.TemporaryPath, "commands.txt");
+        // Initializing a repository can log a background config read between the two commands under test.
+        string path = Path.Combine(Path.GetTempPath(), $"commands-{Guid.NewGuid():N}.txt");
         IStorageFile file = Substitute.For<IStorageFile>();
         file.Path.Returns(new Uri(path));
         IStorageProvider storage = Substitute.For<IStorageProvider>();
@@ -522,6 +524,10 @@ public sealed class BlameAndLogTests
             GitModule.GitCommandCache.Add("rev-parse HEAD", "cached revision", string.Empty);
             owner.ClickControl(open);
             FormGitCommandLog form = owner.OwnedWindows.OfType<FormGitCommandLog>().Single();
+            owner.Activate();
+            owner.ClickControl(open);
+            owner.OwnedWindows.OfType<FormGitCommandLog>().Should().ContainSingle().Which.Should().BeSameAs(form);
+            form.IsActive.Should().BeTrue();
             using IDisposable clipboard = DialogTestSupport.UseNativeClipboard(form);
             using CancellationTokenSource timeout = new(TimeSpan.FromSeconds(12));
             TabItem log = (TabItem)form.TabControl.Items[0]!;
@@ -589,6 +595,7 @@ public sealed class BlameAndLogTests
             owner.Close();
             CommandLog.Clear();
             GitModule.GitCommandCache.Clear();
+            File.Delete(path);
         }
     }
 

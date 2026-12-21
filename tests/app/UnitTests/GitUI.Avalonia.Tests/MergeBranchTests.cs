@@ -28,6 +28,7 @@ using GitUI.SpellChecker;
 using GitUIPluginInterfaces;
 using Microsoft.VisualStudio.Threading;
 using NSubstitute;
+using WinFormsShims = GitExtensions.Shims.WinForms;
 
 namespace GitExtensionsTests;
 
@@ -366,6 +367,30 @@ public sealed class MergeBranchTests
     }
 
     [AvaloniaTest]
+    public void FormMergeBranch_should_open_the_strategy_reference()
+    {
+        (IGitUICommands commands, _) = CreateCommands("main", "feature");
+        using FormMergeBranch form = new(commands, "feature");
+        form.advanced.IsChecked = true;
+        form.NonDefaultMergeStrategy.IsChecked = true;
+        form.strategyHelp.IsVisible.Should().BeTrue();
+        WinFormsShims.IOsShell previous = WinFormsShims.ShimHost.OsShell;
+        WinFormsShims.IOsShell shell = Substitute.For<WinFormsShims.IOsShell>();
+        string url = GitUI.UserManual.UserManual.UrlFor("branches", "advanced-merge-options");
+        shell.TryLaunch(url, WinFormsShims.OsShellLaunchKind.OpenUri).Returns(true);
+        WinFormsShims.ShimHost.OsShell = shell;
+        try
+        {
+            form.strategyHelp.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            shell.Received(1).TryLaunch(url, WinFormsShims.OsShellLaunchKind.OpenUri);
+        }
+        finally
+        {
+            WinFormsShims.ShimHost.OsShell = previous;
+        }
+    }
+
+    [AvaloniaTest]
     public void FormMergeBranch_should_apply_advanced_option_dependencies()
     {
         (IGitUICommands commands, _) = CreateCommands("main", "feature");
@@ -411,6 +436,8 @@ public sealed class MergeBranchTests
     {
         IReadOnlyList<IGitRef> refs = [CreateRef("one"), CreateRef("two"), CreateRef("three")];
         using FormSelectMultipleBranches form = new(refs);
+        form.AcceptButton.Should().BeNull();
+        form.FindControl<Button>("okButton")!.IsDefault.Should().BeFalse();
         try
         {
             form.Show();
@@ -418,6 +445,7 @@ public sealed class MergeBranchTests
             form.UpdateLayout();
 
             ListBox branches = form.FindControl<ListBox>("Branches")!;
+            branches.ContainerFromIndex(0)!.Bounds.Height.Should().Be(18);
             ClickRow(2);
             ClickRow(0);
             form.GetSelectedBranches().Should().Equal([refs[0], refs[2]],

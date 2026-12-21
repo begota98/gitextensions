@@ -7,6 +7,14 @@ internal static class Program
     {
         try
         {
+            if (args is ["placement", "--output", string output])
+            {
+                IReadOnlyList<PlatformPlacement> rows = PlatformPlacement.Inspect();
+                File.WriteAllText(output, InventoryJson.Serialize(rows));
+                Console.WriteLine($"Reported {rows.Count} platform sites. Placement does not affect findings or credit.");
+                return 0;
+            }
+
             if (args.FirstOrDefault()?.Equals("ledger", StringComparison.OrdinalIgnoreCase) == true)
             {
                 ParityLedger ledger = LedgerRunner.Run(LedgerOptions.Parse(args));
@@ -26,6 +34,18 @@ internal static class Program
                     + $"{sweep.Summary.AdaptedCommentCount} adapted comments plus "
                     + $"{sweep.Summary.AcceptedFrameworkDeviationCount} accepted framework deviations at "
                     + $"{Path.GetFullPath(sweep.OutputFile)}.");
+                return 0;
+            }
+
+            if (args.FirstOrDefault()?.Equals("compose", StringComparison.OrdinalIgnoreCase) == true)
+            {
+                CompositionOptions composition = CompositionOptions.Parse(args);
+                CompositionResult result = CompositionRunner.Run(composition.Repository, composition.Ledger, composition.Inventory,
+                    composition.Families, composition.PlatformReceipt, composition.Report, composition.Apply,
+                    composition.ViewReceipt, composition.NativeReview);
+                int credits = result.Components.Sum(component => component.Credits.Count);
+                Console.WriteLine($"Checked {result.Components.Count} ledger rows against the supplied evidence. "
+                    + $"{credits} credits {(composition.Apply ? "written" : "available")}.");
                 return 0;
             }
 

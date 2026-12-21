@@ -3,6 +3,7 @@ using System.Globalization;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Input;
+using Avalonia.Markup.Xaml.MarkupExtensions;
 using Avalonia.Media;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
@@ -92,6 +93,7 @@ public partial class SearchControl<T> : SearchControl, IDisposable where T : cla
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
         base.OnAttachedToVisualTree(e);
+        ApplySearchBoxBorderColor();
 
         // Avalonia cannot focus an unattached control; preserve the original Select() at the attachment boundary.
         Dispatcher.UIThread.Post(
@@ -231,7 +233,22 @@ public partial class SearchControl<T> : SearchControl, IDisposable where T : cla
         double itemHeight = Math.Max(15 * renderScale, Math.Floor(lineHeight * renderScale)) / renderScale;
         double listHeight = Math.Min(800 / renderScale, itemHeight * (SearchResultList.ItemCount + 1))
             + (2 / renderScale);
+
+        // The native FixedSingle ListBox rounds the client area down to complete rows.
+        // Its requested Font.Height and the item font's text metrics can differ at high DPI.
+        // The system ListBox reports 15, 20 and 25 physical pixels for Segoe UI 9 at 96, 120 and 144 DPI.
+        double defaultRowPixels = renderScale switch
+        {
+            1.25 => 20,
+            1.5 => 25,
+            _ => 15 * renderScale,
+        };
+        double measuredRowPixels = WinFormsTextMeasurer.MeasureTextRenderer(SearchResultList, "0", renderScale).Height * renderScale;
+        double rowPixels = Math.Max(defaultRowPixels, Math.Max(itemHeight * renderScale, Math.Round(measuredRowPixels)));
+        double requestedPixels = Math.Min(800, Math.Max(Math.Ceiling(16 * renderScale), WinFormsGraphicsTextMeasurer.GetFontHeight(SearchResultList, renderScale)) * (SearchResultList.ItemCount + 1));
+        double rows = Math.Max(1, Math.Floor((requestedPixels - 2) / rowPixels));
         SearchResultList.Width = width;
+        SearchResultList.MaxHeight = ((rows * rowPixels) + 2) / renderScale;
         SearchResultList.Height = listHeight;
 
         _onSizeChanged(new AvaloniaSize(width, listHeight + Math.Max(22, SearchTextBox.Bounds.Height)));
@@ -374,6 +391,14 @@ public partial class SearchControl<T> : SearchControl, IDisposable where T : cla
 
         // System.Drawing.Color preserves the native system-role identity. Resolve it at
         // the presentation boundary so Linux and macOS do not paint ambient Windows defaults.
+        // A dynamic resource has no host before attachment. Use the current theme until the border can subscribe.
+        if (this.IsAttachedToVisualTree() && color.IsSystemColor && AvaloniaThemeResources.MappedSystemColors.Contains(color.ToKnownColor()))
+        {
+            SearchTextBoxBorder[!Border.BorderBrushProperty] = new DynamicResourceExtension(
+                AvaloniaThemeResources.KnownColorPrefix + color.ToKnownColor() + "Brush");
+            return;
+        }
+
         SearchTextBoxBorder.BorderBrush = new SolidColorBrush(AvaloniaThemeResources.ToMediaColor(
             color.IsSystemColor
                 ? AvaloniaThemeResources.ResolveSystemColor(ThemeModule.Settings, color.ToKnownColor())

@@ -7,6 +7,7 @@ using Avalonia.Headless.NUnit;
 using Avalonia.Input;
 using Avalonia.Media;
 using Avalonia.Threading;
+using Avalonia.VisualTree;
 using GitCommands;
 using GitCommands.Git;
 using GitCommands.Git.Extensions;
@@ -103,6 +104,65 @@ public sealed class GitStatisticsPluginTests
 
         plugin.Id.Should().Be(new Guid("17D1507D-C00D-4A10-AB75-DECB2EA5FCBF"));
         PluginIconProvider.GetIcon(plugin).Should().NotBeNull();
+    }
+
+    [AvaloniaTest]
+    public async Task FormGitStatistics_should_include_the_checked_out_submodule_when_requested()
+    {
+        GitModule module = CreateRepository();
+        module.GitExecutable.RunCommand($"-c protocol.file.allow=always submodule add -q {_workingDirectory.Quote()} nested").Should().BeTrue();
+        module.GitExecutable.RunCommand("commit -qm nested").Should().BeTrue();
+        using FormGitStatistics form = new(
+            _serviceContainer.GetRequiredService<IGitExecutorProvider>(),
+            module,
+            "*.cs",
+            countSubmodules: true)
+        {
+            DirectoriesToIgnore = @"\Debug;\Release;\obj;\bin",
+        };
+
+        await form.GetTestAccessor().LoadStatisticsAsync().WaitAsync(TimeSpan.FromSeconds(20));
+
+        form.GetTestAccessor().LinesOfCodeText.Should().Contain("2");
+    }
+
+    [AvaloniaTest]
+    [TestCase(1.0)]
+    [TestCase(1.5)]
+    public void Statistics_charts_should_fit_the_shorter_side_of_each_panel(double scale)
+    {
+        using FormGitStatistics form = new(
+            _serviceContainer.GetRequiredService<IGitExecutorProvider>(), CreateRepository(), "*.cs", countSubmodules: false);
+        form.SetRenderScaling(scale);
+        form.Show();
+        try
+        {
+            TabControl tabs = form.FindControl<TabControl>("Tabs")!;
+            Dispatcher.UIThread.RunJobs();
+            form.FindControl<Grid>("splitContainer4")!.ColumnDefinitions[0].Width.Should().Be(new GridLength(286 * scale, GridUnitType.Star));
+            for (int index = 0; index < tabs.ItemCount; index++)
+            {
+                tabs.SelectedIndex = index;
+                foreach (int width in new[] { 800, 550 })
+                {
+                    form.Width = width;
+                    Dispatcher.UIThread.RunJobs();
+                    form.UpdateLayout();
+                    PieChartControl pie = tabs.GetVisualDescendants().OfType<PieChartControl>().Single(control => control.IsEffectivelyVisible);
+                    Border panel = (Border)pie.Parent!;
+                    double side = Math.Min(panel.Bounds.Width, panel.Bounds.Height - 1);
+                    side.Should().BePositive();
+                    pie.Bounds.Width.Should().BeApproximately(side, 1);
+                    pie.Bounds.Height.Should().BeApproximately(side, 1);
+                    pie.Bounds.Left.Should().Be(0);
+                    pie.Bounds.Top.Should().BeApproximately(1, 0.5);
+                }
+            }
+        }
+        finally
+        {
+            form.Close();
+        }
     }
 
     [AvaloniaTest]

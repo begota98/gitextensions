@@ -50,6 +50,8 @@ public partial class FormSubmodules : GitModuleForm
 
     private void WireControls()
     {
+        // The Avalonia row list and its column headers are separate controls.
+        Compat.WinFormsControls.DataGridView.TrackCurrentColumn(Submodules, nameDataGridViewTextBoxColumn);
         Pull.Icon = Properties.Images.Pull.AdaptLightness();
         Submodules.ItemTemplate = new FuncDataTemplate<IGitSubmoduleInfo>(
             (submodule, _) =>
@@ -60,6 +62,7 @@ public partial class FormSubmodules : GitModuleForm
                 Grid.SetColumn(status, 1);
                 row.Children.Add(name);
                 row.Children.Add(status);
+                ListGridLines.AddColumnDividers(row);
                 return row;
             },
             supportsRecycling: false);

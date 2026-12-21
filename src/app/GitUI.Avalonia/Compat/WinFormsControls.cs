@@ -1,4 +1,4 @@
-﻿using Avalonia;
+using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Primitives;
 using Avalonia.Interactivity;
@@ -132,6 +132,15 @@ public class DataGridView : ListBox
     public bool IsReadOnly { get; set; }
 
     protected override Type StyleKeyOverride => typeof(ListBox);
+
+    // Row-only lists have no current cell. Their first visible column owns the selection header.
+    internal static void TrackCurrentColumn(ListBox rows, Control header)
+    {
+        rows.SelectionChanged += (_, _) => UpdateHeader();
+        UpdateHeader();
+
+        void UpdateHeader() => header.Classes.Set("gitextensions-current-column", rows.SelectedIndex >= 0);
+    }
 
     public void AddColumns(params ColumnHeader[] columns)
     {
@@ -280,6 +289,9 @@ public class MenuStrip : Menu
     }
 
     protected override Type StyleKeyOverride => typeof(Menu);
+
+    internal void ActivateAccessKey(MenuItem item)
+        => ((MenuMnemonicInteractionHandler)InteractionHandler).ActivateAccessKey(item);
 }
 
 /// <summary>
@@ -747,6 +759,8 @@ public class ToolStripDropDownItem : MenuItem
     ///  Gets whether the generic popup sizer supplies this menu's layout.
     /// </summary>
     protected virtual bool UseDefaultDropDownLayout => true;
+
+    internal bool ShowCheckMargin { get; set; }
 
     protected override Type StyleKeyOverride => typeof(MenuItem);
 

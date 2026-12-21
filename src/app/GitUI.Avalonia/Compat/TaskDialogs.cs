@@ -22,7 +22,9 @@ public class TaskDialogButton
     public static TaskDialogButton No { get; } = new("No");
     public static TaskDialogButton Cancel { get; } = new("Cancel");
     public static TaskDialogButton Close { get; } = new("Close");
-    public static TaskDialogButton Help { get; } = new("Help");
+
+    // Help carries a page-specific Click handler. A shared instance would invoke every previous page.
+    public static TaskDialogButton Help => new("Help");
 
     public TaskDialogButton(string? text = null, string? descriptionText = null)
     {
@@ -132,6 +134,9 @@ public static class TaskDialog
             Window dialog = new()
             {
                 Title = page.Caption ?? string.Empty,
+
+                // The original system task dialog retains its own light palette under a dark app theme.
+                RequestedThemeVariant = Avalonia.Styling.ThemeVariant.Light,
                 Icon = Properties.Images.ApplicationIcon,
                 SizeToContent = Avalonia.Controls.SizeToContent.WidthAndHeight,
                 CanResize = false,
@@ -166,7 +171,7 @@ public static class TaskDialog
                 content.Children.Add(new SelectableTextBlock
                 {
                     Text = page.Heading,
-                    FontWeight = FontWeight.Bold,
+                    Classes = { "gitextensions-task-heading" },
                     FontSize = 16,
                     TextWrapping = TextWrapping.Wrap,
                 });
@@ -181,6 +186,11 @@ public static class TaskDialog
                 });
             }
 
+            // Command links precede standard buttons in the native task dialog's default-button order.
+            TaskDialogButton? defaultButton = page.DefaultButton
+                ?? page.Buttons.OfType<TaskDialogCommandLinkButton>().FirstOrDefault()
+                ?? page.Buttons.FirstOrDefault();
+
             // WinForms renders command links as a stack of wide buttons above the
             // regular button row.
             foreach (TaskDialogButton pageButton in page.Buttons.Where(button => button is TaskDialogCommandLinkButton))
@@ -191,6 +201,7 @@ public static class TaskDialog
                 content.Children.Add(commandLink);
             }
 
+            StackPanel footer = new() { Spacing = 8 };
             CheckBox? verification = null;
             if (page.Verification is not null)
             {
@@ -199,7 +210,6 @@ public static class TaskDialog
                     Content = AvaloniaTranslationUtils.ToAvaloniaMnemonics(page.Verification.Text ?? string.Empty),
                     IsChecked = page.Verification.Checked,
                 };
-                content.Children.Add(verification);
             }
 
             if (!string.IsNullOrEmpty(page.Footnote))
@@ -234,7 +244,7 @@ public static class TaskDialog
                         expander.Header = AvaloniaTranslationUtils.ToAvaloniaMnemonics(text);
                     }
                 };
-                content.Children.Add(expander);
+                footer.Children.Add(expander);
             }
 
             StackPanel buttonPanel = new()
@@ -244,27 +254,31 @@ public static class TaskDialog
                 Spacing = 8,
             };
 
-            bool isFirst = true;
             foreach (TaskDialogButton pageButton in page.Buttons.Where(button => button is not TaskDialogCommandLinkButton))
             {
                 Button button = CreateButton(pageButton, minWidth: 80, HorizontalAlignment.Right);
-                button.IsDefault = page.DefaultButton is null
-                    ? isFirst
-                    : ReferenceEquals(pageButton, page.DefaultButton);
 
                 // WinForms only enables Escape for a Cancel action or an explicitly cancelable page.
                 button.IsCancel = pageButton == TaskDialogButton.Cancel;
-                isFirst = false;
                 buttonPanel.Children.Add(button);
             }
 
-            if (buttonPanel.Children.Count > 0)
+            if (verification is not null)
             {
-                content.Children.Add(buttonPanel);
+                Grid row = new() { ColumnDefinitions = new ColumnDefinitions("*,Auto"), ColumnSpacing = 12 };
+                Grid.SetColumn(buttonPanel, 1);
+                row.Children.Add(verification);
+                row.Children.Add(buttonPanel);
+                footer.Children.Add(row);
+            }
+            else if (buttonPanel.Children.Count > 0)
+            {
+                footer.Children.Add(buttonPanel);
             }
 
             Grid root = new()
             {
+                Classes = { "gitextensions-task-content" },
                 Margin = new Avalonia.Thickness(20),
                 ColumnDefinitions = new ColumnDefinitions("Auto,*"),
             };
@@ -277,7 +291,22 @@ public static class TaskDialog
 
             Grid.SetColumn(content, 1);
             root.Children.Add(content);
-            dialog.Content = root;
+            DockPanel layout = new();
+            if (footer.Children.Count > 0)
+            {
+                Border actions = new()
+                {
+                    Classes = { "gitextensions-task-footer" },
+                    Child = footer,
+                    Padding = new Avalonia.Thickness(12, 8),
+                    BorderThickness = new Avalonia.Thickness(0, 1, 0, 0),
+                };
+                DockPanel.SetDock(actions, Dock.Bottom);
+                layout.Children.Add(actions);
+            }
+
+            layout.Children.Add(root);
+            dialog.Content = layout;
             configureWindow?.Invoke(dialog);
 
             await ModalDialog.ShowAsync<object>(dialog, ownerWindow);
@@ -294,6 +323,7 @@ public static class TaskDialog
                 Button button = new()
                 {
                     Content = CreateButtonContent(pageButton),
+                    IsDefault = ReferenceEquals(pageButton, defaultButton),
                     MinWidth = minWidth,
                     HorizontalAlignment = alignment,
                     HorizontalContentAlignment = HorizontalAlignment.Center,

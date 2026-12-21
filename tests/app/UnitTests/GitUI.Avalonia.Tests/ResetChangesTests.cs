@@ -30,6 +30,21 @@ public sealed class ResetChangesTests
     }
 
     [AvaloniaTest]
+    public void Reset_confirmation_should_limit_the_message_to_the_current_screen()
+    {
+        using FormResetChanges form = new(hasExistingFiles: true, hasNewFiles: false, confirmationMessage: "First\nSecond");
+
+        form.cbDeleteNewFilesAndDirectories.Classes.Should().Contain("gitextensions-native-disabled-caption");
+        form.txtMessage.Classes.Should().Contain("gitextensions-native-readonly-surface");
+        form.txtMessage.Text.Should().Be($"First{Environment.NewLine}Second");
+        if ((form.Screens.ScreenFromWindow(form) ?? form.Screens.Primary) is { } screen)
+        {
+            form.MaxWidth.Should().Be(screen.WorkingArea.Width / screen.Scaling * 3 / 4);
+            form.MaxHeight.Should().Be(screen.WorkingArea.Height / screen.Scaling * 3 / 4);
+        }
+    }
+
+    [AvaloniaTest]
     public void FormResetChanges_should_force_deleting_new_files_when_only_new_files_are_selected()
     {
         using FormResetChanges form = new(hasExistingFiles: false, hasNewFiles: true);
@@ -112,6 +127,24 @@ public sealed class ResetChangesTests
         RaiseClick(form.btnCancel);
 
         form.SelectedAction.Should().Be(FormResetChanges.ActionEnum.Cancel);
+    }
+
+    [AvaloniaTest]
+    [TestCase(false, FormResetChanges.ActionEnum.Reset)]
+    [TestCase(true, FormResetChanges.ActionEnum.ResetAndDelete)]
+    public void FormResetChanges_should_return_the_action_chosen_in_the_owned_dialog(bool deleteNewFiles, FormResetChanges.ActionEnum expected)
+    {
+        using OwnerForm owner = new();
+        owner.Show();
+        using IDisposable observe = Window.WindowOpenedEvent.AddClassHandler<FormResetChanges>((reset, _) =>
+            Dispatcher.UIThread.Post(() =>
+            {
+                reset.cbDeleteNewFilesAndDirectories.IsChecked = deleteNewFiles;
+                RaiseClick(reset.btnReset);
+            }));
+
+        FormResetChanges.ShowResetDialog(owner, hasExistingFiles: true, hasNewFiles: true).Should().Be(expected);
+        owner.IsVisible.Should().BeTrue();
     }
 
     [AvaloniaTest]

@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using System.Text;
 using Avalonia;
 using Avalonia.Automation;
@@ -52,6 +53,45 @@ public sealed class SettingsDialogTests
     public void SetUp()
     {
         GitUI.ThreadHelper.JoinableTaskContext = new JoinableTaskContext();
+    }
+
+    [AvaloniaTest]
+    [TestCase("plink.exe")]
+    [TestCase("TortoisePlink.exe")]
+    public void AutoFindPuttyPaths_should_find_all_three_tools_and_keep_an_existing_path(string client)
+    {
+        using GitModuleTestHelper repository = new("putty-tools");
+        string directory = repository.Module.WorkingDir;
+        string existing = Path.Join(directory, "custom.exe");
+        string plink = Path.Join(directory, client);
+        string pageant = Path.Join(directory, "pageant.exe");
+        File.WriteAllText(existing, string.Empty);
+        File.WriteAllText(plink, string.Empty);
+        SshSettingsPage page = new();
+        page.FindControl<TextBox>("PuttygenPath")!.Text = existing;
+
+        AutoFindPuttyPathsInDir(page, directory).Should().BeFalse();
+        File.WriteAllText(pageant, string.Empty);
+        AutoFindPuttyPathsInDir(page, directory).Should().BeTrue();
+
+        page.FindControl<TextBox>("PlinkPath")!.Text.Should().Be(plink);
+        page.FindControl<TextBox>("PuttygenPath")!.Text.Should().Be(existing);
+        page.FindControl<TextBox>("PageantPath")!.Text.Should().Be(pageant);
+    }
+
+    // parity-scaffolding: run directory discovery without relying on the Windows installer registry.
+    [UnsafeAccessor(UnsafeAccessorKind.Method)]
+    private static extern bool AutoFindPuttyPathsInDir(SshSettingsPage page, string directory);
+
+    [AvaloniaTest]
+    [Platform("Linux")]
+    public void AutoFindPuttyPaths_should_leave_the_paths_empty_without_a_Windows_installation()
+    {
+        SshSettingsPage page = new();
+        page.AutoFindPuttyPaths().Should().BeFalse();
+        page.FindControl<TextBox>("PlinkPath")!.Text.Should().BeNullOrEmpty();
+        page.FindControl<TextBox>("PuttygenPath")!.Text.Should().BeNullOrEmpty();
+        page.FindControl<TextBox>("PageantPath")!.Text.Should().BeNullOrEmpty();
     }
 
     [AvaloniaTest]
@@ -191,6 +231,7 @@ public sealed class SettingsDialogTests
             gitStatus.Bounds.Width.Should().Be(615);
             gitRepair.Bounds.Size.Should().Be(new Avalonia.Size(85, 30));
             checklist.FindControl<Button>("Rescan")!.Bounds.Size.Should().Be(new Avalonia.Size(150, 30));
+            checklist.FindControl<Button>("Rescan")!.GetVisualDescendants().OfType<Border>().Should().ContainSingle(border => border.Name == "PART_NativeButtonChrome");
         }
         finally
         {
@@ -963,6 +1004,23 @@ public sealed class SettingsDialogTests
         }
     }
 
+    [Test]
+    public void Common_settings_registry_lookup_should_be_limited_to_Windows()
+    {
+        typeof(CommonLogic).GetMethod(nameof(CommonLogic.GetRegistryValue))!
+            .GetCustomAttributes(typeof(System.Runtime.Versioning.SupportedOSPlatformAttribute), false)
+            .Cast<System.Runtime.Versioning.SupportedOSPlatformAttribute>().Single().PlatformName.Should().Be("windows");
+        if (OperatingSystem.IsWindows())
+        {
+            const string subkey = @"Control Panel\International";
+            const string key = "sShortDate";
+            using Microsoft.Win32.RegistryKey? locale = Microsoft.Win32.Registry.CurrentUser.OpenSubKey(subkey);
+            string expected = locale!.GetValue(key).Should().BeOfType<string>().Which;
+            CommonLogic.GetRegistryValue(Microsoft.Win32.Registry.CurrentUser, subkey, key).Should().Be(expected);
+            CommonLogic.GetRegistryValue(Microsoft.Win32.Registry.CurrentUser, subkey, Guid.NewGuid().ToString()).Should().BeEmpty();
+        }
+    }
+
     [AvaloniaTest]
     public void Common_settings_logic_should_register_the_original_file_picker_title()
     {
@@ -1132,6 +1190,67 @@ public sealed class SettingsDialogTests
         page.FindControl<RadioButton>("OpenSSH")!.IsChecked = true;
         page.FindControl<TextBox>("OtherSsh")!.IsEnabled.Should().BeFalse();
         page.FindControl<Button>("OtherSshBrowse")!.IsEnabled.Should().BeFalse();
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void General_settings_should_route_the_clone_destination_to_the_owner_picker(bool cancel)
+    {
+        using GeneralSettingsPage page = new();
+        using InitializedTestForm owner = new() { Content = page.GuiControl, Width = 1000, Height = 820 };
+        string previous = Path.TrimEndingDirectorySeparator(Path.GetTempPath());
+        string? selected = cancel ? null : Path.Combine(previous, "clone");
+        string? initial = null;
+        using IDisposable picker = DialogTestSupport.UseNativeFolderPicker(owner, folder =>
+        {
+            initial = folder;
+            return selected;
+        });
+        try
+        {
+            owner.Show();
+            ComboBox destination = page.FindControl<ComboBox>("cbDefaultCloneDestination")!;
+            destination.Text = previous;
+            page.FindControl<Button>("btnDefaultDestinationBrowse")!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            initial.Should().Be(previous);
+            destination.Text.Should().Be(selected ?? previous);
+        }
+        finally
+        {
+            owner.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase(true)]
+    [TestCase(false)]
+    public void Settings_help_should_send_the_privacy_or_shell_page_to_the_browser(bool privacy)
+    {
+        using GeneralSettingsPage general = new();
+        using ShellExtensionSettingsPage extension = new();
+        Control page = privacy ? general : extension;
+        string url = privacy ? "https://github.com/gitextensions/gitextensions/blob/master/setup/assets/PrivacyPolicy.md"
+            : GitUI.UserManual.UserManual.UrlFor("settings", "shell-extension");
+        WinFormsShims.IOsShell original = WinFormsShims.ShimHost.OsShell;
+        WinFormsShims.IOsShell shell = Substitute.For<WinFormsShims.IOsShell>();
+        shell.TryLaunch(url, WinFormsShims.OsShellLaunchKind.OpenUri).Returns(true);
+        Window window = new() { Content = page, Width = 1000, Height = 820 };
+        WinFormsShims.ShimHost.OsShell = shell;
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            window.ClickControl(page.FindControl<Control>(privacy ? "llblTelemetryPrivacyLink" : "menuHelp")!);
+            shell.Received(1).TryLaunch(url, WinFormsShims.OsShellLaunchKind.OpenUri);
+        }
+        finally
+        {
+            WinFormsShims.ShimHost.OsShell = original;
+            window.Close();
+        }
     }
 
     [AvaloniaTest]
@@ -1643,6 +1762,7 @@ public sealed class SettingsDialogTests
 
             accessor.ShowRelativeDate.IsChecked = false;
             accessor.ShowRepositoryBranch.IsChecked = true;
+            accessor.ShowVisualStudioBranch.IsChecked = false;
             accessor.EnableAutoScale.IsChecked = true;
             accessor.TruncatePathMethod.SelectedIndex = 3;
             accessor.ShowAvatarInCommitGraph.IsChecked = false;
@@ -1654,6 +1774,7 @@ public sealed class SettingsDialogTests
 
             AppSettings.RelativeDate.Value.Should().BeFalse();
             AppSettings.ShowRepoCurrentBranch.Value.Should().BeTrue();
+            AppSettings.ShowCurrentBranchInVisualStudio.Should().Be(!OperatingSystem.IsWindows());
             AppSettings.EnableAutoScale.Value.Should().BeTrue();
             AppSettings.TruncatePathMethod.Value.Should().Be(TruncatePathMethod.FileNameOnly);
             AppSettings.ShowAuthorAvatarColumn.Value.Should().BeFalse();
@@ -1900,6 +2021,59 @@ public sealed class SettingsDialogTests
         {
             window.Close();
             WinFormsShims.ShimHost.OsShell = originalShell;
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase("pictureAvatarHelp", "author-images-avatar-fallback")]
+    [TestCase("avatarProviderHelp", "author-images-avatar-provider")]
+    public void Avatar_settings_should_open_the_corresponding_help_section(string controlName, string section)
+    {
+        using AppearanceSettingsPage page = new();
+        WinFormsShims.IOsShell original = WinFormsShims.ShimHost.OsShell;
+        WinFormsShims.IOsShell shell = Substitute.For<WinFormsShims.IOsShell>();
+        string url = GitUI.UserManual.UserManual.UrlFor("settings", section);
+        shell.TryLaunch(url, WinFormsShims.OsShellLaunchKind.OpenUri).Returns(true);
+        try
+        {
+            WinFormsShims.ShimHost.OsShell = shell;
+            page.FindControl<Button>(controlName)!.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            shell.Received(1).TryLaunch(url, WinFormsShims.OsShellLaunchKind.OpenUri);
+        }
+        finally
+        {
+            WinFormsShims.ShimHost.OsShell = original;
+        }
+    }
+
+    [AvaloniaTest]
+    public void Git_settings_should_offer_the_download_link_and_shell_picker_only_on_Windows()
+    {
+        using GitSettingsPage page = new();
+        Button browse = page.FindControl<Button>("BrowseLinuxToolsDir")!;
+        Button download = page.FindControl<Button>("downloadGitForWindows")!;
+        browse.IsVisible.Should().Be(OperatingSystem.IsWindows());
+        download.IsVisible.Should().Be(OperatingSystem.IsWindows());
+        if (!OperatingSystem.IsWindows())
+        {
+            return;
+        }
+
+        WinFormsShims.IOsShell original = WinFormsShims.ShimHost.OsShell;
+        WinFormsShims.IOsShell shell = Substitute.For<WinFormsShims.IOsShell>();
+        const string url = "https://github.com/gitextensions/gitextensions/wiki/Application-Dependencies#git";
+        shell.TryLaunch(url, WinFormsShims.OsShellLaunchKind.OpenUri).Returns(true);
+        try
+        {
+            WinFormsShims.ShimHost.OsShell = shell;
+            download.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+
+            shell.Received(1).TryLaunch(url, WinFormsShims.OsShellLaunchKind.OpenUri);
+        }
+        finally
+        {
+            WinFormsShims.ShimHost.OsShell = original;
         }
     }
 
@@ -3422,6 +3596,52 @@ public sealed class SettingsDialogTests
         page.AddTranslationItems(translation);
 
         translation.DidNotReceive().AddTranslationItem(nameof(ScriptsSettingsPage), buttonName, "Text", Arg.Any<string>());
+    }
+
+    [AvaloniaTest]
+    public void Script_arguments_help_should_reactivate_the_open_window()
+    {
+        ScriptsSettingsPage page = new();
+        Window owner = new() { Content = page };
+        owner.Show();
+        try
+        {
+            Button help = page.FindControl<Button>("btnArgumentsHelp")!;
+            help.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            Window first = owner.OwnedWindows.Single();
+            first.IsVisible.Should().BeTrue();
+            owner.Activate();
+            help.RaiseEvent(new RoutedEventArgs(Button.ClickEvent));
+            owner.OwnedWindows.Should().ContainSingle().Which.Should().BeSameAs(first);
+        }
+        finally
+        {
+            owner.Close();
+        }
+    }
+
+    [Test]
+    public void Script_icon_key_should_prefer_an_existing_file_and_fall_back_when_removed()
+    {
+        Type proxy = typeof(ScriptsSettingsPage).GetNestedType("ScriptInfoProxy", System.Reflection.BindingFlags.NonPublic)!;
+        object script = Activator.CreateInstance(proxy)!;
+        string iconPath = Path.GetTempFileName();
+        try
+        {
+            proxy.GetProperty("IconFilePath")!.SetValue(script, iconPath);
+            proxy.GetProperty("Icon")!.SetValue(script, "Commit");
+            Key().Should().Be(iconPath);
+        }
+        finally
+        {
+            File.Delete(iconPath);
+        }
+
+        Key().Should().Be("Commit");
+        proxy.GetProperty("Icon")!.SetValue(script, null);
+        Key().Should().BeEmpty();
+
+        string Key() => (string)proxy.GetMethod("GetIconImageKey")!.Invoke(script, null)!;
     }
 
     [AvaloniaTest]

@@ -138,6 +138,25 @@ public sealed class FindLargeFilesPluginTests
 
             ListBox grid = form.FindControl<ListBox>("BranchesGrid")!;
             GitObject gitObject = grid.Items.Cast<GitObject>().Should().ContainSingle().Which;
+            grid.SelectedIndex.Should().Be(0);
+            form.UpdateLayout();
+            Border highlight = grid.GetVisualDescendants().OfType<Border>()
+                .Single(element => element.Classes.Contains("gitextensions-cell-highlight"));
+            Grid.GetColumn(highlight).Should().Be(0);
+            highlight.Background.Should().NotBeNull();
+            ListBoxItem row = (ListBoxItem)grid.ContainerFromIndex(0)!;
+            Grid header = form.FindControl<Border>("sHADataGridViewTextBoxColumn")!.Parent.Should().BeOfType<Grid>().Which;
+            form.TryFindResource("GitExtensionsNativeListHeaderBackgroundBrush", form.ActualThemeVariant, out object? headerBrush).Should().BeTrue();
+            header.Background.Should().BeSameAs(headerBrush);
+            CheckBox delete = row.GetVisualDescendants().OfType<CheckBox>().Single();
+            form.TryFindResource("GitExtensionsGridCheckBackgroundBrush", form.ActualThemeVariant, out object? checkBrush).Should().BeTrue();
+            delete.Background.Should().BeSameAs(checkBrush);
+            row.Focus();
+            form.KeyPress(Key.Right, RawInputModifiers.None, PhysicalKey.ArrowRight, keySymbol: null);
+            form.KeyRelease(Key.Right, RawInputModifiers.None, PhysicalKey.ArrowRight, keySymbol: null);
+            Grid.GetColumn(highlight).Should().Be(1);
+            form.ClickControl(row.GetVisualDescendants().OfType<TextBlock>().Single(cell => cell.Text == gitObject.SHA));
+            Grid.GetColumn(highlight).Should().Be(0);
             gitObject.Path.Should().Be("large.bin");
             gitObject.SizeInBytes.Should().Be(2048);
             gitObject.CommitCount.Should().Be(1);
@@ -660,7 +679,7 @@ public sealed class FindLargeFilesPluginTests
             windowsCommand.Should().Contain("'folder/it'\\''s large.bin'");
             windowsCommand.Should().Contain("for /f \"usebackq\"");
             posixCommand.Should().StartWith("#!/bin/sh\nset -e\n");
-            posixCommand.Should().Contain("gitexe='/opt/Git Tools/git'");
+            posixCommand.Should().Contain(GitExtensions.Platform.AppPlatform.IsFlatpak ? "gitexe='/app/bin/git'" : "gitexe='/opt/Git Tools/git'");
             posixCommand.Should().Contain("\"$gitexe\" filter-branch --index-filter");
             posixCommand.Should().Contain("while IFS= read -r ref; do");
             posixCommand.Should().NotContain("%gitexe%", "POSIX shells do not expand batch variables");

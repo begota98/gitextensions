@@ -10,6 +10,7 @@ using Avalonia.Automation;
 using Avalonia.Controls;
 using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
+using Avalonia.LogicalTree;
 using Avalonia.Markup.Xaml.Styling;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
@@ -27,13 +28,48 @@ namespace GitExtensionsTests;
 // parity-scaffolding: Verifies the no-services construction path used by the Avalonia designer.
 [TestFixture]
 [NonParallelizable]
-public sealed class PreviewabilityTests
+public sealed partial class PreviewabilityTests
 {
     private const string EvidencePathEnvironmentVariable = "GITEXT_PREVIEWABILITY_REPORT";
     private const string InputAccessibilityEvidencePathEnvironmentVariable = "GITEXT_INPUT_ACCESSIBILITY_REPORT";
 
     internal static bool IsDesignAuditChild => DedicatedHeadlessTestSession.IsChildFor(
-        $"{typeof(PreviewabilityTests).FullName}.{nameof(Design_preview_audit_should_report_each_view)}");
+        $"{typeof(PreviewabilityTests).FullName}.{nameof(Design_preview_audit_should_report_each_view)}")
+        || DedicatedHeadlessTestSession.IsChildFor($"{typeof(PreviewabilityTests).FullName}.{nameof(Theme_audit_should_measure_each_view_in_three_themes)}")
+        || DedicatedHeadlessTestSession.IsChildFor($"{typeof(PreviewabilityTests).FullName}.{nameof(State_audit_should_measure_the_realized_controls_in_each_view)}");
+
+    [AvaloniaTest]
+    public void Designer_should_open_repository_dialogs_without_commands()
+    {
+        bool originalDesignMode = Design.IsDesignMode;
+        SetDesignMode(true);
+        try
+        {
+            using GitUI.CommandsDialogs.FormPull pull = new();
+            GitUI.Help.HelpImageDisplayUserControl help = pull.FindControl<GitUI.Help.HelpImageDisplayUserControl>("PanelLeftImage")!;
+            help.Image1.Should().NotBeNull();
+            help.Width.Should().BeGreaterThanOrEqualTo(help.FindControl<HyperlinkButton>("linkLabelHide")!.Width);
+
+            using GitUI.CommandsDialogs.FormCreateTag tag = new();
+            using FormResetCurrentBranch reset = new();
+            tag.Show();
+            reset.Show();
+            try
+            {
+                tag.FindControl<CheckBox>("pushTag")!.Content.Should().Be("Push tag to 'origin'");
+                reset.FindControl<TextBlock>("_NO_TRANSLATE_BranchInfo")!.Text.Should().Be("Reset branch 'main' to revision:");
+            }
+            finally
+            {
+                reset.Close();
+                tag.Close();
+            }
+        }
+        finally
+        {
+            SetDesignMode(originalDesignMode);
+        }
+    }
 
     [Test]
     [Category("P0_8B")]
@@ -51,10 +87,18 @@ public sealed class PreviewabilityTests
             {
                 IReadOnlyList<ViewDescriptor> views = GetViewDescriptors(includeAllProjects: true);
                 views.Should().NotBeEmpty();
+                List<string> failures = [];
                 foreach (ViewDescriptor view in views)
                 {
-                    await TestContext.Out.WriteLineAsync("design-audit " + JsonSerializer.Serialize(RenderPreview(view)));
+                    PreviewabilityResult result = RenderPreview(view);
+                    await TestContext.Out.WriteLineAsync("design-audit " + JsonSerializer.Serialize(result));
+                    if (result.Status != "passed")
+                    {
+                        failures.Add($"{result.Path}: {result.ErrorType} {result.ErrorMessage}");
+                    }
                 }
+
+                failures.Should().BeEmpty("each designer view must paint without access to runtime services");
             }
             finally
             {
@@ -297,11 +341,11 @@ public sealed class PreviewabilityTests
         }
     }
 
-    private static PreviewabilityResult RenderPreview(ViewDescriptor view)
+    private static PreviewabilityResult RenderPreview(ViewDescriptor view, Action<Window, Control>? inspect = null)
     {
         try
         {
-            return RenderView(view);
+            return RenderView(view, inspect);
         }
         catch (Exception exception)
         {
@@ -310,12 +354,17 @@ public sealed class PreviewabilityTests
         }
     }
 
-    private static PreviewabilityResult RenderView(ViewDescriptor view)
+    private static PreviewabilityResult RenderView(ViewDescriptor view, Action<Window, Control>? inspect)
     {
         Type viewType = view.ViewType ?? throw new TypeLoadException($"Could not resolve {view.ClassName}.");
-        Control control = (Control)(Activator.CreateInstance(viewType)
+        Control control = view.Create?.Invoke() ?? (Control)(Activator.CreateInstance(viewType)
             ?? throw new InvalidOperationException($"Could not construct {view.ClassName}."));
         using IDisposable? disposable = control as IDisposable;
+        if (inspect is not null)
+        {
+            SupplyAuditCommands(control);
+        }
+
         Control? content = control;
         if (control is Window window)
         {
@@ -323,9 +372,52 @@ public sealed class PreviewabilityTests
             window.Content = null;
         }
 
+        if (view.Create is not null && control is MenuItem item)
+        {
+            content = new Menu { Items = { item } };
+        }
+
+        if (control is GitUI.ConsoleEmulation.PlainText.PlainTextConsoleCommandRunner runner)
+        {
+            // Match the output panel in FormStatus and render text in the actual redirected editor.
+            Panel panel = new() { Children = { runner } };
+            panel.Classes.Add("gitextensions-process-output");
+            ((AvaloniaEdit.TextEditor)runner.Content!).Text = "git status";
+            content = panel;
+        }
+
         if (content is null)
         {
             return PreviewabilityResult.Empty(view, "The window has no control content.");
+        }
+
+        if (inspect is not null)
+        {
+            DashboardTests.PopulatePreview(content);
+            if (content is BugReporter.ExceptionDetails details)
+            {
+                BugReporter.Serialization.SerializableException error = new(new InvalidOperationException("Preview", new ArgumentException("Nested exception")));
+                string argument = Convert.ToBase64String(System.Text.Encoding.UTF8.GetBytes(error.ToXmlString()));
+                MethodInfo decode = typeof(BugReporter.Program).GetMethod("Base64Decode", BindingFlags.Static | BindingFlags.NonPublic)!;
+                string xml = (string)decode.Invoke(null, [argument])!;
+                details.Initialize(BugReporter.Serialization.SerializableException.FromXmlString(xml));
+            }
+
+            if (content is GitUI.Blame.BlameControl blame)
+            {
+                GitUI.Editor.FileViewerInternal author = blame.BlameAuthor.GetLogicalDescendants().OfType<GitUI.Editor.FileViewerInternal>().Single();
+                author.TextEditor.Text = "Author";
+                author.ShowGutterAvatars = true;
+                author.SetGitBlameGutter([new GitUI.Editor.GitBlameEntry { AgeBucketColor = System.Drawing.Color.Green }]);
+            }
+
+            if (content is GitExtensions.Plugins.GitStatistics.PieChart.PieChartControl chart)
+            {
+                chart.ToolTips = ["First", "Second"];
+                chart.SetValues([3, 1]);
+                chart.SetSliceRelativeHeight(0.2f);
+                chart.SetEdgeColorType(GitExtensions.Plugins.GitStatistics.PieChart.EdgeColorType.DarkerThanSurface);
+            }
         }
 
         // The designer renders a window's client content without opening the real dialog.
@@ -339,9 +431,12 @@ public sealed class PreviewabilityTests
         try
         {
             host.Show();
+            using IDisposable? columns = inspect is null ? null : PopulateRevisionPreview(content);
+
             Dispatcher.UIThread.RunJobs();
             using WriteableBitmap frame = host.CaptureRenderedFrame()
                 ?? throw new InvalidOperationException("The headless compositor returned no frame.");
+            inspect?.Invoke(host, content);
             return HasPaintedContent(frame)
                 ? PreviewabilityResult.Passed(view)
                 : PreviewabilityResult.Empty(view, "The client frame contains only one color.");
@@ -534,7 +629,8 @@ public sealed class PreviewabilityTests
     private sealed record ViewDescriptor(
         string Path,
         string ClassName,
-        Type? ViewType);
+        Type? ViewType,
+        Func<Control>? Create = null);
 
     private sealed class DesignPreviewApplication : Application
     {

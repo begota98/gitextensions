@@ -273,6 +273,7 @@ public sealed class HelpInfoDialogsTests
             form.FindControl<Button>("folderGoUpButton")!.Bounds.Should().Be(new Rect(448, 7, 26, 25));
             form.FindControl<Button>("folderBrowserButton")!.Bounds.Should().Be(new Rect(477, 7, 135, 25));
             form.FindControl<Button>("Load")!.Bounds.Should().Be(new Rect(448, 39, 164, 25));
+            form.FindControl<Button>("folderBrowserButton")!.GetVisualDescendants().OfType<Border>().Should().ContainSingle(border => border.Name == "PART_NativeButtonChrome");
         }
         finally
         {
@@ -450,6 +451,31 @@ public sealed class HelpInfoDialogsTests
     }
 
     [AvaloniaTest]
+    public async Task FormOpenDirectory_should_show_the_end_of_a_long_selected_directory()
+    {
+        using AppSettingsTestScope settings = new();
+        string path = Path.Combine(Path.GetTempPath(), new string('w', 110), "repository");
+        await RepositoryHistoryManager.Locals.SaveRecentHistoryAsync([new(path)]);
+        using FormOpenDirectory form = new(Substitute.For<IGitExecutorProvider>(), currentModule: null);
+        form.Show();
+        try
+        {
+            Dispatcher.UIThread.RunJobs();
+            form.UpdateLayout();
+            ComboBox directory = form.FindControl<ComboBox>("_NO_TRANSLATE_Directory")!;
+            TextBox editor = directory.GetVisualDescendants().OfType<TextBox>().Single();
+            ScrollViewer scroll = editor.GetVisualDescendants().OfType<ScrollViewer>().Single();
+            editor.SelectedText.Should().Be(editor.Text);
+            scroll.Extent.Width.Should().BeGreaterThan(scroll.Viewport.Width);
+            scroll.Offset.X.Should().BeApproximately(scroll.Extent.Width - scroll.Viewport.Width, 1);
+        }
+        finally
+        {
+            form.Close();
+        }
+    }
+
+    [AvaloniaTest]
     public async Task FormOpenDirectory_should_offer_filesystem_suggestions_without_replacing_recent_history()
     {
         using AppSettingsTestScope settings = new();
@@ -475,10 +501,23 @@ public sealed class HelpInfoDialogsTests
                 form.KeyTextInput(prefix);
 
                 ListBox suggestions = await WaitForSuggestions(2);
+                Popup popup = directory.GetLogicalDescendants().OfType<Popup>().Single(popup => ReferenceEquals(popup.Child, suggestions));
+                popup.Placement.Should().Be(PlacementMode.BottomEdgeAlignedLeft);
+                suggestions.FontFamily.Should().Be(editor.FontFamily);
+                suggestions.FontSize.Should().Be(editor.FontSize);
                 suggestions.Items.Cast<string>().Should().Equal(folder.FullName, second.FullName);
                 directory.Text.Should().Be(folder.FullName);
                 (editor.SelectionStart, editor.SelectionEnd).Should().Be((prefix.Length, folder.FullName.Length));
                 directory.Items.Cast<string>().Should().Contain(recent).And.NotContain(folder.FullName);
+                suggestions.SelectedIndex.Should().Be(-1);
+
+                form.KeyPress(Key.Down, RawInputModifiers.None, PhysicalKey.ArrowDown, null);
+                directory.Text.Should().Be(folder.FullName);
+                suggestions.SelectedIndex.Should().Be(0);
+                form.KeyPress(Key.Down, RawInputModifiers.None, PhysicalKey.ArrowDown, null);
+                directory.Text.Should().Be(second.FullName);
+                form.KeyPress(Key.Escape, RawInputModifiers.None, PhysicalKey.Escape, null);
+                directory.Text.Should().Be(second.FullName);
 
                 Button goUp = form.FindControl<Button>("folderGoUpButton")!;
                 Point center = goUp.TranslatePoint(new Point(goUp.Bounds.Width / 2, goUp.Bounds.Height / 2), form)!.Value;

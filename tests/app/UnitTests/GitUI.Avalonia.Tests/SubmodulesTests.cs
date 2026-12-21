@@ -45,6 +45,7 @@ public sealed class SubmodulesTests
     public void FormSubmodules_should_construct_and_display_the_selected_submodule()
     {
         FormSubmodules form = new();
+        form.FindControl<Control>("groupBox1")!.Classes.Should().Contain("gitextensions-native-group-border");
         GitSubmoduleInfo first = new(
             "first",
             "externals/first",
@@ -142,6 +143,8 @@ public sealed class SubmodulesTests
         IGitUICommands commands = Substitute.For<IGitUICommands>();
         commands.Module.Returns(repository.Module);
         using FormAddSubmodule form = new(commands);
+        form.AcceptButton.Should().BeNull();
+        form.FindControl<Button>("Add")!.IsDefault.Should().BeFalse();
         form.Show();
         ComboBox remote = form.FindControl<ComboBox>("Directory")!;
         TextBox local = form.FindControl<TextBox>("LocalPath")!;

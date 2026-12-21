@@ -12,6 +12,7 @@ using Avalonia.Input.Raw;
 using Avalonia.Media;
 using Avalonia.Styling;
 using Avalonia.Threading;
+using GitExtensions.Platform.Desktop;
 using GitExtensions.Plugins.GitImpact;
 using GitExtUtils.GitUI.Theming;
 using GitUI;
@@ -364,15 +365,40 @@ public sealed class WindowAndDialogBaseTests
             .Should().Be(new Point(expectedX, expectedY));
     }
 
-    [Test]
-    public void Wayland_should_use_compositor_positioning_while_other_desktops_restore_coordinates()
+    [TestCase("wayland-0", null, true, "wayland", false)]
+    [TestCase("wayland-0", "Probe failed", true, "x11", true)]
+    [TestCase(null, null, true, "x11", true)]
+    [TestCase("wayland-0", "Probe failed", false, null, false)]
+    [NonParallelizable]
+    public void Selection_should_drive_window_positioning_and_conformance(string? display, string? failure, bool x11, string? report, bool canPosition)
     {
-        WindowPositionManager.SupportsProgrammaticPositioningFor(isLinux: true, waylandDisplay: "wayland-0")
-            .Should().BeFalse();
-        WindowPositionManager.SupportsProgrammaticPositioningFor(isLinux: true, waylandDisplay: null)
-            .Should().BeTrue();
-        WindowPositionManager.SupportsProgrammaticPositioningFor(isLinux: false, waylandDisplay: "wayland-0")
-            .Should().BeTrue();
+        LinuxDesktopBackend.Backend? previous = LinuxDesktopBackend.Selected;
+        try
+        {
+            LinuxDesktopBackend.Selected = LinuxDesktopBackend.Select(display, ":0", _ => failure, _ => x11).Backend;
+            WindowPositionManager.SupportsProgrammaticPositioning.Should().Be(canPosition);
+            GitExtensions.Compat.WaylandConformanceProbe.SelectBackend(true, "wayland.json", display, "x11.json", ":0", LinuxDesktopBackend.Selected)
+                .Should().Be(report);
+            LinuxDesktopBackend.Selected = null;
+            WindowPositionManager.SupportsProgrammaticPositioning.Should().BeTrue();
+        }
+        finally
+        {
+            LinuxDesktopBackend.Selected = previous;
+        }
+    }
+
+    [Test]
+    public void Window_positions_should_default_to_the_local_application_data_directory()
+    {
+        // parity-scaffolding: Check the real default without routing any reads or writes to the user's file.
+        [UnsafeAccessor(UnsafeAccessorKind.StaticField, Name = "ConfigFilePath")]
+        static extern ref string DefaultPath(WindowPositionList instance);
+
+        string path = DefaultPath(null!);
+        Path.GetFileName(path).Should().Be("WindowPositions.xml");
+        Path.GetDirectoryName(path).Should().Be(Path.TrimEndingDirectorySeparator(GitCommands.AppSettings.LocalApplicationDataPath.Value!));
+        WindowPositionList.ConfigFilePathProvider().Should().NotBe(path);
     }
 
     [Test]
@@ -622,6 +648,35 @@ public sealed class WindowAndDialogBaseTests
     }
 
     [AvaloniaTest]
+    public void Escape_in_an_open_editable_drop_down_should_cancel_the_modal_window()
+    {
+        using MockForm owner = new(enablePositionRestore: false);
+        ComboBox branches = new() { IsEditable = true, ItemsSource = new[] { "first", "second" }, SelectedIndex = 0 };
+        using ModalForm dialog = new() { Content = branches };
+        owner.Show();
+
+        bool cancelledOnEscape = false;
+        Dispatcher.UIThread.Post(() =>
+        {
+            branches.Focus();
+            branches.IsDropDownOpen = true;
+            Dispatcher.UIThread.RunJobs();
+
+            dialog.KeyPress(Key.Escape, RawInputModifiers.None, PhysicalKey.Escape, keySymbol: null);
+            cancelledOnEscape = !dialog.IsVisible;
+            if (dialog.IsVisible)
+            {
+                dialog.Close();
+            }
+        });
+
+        dialog.ShowDialog(owner).Should().Be(DialogResult.Cancel);
+        cancelledOnEscape.Should().BeTrue("the modal window owns Escape while its editable drop-down is open");
+        owner.IsEnabled.Should().BeTrue();
+        branches.SelectedIndex.Should().Be(0);
+    }
+
+    [AvaloniaTest]
     public void Modal_window_should_keep_owner_center_startup_and_return_dialog_result()
     {
         MockForm owner = new(enablePositionRestore: false);
@@ -647,6 +702,40 @@ public sealed class WindowAndDialogBaseTests
     }
 
     [AvaloniaTest]
+    public void Closing_a_modal_window_without_a_result_should_cancel_after_a_successful_close()
+    {
+        MockForm owner = new(enablePositionRestore: false);
+        ConfirmingForm dialog = new();
+        owner.Show();
+        try
+        {
+            bool survivedVeto = false;
+            DialogResult resultAfterVeto = DialogResult.Abort;
+            DialogResult resultWhenClosed = DialogResult.None;
+            dialog.Closed += (_, _) => resultWhenClosed = dialog.DialogResult;
+            Dispatcher.UIThread.Post(() =>
+            {
+                dialog.Close();
+                survivedVeto = dialog.IsVisible;
+                resultAfterVeto = dialog.DialogResult;
+                dialog.AllowClose = true;
+                dialog.Close();
+            });
+
+            DialogResult result = dialog.ShowDialog(owner);
+
+            survivedVeto.Should().BeTrue();
+            resultAfterVeto.Should().Be(DialogResult.None);
+            result.Should().Be(DialogResult.Cancel);
+            resultWhenClosed.Should().Be(DialogResult.Cancel);
+        }
+        finally
+        {
+            owner.Close();
+        }
+    }
+
+    [AvaloniaTest]
     public void Cancelled_close_should_leave_window_open_until_confirmation_allows_it()
     {
         ConfirmingForm form = new()
@@ -664,6 +753,7 @@ public sealed class WindowAndDialogBaseTests
         form.AllowClose = true;
         form.Close();
         form.IsVisible.Should().BeFalse();
+        form.DialogResult.Should().Be(DialogResult.None);
     }
 
     [AvaloniaTest]
