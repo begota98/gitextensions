@@ -789,7 +789,7 @@ public sealed class IgnoreAttributesMailmapTests
             ignore.GetTestAccessor().Save.TabIndex.Should().Be(1);
 
             AssertEditorDialogLayout(attributes, attributes.GetTestAccessor().Editor, attributes.GetTestAccessor().Save, attributes.GetTestAccessor().Help, 182);
-            AssertEditorDialogLayout(mailMap, mailMap.GetTestAccessor().Editor, mailMap.GetTestAccessor().Save, mailMap.GetTestAccessor().Help, 261);
+            AssertEditorDialogLayout(mailMap, mailMap.GetTestAccessor().Editor, mailMap.GetTestAccessor().Save, mailMap.GetTestAccessor().Help, 259);
         }
         finally
         {
@@ -870,10 +870,7 @@ public sealed class IgnoreAttributesMailmapTests
         editor.TabIndex.Should().Be(0);
         save.Bounds.Size.Should().Be(new Size(75, 25));
         save.TabIndex.Should().Be(0);
-        if (OperatingSystem.IsWindows())
-        {
-            help.MaxWidth.Should().Be(helpWidth);
-        }
+        help.MaxWidth.Should().Be(helpWidth);
 
         help.Bounds.Width.Should().BeGreaterThanOrEqualTo(help.TextLayout.WidthIncludingTrailingWhitespace);
         help.Bounds.Height.Should().BeGreaterThanOrEqualTo(help.TextLayout.Height);

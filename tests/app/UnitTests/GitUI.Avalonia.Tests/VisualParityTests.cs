@@ -66,9 +66,11 @@ public sealed class VisualParityTests
             GetResource<FontStyle>(application, "GitExtensionsUiFontStyle").Should().Be(FontStyle.Italic);
             GetResource<FontWeight>(application, "GitExtensionsUiFontWeight").Should().Be(FontWeight.Bold);
             GetResource<FontFamily>(application, "GitExtensionsCommitFontFamily").Name.Should().Be("Parity Commit");
-            GetResource<FontFamily>(application, "GitExtensionsFixedWidthFontFamily").Name.Should().Be("Parity Diff");
+            // Fixed-width families that are not installed keep their size and use the bundled fixed-pitch face.
+            GetResource<FontFamily>(application, "GitExtensionsFixedWidthFontFamily").Should().BeSameAs(AvaloniaFontSettings.MonoFamily);
             GetResource<double>(application, "GitExtensionsFixedWidthFontSize").Should().BeApproximately(44d / 3d, 0.001);
-            GetResource<FontFamily>(application, "GitExtensionsMonospaceFontFamily").Name.Should().Be("Parity Monospace");
+            GetResource<FontFamily>(application, "GitExtensionsMonospaceFontFamily").Should().BeSameAs(AvaloniaFontSettings.MonoFamily);
+            GetResource<double>(application, "GitExtensionsMonospaceFontSize").Should().BeApproximately(32d / 3d, 0.001);
         }
         finally
         {
@@ -864,10 +866,7 @@ public sealed class VisualParityTests
                 .Single(ancestor => ancestor.GetType().Name == "OverlayPopupHost");
             popupHost.Bounds.Height.Should().Be(148);
             popupHost.Bounds.Width.Should().BeGreaterThanOrEqualTo(firstItem.Bounds.Width);
-            if (OperatingSystem.IsWindows())
-            {
-                popupHost.Bounds.Width.Should().Be(199);
-            }
+            popupHost.Bounds.Width.Should().Be(214);
 
             CaptureSurface capturedPopup = new AvaloniaControlTreeReader(window, renderScale: 1)
                 .ReadSurface(
@@ -908,10 +907,7 @@ public sealed class VisualParityTests
                 .Single(ancestor => ancestor.GetType().Name == "OverlayPopupHost");
             popupHost.Bounds.Height.Should().Be(148);
             popupHost.Bounds.Width.Should().BeGreaterThanOrEqualTo(firstItem.Bounds.Width);
-            if (OperatingSystem.IsWindows())
-            {
-                popupHost.Bounds.Width.Should().Be(199);
-            }
+            popupHost.Bounds.Width.Should().Be(214);
 
             ContentPresenter topLevelHeader = form.fileToolStripMenuItem
                 .GetVisualDescendants()
@@ -1893,10 +1889,7 @@ public sealed class VisualParityTests
 
             Visual popupHost = firstItem.GetVisualAncestors()
                 .Single(ancestor => ancestor.GetType().Name == "OverlayPopupHost");
-            if (OperatingSystem.IsWindows())
-            {
-                popupHost.Bounds.Width.Should().Be(193);
-            }
+            popupHost.Bounds.Width.Should().Be(204);
         }
         finally
         {

@@ -500,6 +500,8 @@ public sealed class HotkeyTests
     [Category("P8.6i.126")]
     public void Browse_diff_and_blame_editors_should_load_runtime_settings_with_their_tab()
     {
+        using AppSettingsTestScope settings = new();
+        AppSettings.FixedWidthFont = new WinFormsShims.Font("Consolas", 10);
         (FormBrowse form, _, _) = CreateBrowseForm(
             browseHotkeys: [],
             revisionHotkeys: [],
@@ -523,7 +525,7 @@ public sealed class HotkeyTests
             {
                 IconButton nextChangeButton = viewer.FindControl<IconButton>("nextChangeButton")!;
                 GetTooltipText(nextChangeButton).Should().Be("Next change");
-                viewer.Font.Name.Should().Be("Courier New");
+                viewer.Font.Name.Should().Be("Cascadia Mono");
             }
 
             form.CommitInfoTabControl.SelectedItem = form.TreeTabPage;
@@ -538,7 +540,7 @@ public sealed class HotkeyTests
             {
                 IconButton nextChangeButton = viewer.FindControl<IconButton>("nextChangeButton")!;
                 GetTooltipText(nextChangeButton).Should().Be("Next change\u00A0(Alt+Down)");
-                viewer.Font.Name.Should().Be(AppSettings.FixedWidthFont.Name);
+                viewer.Font.Name.Should().Be(BundledFontTests.ExpectedMonospace(AppSettings.FixedWidthFont.Name));
             }
 
             form.CommitInfoTabControl.SelectedItem = form.DiffTabPage;
@@ -547,7 +549,7 @@ public sealed class HotkeyTests
 
             IconButton activeNextChangeButton = form.revisionDiff.FileViewer.FindControl<IconButton>("nextChangeButton")!;
             GetTooltipText(activeNextChangeButton).Should().Be("Next change\u00A0(Alt+Down)");
-            form.revisionDiff.FileViewer.Font.Name.Should().Be(AppSettings.FixedWidthFont.Name);
+            form.revisionDiff.FileViewer.Font.Name.Should().Be(BundledFontTests.ExpectedMonospace(AppSettings.FixedWidthFont.Name));
 
             foreach (FileViewer viewer in new[]
             {
@@ -557,7 +559,7 @@ public sealed class HotkeyTests
             {
                 IconButton nextChangeButton = viewer.FindControl<IconButton>("nextChangeButton")!;
                 GetTooltipText(nextChangeButton).Should().Be("Next change");
-                viewer.Font.Name.Should().Be("Courier New");
+                viewer.Font.Name.Should().Be("Cascadia Mono");
             }
         }
         finally

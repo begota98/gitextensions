@@ -1093,14 +1093,14 @@ public sealed class FileViewerSearchTests
             Dispatcher.UIThread.RunJobs();
 
             GetToolTipText(nextChangeButton).Should().Be("Next change");
-            viewer.Font.Name.Should().Be("Courier New");
+            viewer.Font.Name.Should().Be("Cascadia Mono");
             _ = loader.DidNotReceive().LoadHotkeys(FileViewer.HotkeySettingsName);
 
             viewer.IsVisible = true;
             Dispatcher.UIThread.RunJobs();
 
             GetToolTipText(nextChangeButton).Should().Be("Next change\u00A0(Ctrl+Down)");
-            viewer.Font.Name.Should().Be("Consolas");
+            viewer.Font.Name.Should().Be(BundledFontTests.ExpectedMonospace("Consolas"));
             viewer.Font.Size.Should().Be(10);
             _ = loader.Received(1).LoadHotkeys(FileViewer.HotkeySettingsName);
         }
@@ -1132,11 +1132,11 @@ public sealed class FileViewerSearchTests
             owner.Show();
             Dispatcher.UIThread.RunJobs();
 
-            viewer.Font.Name.Should().Be("Courier New");
+            viewer.Font.Name.Should().Be("Cascadia Mono");
             viewer.IsVisible = true;
             Dispatcher.UIThread.RunJobs();
 
-            viewer.Font.Name.Should().Be("Consolas");
+            viewer.Font.Name.Should().Be(BundledFontTests.ExpectedMonospace("Consolas"));
             viewer.Font.Size.Should().Be(10);
         }
         finally

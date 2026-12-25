@@ -47,8 +47,9 @@ public sealed partial class XhtmlTextBlock : SelectableTextBlock
     private bool _usesNativeWidthMeasurement;
     private bool _alignLabelColumn;
 
-    // Unix fallback fonts need one measured tab stop for both formatting and layout.
-    internal static bool MeasureHeaderLabels => !AppPlatform.IsWindows;
+    // Embedded and Unix fallback fonts need one measured tab stop for both formatting and layout.
+    internal static bool MeasureHeaderLabels => !AppPlatform.IsWindows
+        || AvaloniaFontSettings.IsBundled(GitCommands.AppSettings.Font.Name);
 
     /// <summary>Initializes the XHTML renderer with source-shaped clipboard semantics.</summary>
     public XhtmlTextBlock()
@@ -598,8 +599,9 @@ public sealed partial class XhtmlTextBlock : SelectableTextBlock
         List<TextRun> runs = [];
         List<ValueSpan<TextRunProperties>>? selectionStyles = null;
         int sourcePosition = 0;
-        foreach (TextRun run in _textRuns)
+        foreach (TextRun original in _textRuns)
         {
+            TextRun run = PrepareHeaderRun(original);
             int runPosition = sourcePosition;
             sourcePosition += run.Length;
             int selectionStart = Math.Max(runPosition, Math.Min(SelectionStart, SelectionEnd));
@@ -673,6 +675,27 @@ public sealed partial class XhtmlTextBlock : SelectableTextBlock
         Size maximumSize = GetMaxSizeFromConstraint();
         return new TextLayout(new InlinesTextSource(runs, selectionStyles), paragraph, TextTrimming,
             maximumSize.Width, maximumSize.Height, MaxLines);
+    }
+
+    // Selection splits the layout into separate sums. Use Skia's single-precision em size
+    // for embedded header text and its tab offsets so hit positions stay exact across splits.
+    private double GetLayoutFontSize(FontFamily family, double size)
+        => _usesNativeWidthMeasurement && AvaloniaFontSettings.IsBundled(family.Name) ? (float)size : size;
+
+    private TextRun PrepareHeaderRun(TextRun run)
+    {
+        if (run is not TextCharacters span)
+        {
+            return run;
+        }
+
+        TextRunProperties style = span.Properties;
+        double size = GetLayoutFontSize(style.Typeface.FontFamily, style.FontRenderingEmSize);
+        return size == style.FontRenderingEmSize
+            ? run
+            : new TextCharacters(span.Text, new GenericTextRunProperties(style.Typeface, size,
+                style.TextDecorations, style.ForegroundBrush, style.BackgroundBrush, style.BaselineAlignment,
+                style.CultureInfo, style.FontFeatures));
     }
 
     private void AddNativeTextRuns(List<TextRun> runs, ShapedBuffer buffer, TextRunProperties properties, int selectionStart, int selectionEnd)
@@ -998,10 +1021,10 @@ public sealed partial class XhtmlTextBlock : SelectableTextBlock
             return advances[^1];
         }
 
-        TextLayout textLayout = new(
+        using TextLayout textLayout = new(
             text,
             new Typeface(FontFamily, FontStyle, FontWeight),
-            FontSize,
+            GetLayoutFontSize(FontFamily, FontSize),
             foreground: null,
             letterSpacing: LetterSpacing);
         return textLayout.WidthIncludingTrailingWhitespace;

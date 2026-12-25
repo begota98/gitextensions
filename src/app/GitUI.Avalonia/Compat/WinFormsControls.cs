@@ -5,7 +5,6 @@ using Avalonia.Interactivity;
 using Avalonia.Media;
 using Avalonia.Media.TextFormatting;
 using Avalonia.Threading;
-using GitExtensions.Platform;
 
 namespace GitUI.Compat.WinFormsControls;
 
@@ -28,6 +27,14 @@ public class Label : TextBlock
     }
 
     protected override Type StyleKeyOverride => typeof(TextBlock);
+
+    // WinForms AutoSize reserves an integral line box. Subtracting the Designer margins
+    // from a fractional line height during arrange can leave less than the measured text.
+    protected override Avalonia.Size MeasureOverride(Avalonia.Size availableSize)
+    {
+        Avalonia.Size measured = base.MeasureOverride(availableSize);
+        return new Avalonia.Size(measured.Width, Math.Ceiling(measured.Height));
+    }
 
     // WinForms AutoSize ignores empty trailing lines while retaining the translation text.
     protected override TextLayout CreateTextLayout(string? text)
@@ -513,14 +520,9 @@ public class MenuStripEx : MenuStrip
                 if (item.Header is null or string)
                 {
                     string text = AvaloniaTranslationUtils.RemoveAvaloniaMnemonics(item.Header as string ?? string.Empty);
-                    if (AppPlatform.IsWindows)
-                    {
-                        text = text.Replace("&", "&&", StringComparison.Ordinal);
-                    }
-
                     Avalonia.Thickness padding = GetNativeItemPadding(item);
                     double imageWidth = item.Icon is null ? 0 : NativeItemImageWidth;
-                    width = WinFormsTextMeasurer.MeasureTextRenderer(item, text).Width
+                    width = WinFormsTextMeasurer.MeasureDisplayText(item, text).Width
                         + imageWidth + (NativeItemBorderWidth * 2) + padding.Left + padding.Right;
                 }
 
