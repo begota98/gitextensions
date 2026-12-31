@@ -321,7 +321,7 @@ partial class FileStatusList
                     IsChecked = AppSettings.GetBool(settingsKey, defaultValue: true),
                     IsEnabled = !ReferenceEquals(toolbarItem, btnSettings),
                     Header = GetToolbarItemText(itemIndex, toolbarItem),
-                    Icon = GetToolbarItemIcon(toolbarItem),
+                    Icon = NativeMenuImage.GetToolbarItemIcon(toolbarItem),
                 };
                 menuItem.Click += (_, _) =>
                 {
@@ -342,18 +342,6 @@ partial class FileStatusList
         }
 
         return;
-
-        object? GetToolbarItemIcon(Control toolbarItem)
-        {
-            Avalonia.Media.IImage? image = toolbarItem switch
-            {
-                IconSplitButton button => button.Icon,
-                IconDropDownButton button => button.Icon,
-                Button { Content: Avalonia.Controls.Image content } => content.Source,
-                _ => null,
-            };
-            return image is null ? null : new Avalonia.Controls.Image { Source = image };
-        }
 
         string GetToolbarItemText(int itemIndex, Control toolbarItem)
         {
@@ -377,6 +365,8 @@ partial class FileStatusList
 
     private void WireToolbar()
     {
+        // The native ToolStrip rounds each item before assigning its bounds at the current DPI.
+        NativeToolStrip.ConfigureFixedImageToolbar(Toolbar);
         btnCollapseGroups.Click += CollapseGroups_Click;
         btnAsTree.Click += AsTree_ButtonClick;
         btnByPath.Click += GroupBy_Click;
@@ -423,8 +413,6 @@ partial class FileStatusList
         ((MenuFlyout)btnAsTree.Flyout!).Opening += (_, _) => UpdateToolbar();
         ((MenuFlyout)btnFindInFilesGitGrep.Flyout!).Opening += FindInFilesGitGrep_DropDownOpening;
         ((MenuFlyout)btnSettings.Flyout!).Opening += Settings_DropDownOpening;
-        WinFormsToolStripMenuSizer.ConfigureToolbarDropDown((MenuFlyout)btnAsTree.Flyout!, btnAsTree);
-        WinFormsToolStripMenuSizer.ConfigureToolbarDropDown((MenuFlyout)btnFindInFilesGitGrep.Flyout!, btnFindInFilesGitGrep);
 
         static void SetSortTag(MenuItem item, DiffListSortType sortType)
             => item.Tag = sortType;

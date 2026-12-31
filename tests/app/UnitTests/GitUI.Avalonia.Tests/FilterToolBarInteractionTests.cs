@@ -373,6 +373,7 @@ public sealed class FilterToolBarInteractionTests
         fixture.Window.Resources["GitExtensionsHighlightBackgroundBrush"] = new SolidColorBrush(Color.Parse("#213141"));
         fixture.Window.Resources["GitExtensionsHighlightForegroundBrush"] = new SolidColorBrush(Color.Parse("#ECDFCA"));
         fixture.Window.Resources["GitExtensionsWindowTextBrush"] = new SolidColorBrush(Color.Parse("#DFE4E9"));
+        fixture.Window.Resources["GitExtensionsControlForegroundBrush"] = new SolidColorBrush(Color.Parse("#E9E4DF"));
         (TemplatedControl owner, MenuFlyout menu) = fixture.Menu("tsddbtnBranchFilter");
         menu.ShowAt(owner);
         fixture.Settle();
@@ -393,7 +394,7 @@ public sealed class FilterToolBarInteractionTests
         Border selection = row.GetVisualDescendants().OfType<Border>()
             .Single(part => part.Name == "PART_NativeSelectionBorder" && ReferenceEquals(part.TemplatedParent, row));
         string selectedBackground = systemRenderer ? "GitExtensionsHighlightBackgroundBrush" : "GitExtensionsNativeMenuSelectedBackgroundBrush";
-        string selectedForeground = systemRenderer ? "GitExtensionsHighlightForegroundBrush" : "GitExtensionsWindowTextBrush";
+        string selectedForeground = systemRenderer ? "GitExtensionsHighlightForegroundBrush" : "GitExtensionsControlForegroundBrush";
         ColorOf(chrome.Background).Should().Be((systemRenderer ? systemSurface : professionalSurface).Color);
         selection.IsVisible.Should().BeTrue();
         ColorOf(selection.Background).Should().Be(ColorOf(fixture.ResourceBrush(selectedBackground)));
@@ -594,6 +595,47 @@ public sealed class FilterToolBarInteractionTests
         }
     }
 
+    private static int ExpectedListWidth(ToolbarComboBox combo, string caption)
+    {
+        TextBlock text = new()
+        {
+            Text = caption,
+            FontFamily = combo.FontFamily,
+            FontSize = combo.FontSize,
+            FontStyle = combo.FontStyle,
+            FontWeight = combo.FontWeight,
+        };
+        text.Measure(Size.Infinity);
+        int nativeWidth = (int)WinFormsGraphicsTextMeasurer.MeasureSize(combo, caption).Width;
+        return Math.Max(nativeWidth, (int)Math.Ceiling(text.DesiredSize.Width) + 8);
+    }
+
+    [AvaloniaTest]
+    public void Hovered_branch_filter_row_should_fit_the_last_letter_inside_the_list_frame()
+    {
+        using FilterFixture fixture = new();
+        ToolbarComboBox combo = fixture.Toolbar.GetTestAccessor().tscboBranchFilter;
+        const string Caption = "topics/feature-documentation-on-the-release-line-with-a-long-name-end";
+        IGitModule module = Substitute.For<IGitModule>();
+        fixture.Toolbar.RefreshRevisionFunction(_ =>
+        [
+            new GitRef(module, ObjectId.Random(), "refs/heads/main"),
+            new GitRef(module, ObjectId.Random(), "refs/heads/" + Caption),
+        ]);
+        combo.IsDropDownOpen = true;
+        fixture.Settle();
+        ComboBoxItem item = (ComboBoxItem)combo.ContainerFromIndex(1)!;
+        fixture.Move(item);
+        item.IsPointerOver.Should().BeTrue();
+        TextBlock caption = item.GetVisualDescendants().OfType<TextBlock>().Single();
+        caption.Text.Should().Be(Caption);
+        caption.TextLayout.Width.Should().BeLessThanOrEqualTo(caption.Bounds.Width);
+        caption.TextLayout.TextLines.Should().ContainSingle();
+        caption.TextLayout.TextLines[0].HasCollapsed.Should().BeFalse();
+        combo.DropDownWidth.Should().Be(ExpectedListWidth(combo, Caption));
+        combo.Bounds.Width.Should().Be(100);
+    }
+
     [AvaloniaTest]
     [TestCase("")]
     [TestCase("main")]
@@ -606,7 +648,7 @@ public sealed class FilterToolBarInteractionTests
         combo.ItemsSource = new[] { caption };
         combo.ResizeDropDownWidth();
         fixture.Settle();
-        int measured = (int)WinFormsGraphicsTextMeasurer.MeasureSize(combo, caption).Width;
+        int measured = ExpectedListWidth(combo, caption);
         combo.DropDownWidth.Should().Be(Math.Min(Math.Max(measured, 200), 600));
         combo.Bounds.Width.Should().Be(100);
         combo.IsDropDownOpen = true;
@@ -616,6 +658,83 @@ public sealed class FilterToolBarInteractionTests
         popup.MaxWidth.Should().Be(combo.DropDownWidth);
         Control list = popup.Child ?? throw new InvalidOperationException("The actual source-sized list is missing.");
         list.Bounds.Width.Should().Be(combo.DropDownWidth);
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Editable_toolbar_combo_should_highlight_the_compact_arrow_independently_of_the_editor(bool dark)
+    {
+        using FilterFixture fixture = new(dark: dark);
+        ToolbarComboBox combo = fixture.Toolbar.GetTestAccessor().tscboBranchFilter;
+        Border frame = combo.GetVisualDescendants().OfType<Border>().Single(part => part.Name == "Background");
+        Border arrow = combo.GetVisualDescendants().OfType<Border>().Single(part => part.Name == "DropDownOverlay");
+        Border inset = combo.GetVisualDescendants().OfType<Border>().Single(part => part.Name == "EditInset");
+        fixture.Move(fixture.Window);
+        ColorOf(frame.BorderBrush).Should().Be(ColorOf(fixture.ResourceBrush("GitExtensionsNativeComboEditBorderBrush")));
+        ColorOf(frame.Background).Should().Be(ColorOf(fixture.ResourceBrush("GitExtensionsNativeComboEditBackgroundBrush")));
+        inset.IsVisible.Should().BeTrue();
+        ColorOf(inset.Background).Should().Be(ColorOf(fixture.ResourceBrush("GitExtensionsWindowBackgroundBrush")));
+        arrow.Bounds.Width.Should().Be(15);
+
+        fixture.Move(Editor(combo));
+        ColorOf(frame.BorderBrush).Should().Be(ColorOf(fixture.ResourceBrush("GitExtensionsNativeComboEditHoverBorderBrush")));
+        ColorOf(arrow.Background).A.Should().Be(0);
+
+        fixture.Move(arrow);
+        arrow.IsPointerOver.Should().BeTrue();
+        Color hover = ColorOf(fixture.ResourceBrush("GitExtensionsNativeComboHoverBackgroundBrush"));
+        fixture.AssertPixel(arrow, new Point(2, 2), hover);
+        fixture.AssertPixel(inset, new Point(10, 3), ColorOf(fixture.ResourceBrush("GitExtensionsWindowBackgroundBrush")));
+
+        fixture.Click(arrow);
+        combo.IsDropDownOpen.Should().BeTrue();
+        ColorOf(frame.BorderBrush).Should().Be(ColorOf(fixture.ResourceBrush("GitExtensionsNativeComboEditFocusBorderBrush")));
+        ColorOf(arrow.Background).Should().Be(ColorOf(fixture.ResourceBrush("GitExtensionsNativeButtonPressedBackgroundBrush")));
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Filter_combo_frames_should_paint_one_device_pixel_without_a_second_rim(bool dark)
+    {
+        using FilterFixture fixture = new(dark: dark);
+        ToolbarComboBox[] combos =
+        [
+            fixture.Toolbar.GetTestAccessor().tscboBranchFilter,
+            fixture.Toolbar.GetTestAccessor().tstxtRevisionFilter,
+        ];
+        foreach (double scale in new[] { 1d, 1.25d, 1.5d, 1d })
+        {
+            fixture.Window.SetRenderScaling(scale);
+            fixture.Window.MouseMove(new Point(5, 5));
+            fixture.Settle();
+            using WriteableBitmap frame = fixture.Window.CaptureRenderedFrame()!;
+            using MemoryStream stream = new();
+            frame.Save(stream, PngBitmapEncoderOptions.Default);
+            stream.Position = 0;
+            using SKBitmap pixels = SKBitmap.Decode(stream)!;
+            foreach (ToolbarComboBox combo in combos)
+            {
+                Border face = combo.GetVisualDescendants().OfType<Border>().Single(part => part.Name == "Background");
+                face.BorderThickness.Should().Be(new Thickness(1 / scale));
+                Point origin = face.TranslatePoint(default, fixture.Window)!.Value;
+                int x = (int)Math.Round(origin.X * scale);
+                int y = (int)Math.Round(origin.Y * scale);
+                int center = x + (int)Math.Round(20 * scale);
+                int middle = y + (int)Math.Round(5 * scale);
+                SKColor outer = SKColor.Parse(dark ? "#9B9B9B" : "#8D8D8D");
+                SKColor inner = SKColor.Parse(dark ? "#383838" : "#FFFFFF");
+                pixels.GetPixel(center, y).Should().Be(outer);
+                pixels.GetPixel(center, y + 1).Should().Be(inner);
+                pixels.GetPixel(x, middle).Should().Be(outer);
+                pixels.GetPixel(x + 1, middle).Should().Be(inner);
+            }
+
+            fixture.Move(Editor(combos[0]));
+            combos[0].GetVisualDescendants().OfType<Border>().Single(part => part.Name == "Background")
+                .BorderThickness.Should().Be(new Thickness(1 / scale));
+        }
     }
 
     [AvaloniaTest]
@@ -661,7 +780,7 @@ public sealed class FilterToolBarInteractionTests
         double originalWidth = combo.DropDownWidth;
         combo.FontSize = 16;
         fixture.Settle();
-        int measured = (int)WinFormsGraphicsTextMeasurer.MeasureSize(combo, caption).Width;
+        int measured = ExpectedListWidth(combo, caption);
         combo.DropDownWidth.Should().Be(Math.Min(Math.Max(measured, 200), 600));
         combo.DropDownWidth.Should().BeGreaterThan(originalWidth);
         combo.Bounds.Width.Should().Be(100);
@@ -683,7 +802,7 @@ public sealed class FilterToolBarInteractionTests
         ScrollBar vertical = list.GetVisualDescendants().OfType<ScrollBar>()
             .Single(scrollBar => scrollBar.Orientation == Orientation.Vertical && scrollBar.IsVisible);
         vertical.Bounds.Width.Should().BeGreaterThan(0);
-        int measured = captions.Max(caption => (int)WinFormsGraphicsTextMeasurer.MeasureSize(combo, caption).Width);
+        int measured = captions.Max(caption => ExpectedListWidth(combo, caption));
         combo.DropDownWidth.Should().Be(Math.Min(Math.Max(measured + (int)vertical.Bounds.Width, 200), 600));
         combo.Bounds.Width.Should().Be(100);
         combo.IsDropDownOpen = false;
@@ -694,7 +813,7 @@ public sealed class FilterToolBarInteractionTests
         list.GetVisualDescendants().OfType<ScrollBar>()
             .Where(scrollBar => scrollBar.Orientation == Orientation.Vertical)
             .Should().OnlyContain(scrollBar => !scrollBar.IsVisible);
-        int singleMeasured = (int)WinFormsGraphicsTextMeasurer.MeasureSize(combo, captions[0]).Width;
+        int singleMeasured = ExpectedListWidth(combo, captions[0]);
         combo.DropDownWidth.Should().Be(Math.Min(Math.Max(singleMeasured, 200), 600), "a prior long list must not retain its old scrollbar allocation");
     }
 

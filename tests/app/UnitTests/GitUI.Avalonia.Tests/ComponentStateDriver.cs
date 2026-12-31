@@ -290,7 +290,7 @@ internal sealed class ComponentStateDriver(Window host)
             return;
         }
 
-        if (button.Classes.Contains("gitextensions-native-flat-button"))
+        if (button.Classes.Contains("gitextensions-native-flat-button") || button.Classes.Contains("checklist-status"))
         {
             FlatButtonState(button);
             return;
@@ -301,10 +301,10 @@ internal sealed class ComponentStateDriver(Window host)
         bool native = chrome is not null;
         // The split template leaves both buttons transparent over the shared owner at rest.
         bool splitPart = button.TemplatedParent is SplitButton split && split.Classes.Contains("gitextensions-toolbar-button") && button.Name is "PART_PrimaryButton" or "PART_SecondaryButton";
+        bool professionalPart = splitPart && button.TemplatedParent is NativeToolStripSplitButton { UseNativeToolStripLayout: true, UseSystemVisualStyle: false };
         bool clear = button.Classes.Contains("filestatus-filter-delete");
         DatePicker? date = button.TemplatedParent as DatePicker;
         bool conflicts = button.Classes.Contains("gitextensions-merge-conflicts");
-        bool checklist = button.Classes.Contains("checklist-status");
         bool commandLink = button.Classes.Contains("gitextensions-command-link");
         // The config page uses non-focusable, transparent help images.
         bool help = !button.Focusable && button.Name?.StartsWith("pic", StringComparison.Ordinal) == true
@@ -314,16 +314,17 @@ internal sealed class ComponentStateDriver(Window host)
         Brush("caption", button.Foreground, commandLink ? "XhtmlLinkForeground" : conflicts ? "MergeConflictsForeground" : date is not null ? WindowText : ControlForeground);
         Hover(button, () =>
         {
-            Brush("hover", Background(), help ? "Transparent" : checklist ? "ChecklistStatusHover" : clear ? "WindowBackground" : native ? "NativeButtonPointerOverBackground" : "ControlPointerOverBackground");
-            Brush("hover border", BorderBrush(), native ? "NativeButtonPointerOverBorder" : Highlight);
-        }, () => Brush("pressed", Background(), help ? "Transparent" : checklist ? "ChecklistStatusHover" : clear ? "WindowBackground" : native ? "NativeButtonPressedBackground" : "ControlPressedBackground"));
+            Brush("hover", Background(), help || professionalPart ? "Transparent" : clear ? "WindowBackground" : native ? "NativeButtonPointerOverBackground" : "ControlPointerOverBackground");
+            Brush("hover border", BorderBrush(), professionalPart ? "Transparent" : native ? "NativeButtonPointerOverBorder" : Highlight);
+        }, () => Brush("pressed", Background(), help || professionalPart ? "Transparent" : clear ? "WindowBackground" : native ? "NativeButtonPressedBackground" : "ControlPressedBackground"));
         if (button.Focusable)
         {
             Focus(button, () =>
             {
                 if (native)
                 {
-                    Brush("focused", BorderBrush(), button.IsDefault ? "NativeDefaultButtonBorder" : "NativeButtonFocusBorder");
+                    bool defaultCue = button.IsDefault || TopLevel.GetTopLevel(button) is ResourceManager.GitExtensionsFormBase;
+                    Brush("focused", BorderBrush(), defaultCue ? "NativeDefaultButtonBorder" : "NativeButtonFocusBorder");
                 }
                 else
                 {
@@ -337,8 +338,8 @@ internal sealed class ComponentStateDriver(Window host)
         Disable(date is null ? button : date, () =>
         {
             Require(!button.IsEffectivelyEnabled, "disabled button");
-            Brush("disabled", Background(), help ? "Transparent" : date is not null ? "NativeDisabledDateBackground" : clear ? "WindowBackground" : native ? "NativeButtonDisabledBackground" : ControlBackground);
-            Brush("disabled caption", presenter?.Foreground ?? button.Foreground, date is not null ? "NativeDisabledDateForeground" : !native ? DisabledForeground
+            Brush("disabled", Background(), help || professionalPart ? "Transparent" : date is not null ? "NativeDisabledDateBackground" : clear ? "WindowBackground" : native ? "NativeButtonDisabledBackground" : ControlBackground);
+            Brush("disabled caption", presenter?.Foreground ?? button.Foreground, date is not null ? "NativeDisabledEditForeground" : !native ? DisabledForeground
                 : button.Classes.Contains("gitextensions-icon-button") ? "NativeImageButtonDisabledForeground"
                 : button.IsDefault ? "NativeButtonDisabledForeground" : "NativeSecondaryButtonDisabledForeground");
         });
@@ -369,16 +370,19 @@ internal sealed class ComponentStateDriver(Window host)
     {
         Border border = Part<Border>(button, "RootBorder");
         bool native = button is IconDropDownButton { UseNativeToolStripLayout: true };
+        bool professional = native && IsProfessionalToolbarItem(button);
+        string selected = professional ? "NativeMenuSelectedBackground" : "ToolStripPointerOverBackground";
+        string outline = professional ? "NativeMenuSelectedBorder" : Highlight;
         Brush("enabled", border.Background, "Transparent");
         Brush("caption", button.Foreground, native ? "SourceControlText" : ControlForeground);
         ToolbarHover(button, () =>
         {
-            Brush("hover", border.Background, "ToolStripPointerOverBackground");
-            Brush("hover border", border.BorderBrush, Highlight);
-        }, () => Brush("pressed", border.BorderBrush, Highlight));
+            Brush("hover", border.Background, selected);
+            Brush("hover border", border.BorderBrush, outline);
+        }, () => Brush("pressed", border.BorderBrush, outline));
         if (button.Focusable)
         {
-            Focus(button, () => Brush("focused", border.Background, native ? "ToolStripPointerOverBackground" : "Transparent"));
+            Focus(button, () => Brush("focused", border.Background, native ? selected : "Transparent"));
         }
 
         Disable(button, () => Brush("disabled", button.Foreground, DisabledForeground));
@@ -564,7 +568,13 @@ internal sealed class ComponentStateDriver(Window host)
                     TextState(text);
                     break;
                 case ComboBox combo:
-                    InputState(combo, combo.IsEditable ? TextBackground : "WindowBackground");
+                    InputState(combo, combo switch
+                    {
+                        ToolbarComboBox { Name: "encodingToolStripComboBox" } => "KnownColorControl",
+                        { Name: "gpgSignCommitToolStripComboBox" } => ControlBackground,
+                        { IsEditable: true } when !combo.Classes.Contains("gitextensions-flat-combo") && !combo.Classes.Contains("gitextensions-popup-combo") => TextBackground,
+                        _ => "WindowBackground",
+                    });
                     Select(combo);
                     break;
                 case NumericUpDown numeric:
@@ -714,15 +724,26 @@ internal sealed class ComponentStateDriver(Window host)
     private void FlatButtonState(Button button)
     {
         NativeFlatButtonChrome chrome = Part<NativeFlatButtonChrome>(button, "PART_NativeFlatButtonChrome");
-        Brush("enabled", chrome.Background, "NativeFlatButtonBackground");
+        string? status = button.Classes.Contains("gitextensions-setting-valid") ? "ValidSetting"
+            : button.Classes.Contains("gitextensions-setting-warning") ? "WarningSetting"
+            : button.Classes.Contains("gitextensions-setting-invalid") ? "InvalidSetting" : null;
+        string? background = status is not null ? status + "Background"
+            : button.Classes.Contains("checklist-status") ? "KnownColorControlDark" : null;
+        string? hover = background is not null && !chrome.UseDarkMode ? "ChecklistStatusHover" : background;
+        if (background is not null)
+        {
+            Brush("caption", button.Foreground, status is not null ? status + "Foreground" : ControlForeground);
+        }
+
+        Brush("enabled", chrome.Background, background ?? "NativeFlatButtonBackground");
         Brush("border", chrome.BorderBrush, "NativeFlatButtonBorder");
         Hover(button, () =>
         {
-            Brush("hover", chrome.Background, "NativeFlatButtonHoverBackground");
+            Brush("hover", chrome.Background, hover ?? "NativeFlatButtonHoverBackground");
             Brush("hover border", chrome.BorderBrush, "NativeFlatButtonHoverBorder");
         }, () =>
         {
-            Brush("pressed", chrome.Background, "NativeFlatButtonPressedBackground");
+            Brush("pressed", chrome.Background, hover ?? "NativeFlatButtonPressedBackground");
             Brush("pressed border", chrome.BorderBrush, "NativeFlatButtonPressedBorder");
         });
         if (button.Focusable)
@@ -737,7 +758,7 @@ internal sealed class ComponentStateDriver(Window host)
         Disable(button, () =>
         {
             Require(!chrome.ShowKeyboardFocus, "disabled without focus");
-            Brush("disabled", chrome.Background, "NativeFlatButtonDisabledBackground");
+            Brush("disabled", chrome.Background, background ?? "NativeFlatButtonDisabledBackground");
             Brush("disabled border", chrome.BorderBrush, "NativeFlatButtonDisabledBorder");
             Brush("disabled caption", Part<ContentPresenter>(button, "PART_ContentPresenter").Foreground, DisabledForeground);
         });
@@ -813,22 +834,64 @@ internal sealed class ComponentStateDriver(Window host)
 
     private void InputState(TemplatedControl input, string background)
     {
+        string? popupRim = input is ComboBox { IsDropDownOpen: false } popup
+            && popup.Classes.Contains("gitextensions-toolbar-input") && popup.Classes.Contains("gitextensions-popup-combo")
+            ? NativeToolStripDropDownMenuItem.GetUseSystemVisualStyle(popup) ? "NativeButtonShadow" : "NativeToolStripSplitProfessionalBorder"
+            : null;
         Brush("enabled", input.Background, background);
         Brush("foreground", input.Foreground, WindowText);
         if (input is ComboBox combo)
         {
             Border chrome = Part<Border>(combo, "Background");
-            if (combo.IsEditable && combo.Classes.Contains("gitextensions-native-editable-list"))
+            if (IsListButton(combo))
             {
-                Brush("normal border", chrome.BorderBrush, "NativeComboIdleBorder");
-                Brush("normal list fill", chrome.Background, "WindowBackground");
+                Brush("normal border", chrome.BorderBrush, "NativeComboListBorder");
+                Brush("normal list fill", chrome.Background, "NativeButtonBackground");
+                Hover(combo, () =>
+                {
+                    Brush("hover border", chrome.BorderBrush, "NativeComboHoverBorder");
+                    Brush("hover list fill", chrome.Background, "NativeComboHoverBackground");
+                }, () =>
+                {
+                    Brush("pressed border", chrome.BorderBrush, "NativeComboOpenBorder");
+                    Brush("pressed list fill", chrome.Background, "NativeButtonPressedBackground");
+                });
+            }
+            else if (IsNativeEdit(combo))
+            {
+                bool system = combo.Classes.Contains("gitextensions-system-combo");
+                string hover = system ? "NativeComboSystemEditBorder" : "NativeComboEditHoverBorder";
+                Brush("normal border", chrome.BorderBrush, system ? "NativeComboSystemEditBorder" : "NativeComboEditBorder");
+                Brush("normal edit fill", chrome.Background, system ? "NativeComboFace" : "NativeComboEditBackground");
+                if (combo.Classes.Contains("gitextensions-native-editable-list"))
+                {
+                    Border inset = Part<Border>(combo, "EditInset");
+                    Require(inset.IsVisible, "visible list edit");
+                    Brush("normal list fill", inset.Background, "WindowBackground");
+                }
+
+                Hover(combo, () => Brush("hover border", chrome.BorderBrush, hover), () =>
+                {
+                    Brush("pressed border", chrome.BorderBrush, hover);
+                    Brush("pressed arrow fill", Part<Border>(combo, "DropDownOverlay").Background,
+                        system ? "NativeComboSystemPressedBackground" : "NativeButtonPressedBackground");
+                });
             }
             else
             {
-                Brush("normal border", chrome.BorderBrush, combo.IsEditable ? "NativeEditBorder" : "ControlBorder");
+                string border = combo switch
+                {
+                    _ when combo.Classes.Contains("gitextensions-popup-combo") => "NativeWindow",
+                    { IsEditable: true } => "NativeEditBorder",
+                    _ => "ControlBorder",
+                };
+                Brush("normal border", chrome.BorderBrush, border);
             }
 
-            Hover(combo, () => Brush("hover border", chrome.BorderBrush, Highlight), () => Brush("pressed border", chrome.BorderBrush, Highlight));
+            if (!IsListButton(combo) && !IsNativeEdit(combo))
+            {
+                Hover(combo, () => Brush("hover border", chrome.BorderBrush, popupRim ?? Highlight), () => Brush("pressed border", chrome.BorderBrush, popupRim ?? Highlight));
+            }
         }
 
         Hover(input, () => Brush("hover", input.Background, background), () => Brush("pressed", input.Background, background));
@@ -840,18 +903,33 @@ internal sealed class ComponentStateDriver(Window host)
             Brush("focus", input.Foreground, WindowText);
             if (input is ComboBox selector)
             {
-                Brush("focus border", selector.BorderBrush, selector.IsEditable ? Highlight : "ControlBorder");
-                string border = selector.Classes.Contains("gitextensions-branch-picker")
-                    ? "NativeComboIdleBorder"
-                    : selector.IsEditable ? "NativeComboFocusBorder" : "ControlBorder";
+                Brush("focus border", selector.BorderBrush, popupRim ?? (selector.IsEditable ? Highlight : "ControlBorder"));
+                string border = selector switch
+                {
+                    _ when popupRim is not null => popupRim,
+                    _ when IsListButton(selector) => "NativeComboListBorder",
+                    _ when IsNativeEdit(selector) => selector.Classes.Contains("gitextensions-system-combo")
+                        ? "NativeComboSystemFocusBorder"
+                        : "NativeComboEditFocusBorder",
+                    _ when selector.Classes.Contains("gitextensions-flat-combo") => background,
+                    _ when selector.Classes.Contains("gitextensions-branch-picker") => "NativeComboIdleBorder",
+                    { IsEditable: true } => "NativeComboFocusBorder",
+                    _ => "ControlBorder",
+                };
                 Brush("painted focus border", Part<Border>(selector, "Background").BorderBrush, border);
             }
         });
         Disable(input, () =>
         {
-            Brush("disabled", input.Background, ControlBackground);
+            Brush("disabled", input.Background, input is NumericUpDown ? "NativeDisabledEditBackground" : ControlBackground);
             Brush("disabled foreground", input.Foreground, DisabledForeground);
         });
+
+        static bool IsNativeEdit(ComboBox box)
+            => box.IsEditable && !box.Classes.Any(c => c is "gitextensions-flat-combo" or "gitextensions-branch-picker" or "gitextensions-popup-combo");
+
+        static bool IsListButton(ComboBox box)
+            => !box.IsEditable && !box.Classes.Contains("gitextensions-system-combo") && !box.Classes.Contains("gitextensions-toolbar-input");
     }
 
     private void Layout()
@@ -954,7 +1032,19 @@ internal sealed class ComponentStateDriver(Window host)
             Layout();
             Brush("enabled", caption.Foreground, menuText);
             Require(!item.Classes.Contains(":selected") && (top || !frame.IsVisible), "unselected");
-            Hover(item, () => HighlightItem("hover"), () => HighlightItem("pressed"));
+            Hover(item, () =>
+            {
+                if (!top && item.Parent is not SelectingItemsControl { SelectedIndex: -1 })
+                {
+                    // An unselected popup paints hover directly. Otherwise the menu interaction
+                    // handler moves selection on pointer motion, which a pseudo-class cannot send.
+                    Require(!frame.IsVisible, "unselected under pointer");
+                    item.SetCurrentValue(MenuItem.IsSelectedProperty, true);
+                    Layout();
+                }
+
+                HighlightItem("hover");
+            }, () => HighlightItem("pressed"));
             item.SetCurrentValue(MenuItem.IsSelectedProperty, true);
             Layout();
             Require(item.Classes.Contains(":selected"), "selected");
@@ -1051,7 +1141,9 @@ internal sealed class ComponentStateDriver(Window host)
             if (control.Parent is NativeToolStrip bar && ReferenceEquals(bar.OverflowButton, control) && !bar.HasOverflow)
             {
                 // The overflow button is a logical child even when all commands fit the strip.
-                if (bar.SetValue(Layoutable.MaxWidthProperty, 40d, BindingPriority.Animation) is { } width)
+                // Reserve only its own width so even the editor's single Save item overflows.
+                double limit = double.IsNaN(control.Width) ? 40 : control.Width;
+                if (bar.SetValue(Layoutable.MaxWidthProperty, limit, BindingPriority.Animation) is { } width)
                 {
                     visible.Add(width);
                 }
@@ -1200,17 +1292,44 @@ internal sealed class ComponentStateDriver(Window host)
         Focus(item, () => Brush("tree focus frame", frame.Background, "Transparent"));
         Hover(frame, () => Brush("tree hover frame", frame.Background, "Transparent"),
             () => Brush("tree pressed frame", frame.Background, "Transparent"));
-        if (toggle.IsEffectivelyVisible && item.ItemCount > 0)
+        bool visible = toggle.IsEffectivelyVisible && item.ItemCount > 0;
+        if (visible && toggle.UseClassicGlyph)
         {
-            Brush("chevron glyph", Part<Avalonia.Controls.Shapes.Path>(toggle, "ChevronPath").Fill, WindowText);
-            Hover(toggle, () => Brush("chevron hover", frame.Background, "Transparent"),
-                () => Brush("chevron pressed", frame.Background, "Transparent"));
+            Border plus = Part<Border>(toggle, "PART_Plus");
+            Border minus = Part<Border>(toggle, "PART_Minus");
+            Require(plus.IsVisible != item.IsExpanded, "classic tree expansion indicator");
+            Brush("classic tree plus", plus.Background, "TreePlus");
+            Brush("classic tree minus", minus.Background, "TreeMinus");
+            Hover(toggle, () => Brush("classic tree hover", minus.Background, "TreeMinus"),
+                () => Brush("classic tree pressed", minus.Background, "TreeMinus"));
+        }
+
+        PathShape? glyph = visible && !toggle.UseClassicGlyph ? Part<PathShape>(toggle, "ChevronPath") : null;
+        if (glyph is not null)
+        {
+            string normal = item.IsExpanded ? "TreeExpanded" : "TreeCollapsed";
+            string hot = item.IsExpanded ? "TreeExpandedHover" : "TreeExpanded";
+            Brush("chevron glyph", glyph.Fill, normal);
+            Hover(toggle, () =>
+            {
+                Brush("chevron hover", frame.Background, "Transparent");
+                Brush("chevron hover glyph", glyph.Fill, hot);
+            }, () =>
+            {
+                Brush("chevron pressed", frame.Background, "Transparent");
+                Brush("chevron pressed glyph", glyph.Fill, hot);
+            });
+            Brush("chevron after leave", glyph.Fill, normal);
         }
 
         Disable(item, () =>
         {
             Require(!toggle.IsEffectivelyEnabled && !frame.IsEffectivelyEnabled, "disabled tree parts");
             Brush("tree disabled frame", frame.Background, "Transparent");
+            if (glyph is not null)
+            {
+                Brush("disabled chevron glyph", glyph.Fill, "NativeGrayText");
+            }
         });
         _measuredItems.Add(frame);
         _measuredItems.Add(toggle);
@@ -1309,6 +1428,10 @@ internal sealed class ComponentStateDriver(Window host)
                         list.SelectedIndex = (index + 1) % list.ItemCount;
                         Layout();
                         Brush("unselected tab", tab.Background, prefix + "UnselectedBackground");
+                        Hover(item,
+                            () => Brush("unselected tab hover", tab.Background, "NativeTabHoverBackground"),
+                            () => Brush("unselected tab pressed", tab.Background, "NativeTabHoverBackground"));
+                        Brush("tab after pointer leave", tab.Background, prefix + "UnselectedBackground");
                     }
                     else
                     {
@@ -1367,6 +1490,7 @@ internal sealed class ComponentStateDriver(Window host)
         bool nativeList = list?.Classes.Contains("gitextensions-native-list-items") == true;
         bool suggestions = list?.Classes.Contains("gitextensions-directory-suggestions") == true;
         bool standard = list?.Classes.Contains("gitextensions-native-list-box-selection") == true;
+        bool checkedList = list?.Classes.Contains("gitextensions-native-checked-list") == true;
         TreeView? ownerTree = item is TreeViewItem ? item.FindAncestorOfType<TreeView>() : null;
         bool nativeTree = ownerTree?.Classes.Contains("gitextensions-native-tree") == true;
         bool explorer = ownerTree?.Classes.Contains("gitextensions-explorer-tree") == true;
@@ -1385,6 +1509,7 @@ internal sealed class ComponentStateDriver(Window host)
             _ when list is { Name: "AutoComplete" } && list.FindAncestorOfType<GitUI.SpellChecker.EditNetSpell>() is not null
                 => ("NativeSelectionBackground", Highlight, "NativeSelectionForeground"),
             _ when suggestions => ("NativeEditSelectionBackground", "NativeEditSelectionBackground", "NativeEditSelectionForeground"),
+            _ when checkedList => ("NativeCheckedListSelectionBackground", "NativeCheckedListSelectionBackground", "NativeCheckedListSelectionForeground"),
             _ when nativeList => ("NativeListSelectionBackground", "NativeListInactiveSelectionBackground", WindowText),
             _ when standard => ("NativeListBoxSelectionBackground", "NativeListBoxSelectionBackground", "NativeListBoxSelectionForeground"),
             _ when grid => ("DataGridViewSelectionBackground", "DataGridViewSelectionBackground", "NativeSelectionForeground"),
@@ -1454,7 +1579,14 @@ internal sealed class ComponentStateDriver(Window host)
             });
         }
 
-        Disable(item, () => Brush("disabled item", caption.Foreground, DisabledForeground));
+        Disable(checkedList && list is not null ? list : item, () =>
+        {
+            Brush("disabled item", caption.Foreground, checkedList ? "NativeGrayText" : DisabledForeground);
+            if (checkedList)
+            {
+                Brush("disabled selection", caption.Background, "NativeCheckedListDisabledSelectionBackground");
+            }
+        });
     }
 
     private void ScrollButton(RepeatButton button)
@@ -1470,7 +1602,12 @@ internal sealed class ComponentStateDriver(Window host)
         {
             Brush(state, presenter.Background, "Transparent");
             Brush($"{state} border", presenter.BorderBrush, "Transparent");
-            Brush($"{state} arrow", arrow.Foreground, "NativeScrollBarThumb");
+            Brush($"{state} arrow", arrow.Foreground, button.TemplatedParent switch
+            {
+                ScrollBar { AllowAutoHide: false } when state == "hover" => "NativeScrollBarArrowHover",
+                ScrollBar { AllowAutoHide: false, Minimum: 0, Maximum: 0 } => "NativeScrollBarNoRangeArrow",
+                _ => "NativeScrollBarThumb",
+            });
         }
     }
 
@@ -1478,14 +1615,32 @@ internal sealed class ComponentStateDriver(Window host)
     {
         Button primary = Part<Button>(split, "PART_PrimaryButton");
         Button secondary = Part<Button>(split, "PART_SecondaryButton");
-        Brush("enabled", split.Foreground, ControlForeground);
+        string foreground = split is NativeToolStripSplitButton { UseNativeToolStripLayout: true } ? "SourceControlText" : ControlForeground;
+        Brush("enabled", split.Foreground, foreground);
         Require(primary.IsEffectivelyEnabled && secondary.IsEffectivelyEnabled, "enabled parts");
         if (split.Focusable)
         {
-            Focus(split, () => Brush("focused", split.Foreground, ControlForeground));
+            Focus(split, () => Brush("focused", split.Foreground, foreground));
         }
 
-        if (split.Classes.Contains("gitextensions-toolbar-button"))
+        if (split is NativeToolStripSplitButton native && IsProfessionalToolbarItem(split))
+        {
+            // The Professional renderer paints behind both transparent button parts.
+            Require(native.UseNativeToolStripLayout && !native.UseSystemVisualStyle, "explicit Professional split renderer");
+            Hover(split, () =>
+            {
+                Brush("hover primary", Part<ContentPresenter>(primary, "PART_ContentPresenter").Background, "Transparent");
+                Brush("hover arrow", Part<ContentPresenter>(secondary, "PART_ContentPresenter").Background, "Transparent");
+                Brush("hover", native.ProfessionalSelectedBrush, "NativeMenuSelectedBackground");
+                Brush("hover border", native.ProfessionalBorderBrush, "NativeMenuSelectedBorder");
+                Brush("hover divider", native.ProfessionalSplitterBrush, "ProfessionalToolbarSplitter");
+            }, () =>
+            {
+                Brush("pressed", native.ProfessionalPressedBrush, "ProfessionalToolbarPressed");
+                Brush("pressed border", split.BorderBrush, "Transparent");
+            });
+        }
+        else if (split.Classes.Contains("gitextensions-toolbar-button"))
         {
             Hover(split, () =>
             {
@@ -1549,15 +1704,27 @@ internal sealed class ComponentStateDriver(Window host)
     {
         Border chrome = Part<Border>(spinner, "PART_SpinnerChrome");
         PathIcon arrow = (PathIcon)spinner.Content!;
-        Brush("enabled arrow", arrow.Foreground, WindowText);
-        Brush("enabled", chrome.Background, "Transparent");
-        Hover(spinner,
-            () => Brush("hover", chrome.Background, "ControlPointerOverBackground"),
-            () => Brush("pressed", chrome.Background, "ControlPressedBackground"));
-        Disable(spinner, () =>
+        Brush("enabled arrow", arrow.Foreground, "NativeSpinnerArrow");
+        Brush("enabled", chrome.Background, "NativeSpinnerBackground");
+        Brush("enabled border", chrome.BorderBrush, "NativeSpinnerBorder");
+        Hover(spinner, () =>
         {
-            Brush("disabled", chrome.Background, "Transparent");
-            Brush("disabled arrow", arrow.Foreground, DisabledForeground);
+            Brush("hover", chrome.Background, "NativeSpinnerHoverBackground");
+            Brush("hover border", chrome.BorderBrush, "NativeSpinnerHoverBorder");
+            Brush("hover arrow", arrow.Foreground, "NativeSpinnerHoverArrow");
+        }, () =>
+        {
+            Brush("pressed", chrome.Background, "NativeSpinnerPressedBackground");
+            Brush("pressed border", chrome.BorderBrush, "NativeSpinnerPressedBorder");
+            Brush("pressed arrow", arrow.Foreground, "NativeSpinnerPressedArrow");
+        });
+
+        // UpDownBase disables its buttons together. A range limit affects only the spin direction.
+        Disable((ButtonSpinner)spinner.TemplatedParent!, () =>
+        {
+            Brush("disabled", chrome.Background, "NativeSpinnerDisabledBackground");
+            Brush("disabled border", chrome.BorderBrush, "NativeSpinnerDisabledBorder");
+            Brush("disabled arrow", arrow.Foreground, "NativeSpinnerDisabledArrow");
         });
     }
 
@@ -1585,7 +1752,7 @@ internal sealed class ComponentStateDriver(Window host)
                 : text.Classes.Contains("gitextensions-info-edit") ? "KnownColorInfo" : null;
             // The editable system combo supplies a separate fill inside the arrow well. The read-only edit inherits it.
             bool systemEdit = text.TemplatedParent is ComboBox combo && combo.Classes.Contains("gitextensions-system-combo");
-            string background = systemEdit ? TextBackground : editor is not null ? "CommitEditorBackground" : fixedFill ?? (transparent ? "Transparent" : cleanup ? "CleanupPreviewBackground" : TextBackground);
+            string background = systemEdit ? "WindowBackground" : editor is not null ? "CommitEditorBackground" : fixedFill ?? (transparent ? "Transparent" : cleanup ? "CleanupPreviewBackground" : TextBackground);
             Require(!text.IsReadOnly, "editable");
             Brush("editable", border.Background, background);
             string foreground = text.Classes.Contains("winforms-watermark") ? "KnownColorGrayText"
@@ -1620,15 +1787,26 @@ internal sealed class ComponentStateDriver(Window host)
                 text.SelectionEnd = end;
             }
 
+            void CheckFixedSingleFrame()
+            {
+                Brush("fixed single rim", Part<Border>(text, "NativeFrame").BorderBrush, "NativeFixedSingleBorder");
+                Require(!Part<Border>(text, "NativeInnerRim").IsVisible, "no inner rim");
+                Require(!Part<Border>(text, "NativeUnderline").IsVisible, "no accent underline");
+            }
+
             string activeBorder = editor is null ? Highlight : "Transparent";
             Hover(text, () => Brush("hover", text.BorderBrush, activeBorder), () => Brush("pressed", text.BorderBrush, activeBorder));
             Focus(text, () =>
             {
                 Brush("focus", text.BorderBrush, activeBorder);
                 Brush("focus fill", border.Background, background);
-                if (search)
+                if (text.Classes.Contains("gitextensions-fixed-single"))
                 {
-                    Brush("focus rim", border.BorderBrush, "NativeSearchRim");
+                    CheckFixedSingleFrame();
+                }
+                else if (search || border.Child is NativeSingleLineEditChrome)
+                {
+                    Brush("focus rim", Part<Border>(text, "NativeFrame").BorderBrush, "NativeSearchRim");
                     Brush("focus underline", Part<Border>(text, "NativeUnderline").Background, "NativeSearchFocusedUnderline");
                 }
                 else if (text.TemplatedParent is NumericUpDown)
@@ -1643,7 +1821,11 @@ internal sealed class ComponentStateDriver(Window host)
                 }
             });
             Brush("unfocused", text.BorderBrush, text.TemplatedParent is NumericUpDown || editor is not null ? "Transparent" : "ControlBorder");
-            if (search)
+            if (text.Classes.Contains("gitextensions-fixed-single"))
+            {
+                CheckFixedSingleFrame();
+            }
+            else if (search || border.Child is NativeSingleLineEditChrome)
             {
                 Brush("unfocused underline", Part<Border>(text, "NativeUnderline").Background, "NativeSearchUnderline");
             }
@@ -1668,10 +1850,10 @@ internal sealed class ComponentStateDriver(Window host)
                     return;
                 }
 
-                Brush("disabled foreground", text.Foreground, DisabledForeground);
+                Brush("disabled foreground", text.Foreground, text.Classes.Contains("plugin-setting-text") ? "NativeDisabledEditForeground" : DisabledForeground);
                 Brush("disabled background", border.Background, search ? "DashboardSearchBackground" : stash ? "KnownColorInfo" : cleanup ? "CleanupPreviewBackground" : transparent ? "Transparent"
-                    : text.Classes.Contains("gitextensions-native-disabled-text") ? "NativeButtonDisabledBackground"
-                    : text.Classes.Contains("gitextensions-native-disabled-edit") ? "NativeDisabledEditBackground" : ControlBackground);
+                    : text.Classes.Contains("gitextensions-native-disabled-edit") ? "NativeDisabledEditBackground"
+                    : text.Classes.Contains("plugin-setting-number") && !text.Classes.Contains("plugin-setting-invalid") ? "NativeDisabledNumberEditBackground" : ControlBackground);
             });
         }
         finally
@@ -1731,10 +1913,11 @@ internal sealed class ComponentStateDriver(Window host)
                 Layout();
                 Require(toggle.IsChecked == value, $"checked={value}");
                 bool marked = value != false;
-                bool mixedList = value is null && toggle.FindAncestorOfType<ListBox>()?.Classes.Contains("gitextensions-native-checked-list") == true;
+                bool checkedList = toggle.FindAncestorOfType<ListBox>()?.Classes.Contains("gitextensions-native-checked-list") == true;
+                bool mixedList = value is null && checkedList;
                 bool grid = toggle.Classes.Contains("gitextensions-grid-check");
                 string selected = grid ? "GridCheckSelected" : "NativeToggleSelected";
-                string fill = marked ? selected : grid ? "GridCheckBackground" : ControlBackground;
+                string fill = marked ? selected : grid ? "GridCheckBackground" : "NativeToggleBackground";
                 Brush("indicator", indicator.Background, fill);
                 Brush("border", indicator.BorderBrush, marked ? selected : "NativeToggleBorder");
                 string? surface = toggle.Classes.Contains("gitextensions-reset-soft") ? "ResetSoft"
@@ -1773,13 +1956,19 @@ internal sealed class ComponentStateDriver(Window host)
                 {
                     if (marked)
                     {
-                        Brush("disabled glyph", Glyph(), toggle is RadioButton ? "NativeRadioInactiveCenter" : "NativeToggleDisabledGlyph");
+                        Brush("disabled glyph", Glyph(), toggle is RadioButton ? "NativeRadioInactiveCenter"
+                            : checkedList && value == true ? "HighlightForeground" : "NativeToggleDisabledGlyph");
                     }
 
-                    Brush("disabled caption", toggle.Foreground, toggle.Classes.Contains("gitextensions-native-disabled-caption")
-                        ? "KnownColorControlDark" : "NativeToggleDisabledText");
-                    Brush("disabled indicator", indicator.Background, marked ? "NativeToggleDisabledFill"
+                    bool controlSurface = toggle.Classes.Contains("gitextensions-native-disabled-caption")
+                        || toggle.FindAncestorOfType<GitUI.CommandsDialogs.SettingsDialog.SettingsPageBase>() is not null;
+                    Brush("disabled caption", toggle.Foreground, controlSurface ? "KnownColorControlDark" : "NativeToggleDisabledText");
+                    Brush("disabled indicator", indicator.Background, checkedList && value is not null ? fill : marked ? "NativeToggleDisabledFill"
                         : toggle is RadioButton ? "NativeRadioUncheckedDisabled" : ControlBackground);
+                    if (checkedList && value is not null)
+                    {
+                        Brush("disabled indicator border", indicator.BorderBrush, marked ? selected : "NativeToggleBorder");
+                    }
                 });
 
                 IBrush? Glyph() => toggle is RadioButton ? Part<Ellipse>(toggle, "PART_CheckedGlyph").Fill
@@ -1792,8 +1981,18 @@ internal sealed class ComponentStateDriver(Window host)
         }
     }
 
+    private static bool IsProfessionalToolbarItem(Control item)
+        => item.Parent is StackPanel panel && panel.Classes.Contains("gitextensions-professional-toolbar");
+
     private void ToolStripButtonState(Button button, NativeToolStripButtonChrome chrome)
     {
+        bool professional = IsProfessionalToolbarItem(button);
+        string selected = professional ? "NativeMenuSelectedBackground" : "NativeToolStripButtonSelected";
+        if (professional)
+        {
+            Require(!chrome.UseSystemVisualStyle, "explicit Professional renderer");
+        }
+
         ContentPresenter caption = Part<ContentPresenter>(button, "PART_ContentPresenter");
         Brush("enabled", caption.Background, "Transparent");
         string foreground = button.Classes.Contains("filestatus-toolbar-item") ? button.Name switch
@@ -1810,19 +2009,19 @@ internal sealed class ComponentStateDriver(Window host)
             Focus(button, () =>
             {
                 Require(chrome.IsSelected, "toolbar keyboard selection");
-                Brush("focused", chrome.SelectedBrush, "NativeToolStripButtonSelected");
+                Brush("focused", chrome.SelectedBrush, selected);
             });
         }
 
         ToolbarHover(button, () =>
         {
             Require(chrome.IsSelected, "toolbar hover");
-            Brush("hover", chrome.SelectedBrush, "NativeToolStripButtonSelected");
-            Brush("hover border", chrome.BorderBrush, "NativeToolStripButtonBorder");
+            Brush("hover", chrome.SelectedBrush, selected);
+            Brush("hover border", chrome.BorderBrush, professional ? "NativeMenuSelectedBorder" : "NativeToolStripButtonBorder");
         }, () =>
         {
             Require(chrome.IsPressed, "toolbar pressed");
-            Brush("pressed", chrome.PressedBrush, "NativeToolStripButtonPressed");
+            Brush("pressed", chrome.PressedBrush, professional ? "ProfessionalToolbarPressed" : "NativeToolStripButtonPressed");
         });
 
         Require(!chrome.IsSelected, "toolbar unselected");
@@ -1845,7 +2044,7 @@ internal sealed class ComponentStateDriver(Window host)
                     toggle.SetCurrentValue(ToggleButton.IsCheckedProperty, value);
                     Layout();
                     Require(toggle.IsChecked == value && chrome.IsChecked == value, $"toolbar checked={value}");
-                    Brush(value ? "checked" : "unchecked", chrome.CheckedBrush, "ToolStripCheckedBackground");
+                    Brush(value ? "checked" : "unchecked", chrome.CheckedBrush, IsProfessionalToolbarItem(toggle) ? "Transparent" : "ToolStripCheckedBackground");
                     ToolStripButtonState(toggle, chrome);
                 }
 

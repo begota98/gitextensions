@@ -3,6 +3,8 @@ using Avalonia.Controls.Presenters;
 using Avalonia.Controls.Primitives;
 using Avalonia.Headless.NUnit;
 using Avalonia.Input;
+using Avalonia.Media;
+using Avalonia.Styling;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
 using AwesomeAssertions.Execution;
@@ -241,6 +243,12 @@ public sealed class P61SettingsPagesTests
             widest.Measure(Avalonia.Size.Infinity);
             general.ColumnDefinitions[0].ActualWidth.Should().BeApproximately(widest.DesiredSize.Width, 1);
             tabs.ColumnDefinitions[0].ActualWidth.Should().BeApproximately(widest.DesiredSize.Width, 1);
+            TextBox filters = page.FindControl<TextBox>("txtSessionRefsFilters")!;
+            Grid.GetRow(filters).Should().Be(5);
+            filters.Bounds.Height.Should().Be(23);
+            filters.Bounds.X.Should().Be(general.ColumnDefinitions[0].ActualWidth + 3);
+            filters.Bounds.Right.Should().Be(general.Bounds.Width - 3);
+            filters.Bounds.Bottom.Should().BeLessThanOrEqualTo(general.Bounds.Height);
         }
         finally
         {
@@ -250,8 +258,37 @@ public sealed class P61SettingsPagesTests
 
     [AvaloniaTest]
     [NonParallelizable]
+    public void Browse_repository_settings_should_save_session_refs_filters_verbatim_and_allow_clearing_them()
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.ConEmuTerminal.Value = "bash";
+        using FormBrowseRepoSettingsPage page = new();
+        page.LoadSettings();
+        TextBox filters = page.FindControl<TextBox>("txtSessionRefsFilters")!;
+        filters.Text.Should().Be(AppSettings.SessionRefsFilters.Value);
+        filters.AcceptsReturn.Should().BeFalse();
+        filters.TabIndex.Should().Be(7);
+
+        const string CustomFilters = "--exclude=\"refs/agents/**\"  --exclude=refs/sessions/**";
+        filters.Text = CustomFilters;
+        AppSettings.SessionRefsFilters.Value.Should().NotBe(CustomFilters);
+        page.SaveSettings();
+        AppSettings.SessionRefsFilters.Value.Should().Be(CustomFilters);
+
+        using FormBrowseRepoSettingsPage reopened = new();
+        reopened.LoadSettings();
+        TextBox reloaded = reopened.FindControl<TextBox>("txtSessionRefsFilters")!;
+        reloaded.Text.Should().Be(CustomFilters);
+        reloaded.Clear();
+        reopened.SaveSettings();
+        AppSettings.SessionRefsFilters.Value.Should().BeEmpty();
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
     public void Browse_repository_settings_should_roundtrip_all_values_and_panel_visibility()
     {
+        using AppSettingsTestScope settings = new();
         bool[] original =
         [
             AppSettings.ShowConEmuTab.Value,
@@ -336,6 +373,7 @@ public sealed class P61SettingsPagesTests
     [NonParallelizable]
     public void Browse_repository_settings_should_use_the_registered_shell_provider_contract()
     {
+        using AppSettingsTestScope settings = new();
         string originalTerminal = AppSettings.ConEmuTerminal.Value;
         try
         {
@@ -456,6 +494,66 @@ public sealed class P61SettingsPagesTests
 
     [AvaloniaTest]
     [NonParallelizable]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Shell_extension_checked_list_should_use_the_selected_and_disabled_native_row_caption(bool dark)
+    {
+        using AppSettingsTestScope settings = new();
+        ShellExtensionSettingsPage page = new();
+        page.LoadSettings();
+        Window window = new()
+        {
+            Width = 800,
+            Height = 580,
+            RequestedThemeVariant = dark ? ThemeVariant.Dark : ThemeVariant.Light,
+            Content = page,
+        };
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            ListBox list = page.FindControl<ListBox>("_NO_TRANSLATE_chlMenuEntries")!;
+            list.SelectedIndex = 1;
+            window.UpdateLayout();
+            Dispatcher.UIThread.RunJobs();
+            CheckBox check = page.GetTestAccessor().MenuEntries[1];
+            ContentPresenter caption = check.GetVisualDescendants().OfType<ContentPresenter>()
+                .Single(presenter => presenter.Name == "PART_ToggleCaption");
+            caption.Foreground.Should().BeAssignableTo<ISolidColorBrush>().Which.Color.Should().Be(dark ? Colors.Black : Colors.White);
+            page.GetTestAccessor().MenuEntries[0].IsChecked = true;
+            page.GetTestAccessor().MenuEntries[1].IsChecked = false;
+            page.GetTestAccessor().MenuEntries[2].IsChecked = null;
+            list.IsEnabled = false;
+            Dispatcher.UIThread.RunJobs();
+            Color checkedFill = Color.Parse(dark ? "#60CDFF" : "#005FB8");
+            Color disabledFill = Color.Parse(dark ? "#4A4A4A" : "#C3C3C3");
+            CheckBox first = page.GetTestAccessor().MenuEntries[0];
+            CheckBox mixed = page.GetTestAccessor().MenuEntries[2];
+            Indicator(first).Background.Should().BeAssignableTo<ISolidColorBrush>().Which.Color.Should().Be(checkedFill);
+            Glyph(first).Stroke.Should().BeAssignableTo<ISolidColorBrush>().Which.Color.Should().Be(dark ? Colors.Black : Colors.White);
+            Indicator(check).Background.Should().BeAssignableTo<ISolidColorBrush>().Which.Color.Should().Be(Color.Parse(dark ? "#242424" : "#F3F3F3"));
+            Indicator(check).BorderBrush.Should().BeAssignableTo<ISolidColorBrush>().Which.Color.Should().Be(Color.Parse(dark ? "#AAAAAA" : "#626262"));
+            Indicator(mixed).Background.Should().BeAssignableTo<ISolidColorBrush>().Which.Color.Should().Be(disabledFill);
+            Glyph(mixed).Stroke.Should().BeAssignableTo<ISolidColorBrush>().Which.Color.Should().Be(Color.Parse(dark ? "#969696" : "#FFFFFF"));
+            caption.Foreground.Should().BeAssignableTo<ISolidColorBrush>().Which.Color.Should().Be(Color.Parse(dark ? "#969696" : "#6D6D6D"));
+            list.IsEnabled = true;
+            Dispatcher.UIThread.RunJobs();
+            caption.Foreground.Should().BeAssignableTo<ISolidColorBrush>().Which.Color.Should().Be(dark ? Colors.Black : Colors.White);
+        }
+        finally
+        {
+            window.Close();
+        }
+
+        return;
+
+        static Border Indicator(CheckBox item) => item.GetVisualDescendants().OfType<Border>().Single(part => part.Name == "PART_Indicator");
+
+        static Avalonia.Controls.Shapes.Path Glyph(CheckBox item) => item.GetVisualDescendants().OfType<Avalonia.Controls.Shapes.Path>().Single(part => part.Name == "PART_CheckGlyph");
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
     public void Translation_chooser_should_list_English_and_commit_only_an_activated_selection()
     {
         string originalTranslation = AppSettings.Translation;
@@ -532,8 +630,8 @@ public sealed class P61SettingsPagesTests
             738,
             438,
             ("tlpnlMain", new Avalonia.Rect(8, 8, 722, 422)),
-            ("groupBox1", new Avalonia.Rect(11, 11, 716, 159)),
-            ("gbTabs", new Avalonia.Rect(11, 176, 716, 136)));
+            ("groupBox1", new Avalonia.Rect(11, 11, 716, 184)),
+            ("gbTabs", new Avalonia.Rect(11, 201, 716, 136)));
         AssertNativeLayout(
             new ShellExtensionSettingsPage(),
             1502,
@@ -648,6 +746,7 @@ public sealed class P61SettingsPagesTests
     [AvaloniaTest]
     public void Missing_pages_should_preserve_original_translation_keys()
     {
+        using TranslationTestScope translationScope = new("");
         ITranslation translation = Substitute.For<ITranslation>();
 
         BlameViewerSettingsPage blame = new();
@@ -667,6 +766,8 @@ public sealed class P61SettingsPagesTests
             nameof(CommitDialogSettingsPage), "groupBoxBehaviour", "Text", "Behaviour");
         translation.Received(1).AddTranslationItem(
             nameof(FormBrowseRepoSettingsPage), "gbTabs", "Text", "Tabs (restart required)");
+        translation.Received(1).AddTranslationItem(
+            nameof(FormBrowseRepoSettingsPage), "lblSessionRefsFilters", "Text", "Agentic session refs filters:");
         translation.Received(1).AddTranslationItem(
             nameof(ShellExtensionSettingsPage), "RegisterButton", "Text", "&Enable shell extension");
         translation.Received(1).AddTranslationItem(

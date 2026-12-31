@@ -316,6 +316,8 @@ public sealed partial class FormCommit : GitModuleForm
         HotkeysEnabled = true;
         LoadHotkeys(HotkeySettingsName);
 
+        // Only this ToolStripComboBox is explicitly scaled before the form scales its hosted items.
+        selectionFilter.ScaleSize();
         selectionFilter.ItemsSource = _selectionFilterHistory;
         selectionFilter.PropertyChanged += OnSelectionFilterTextChanged;
         selectionFilter.SelectionChanged += OnSelectionFilterIndexChanged;
@@ -351,7 +353,16 @@ public sealed partial class FormCommit : GitModuleForm
         ApplyCommitKind();
         ReloadChanges();
 
+        WorkaroundPaddingIncreaseBug();
+
         InitializeComplete();
+
+        void WorkaroundPaddingIncreaseBug()
+        {
+            // Avalonia expresses the source panels' one-device-pixel padding in DIPs.
+            GridSplitterTarget.SetPanelPadding(splitLeft, 1);
+            GridSplitterTarget.SetPanelPadding(splitRight, 1);
+        }
     }
 
     protected override void OnApplicationActivated()
@@ -711,7 +722,8 @@ public sealed partial class FormCommit : GitModuleForm
 
     private bool FocusSelectedDiff()
     {
-        SelectedDiff.Focus();
+        // Avalonia focuses the hosted editor through the viewer's focus adapter.
+        SelectedDiff.FocusViewer();
         return true;
     }
 
@@ -2391,9 +2403,11 @@ public sealed partial class FormCommit : GitModuleForm
 
     private void OpenConventionalCommitMenu(bool insertScope)
     {
+        // ShowAt raises Opening and populates the submenu before its selection is resolved.
+        MenuFlyout templates = (MenuFlyout)commitTemplatesToolStripMenuItem.Flyout!;
+        templates.ShowAt(commitTemplatesToolStripMenuItem);
+        MenuPopup.SelectSubMenuItem(templates, _conventionalCommitItem!, _feat);
         _insertScopeParentheses = insertScope;
-        commitTemplatesToolStripMenuItem_DropDownOpening(commitTemplatesToolStripMenuItem, EventArgs.Empty);
-        commitTemplatesToolStripMenuItem.Flyout?.ShowAt(commitTemplatesToolStripMenuItem);
     }
 
     private void Message_TextChanged(object? sender, EventArgs e)
@@ -2658,6 +2672,17 @@ public sealed partial class FormCommit : GitModuleForm
                 Message.SelectionStart = selectionStart;
                 Message.Focus();
             };
+
+            if (keyword == _feat)
+            {
+                string hotkey1 = GetShortcutKeyDisplayString(Command.ConventionalCommit_PrefixMessage);
+                string hotkey2 = GetShortcutKeyDisplayString(Command.ConventionalCommit_PrefixMessageWithScope);
+
+                // Avalonia renders the two bindings in the shared ToolStrip shortcut column.
+                string separator = !string.IsNullOrEmpty(hotkey1) && !string.IsNullOrEmpty(hotkey2) ? ", " : "";
+                WinFormsToolStripMenuSizer.SetShortcutDisplayString(item, hotkey1 + separator + hotkey2);
+            }
+
             _conventionalCommitItem.Items.Add(item);
         }
 
@@ -2673,7 +2698,11 @@ public sealed partial class FormCommit : GitModuleForm
         skipCi.Click += (_, _) => AddFooter("[skip ci]", keepCursorPosition: true);
         _conventionalCommitItem.Items.Add(skipCi);
         _conventionalCommitItem.Items.Add(new Separator());
-        MenuItem documentation = new() { Header = _conventionalCommitDocumentation.Text };
+        MenuItem documentation = new()
+        {
+            Header = _conventionalCommitDocumentation.Text,
+            Icon = new Image { Width = 16, Height = 16, Source = Properties.Images.Information },
+        };
         documentation.Click += (_, _) => OsShellUtil.OpenUrlInDefaultBrowser("https://www.conventionalcommits.org");
         _conventionalCommitItem.Items.Add(documentation);
         flyout.Items.Add(_conventionalCommitItem);
@@ -2915,6 +2944,7 @@ public sealed partial class FormCommit : GitModuleForm
 
         // Stop the throttled filtering: a pending callback would otherwise run after the form was
         // closed and access the detached list view.
+        toolbarSelectionFilter.Dispose();
         _selectionFilterSubscription?.Dispose();
         _selectionFilterSubject.Dispose();
         base.OnClosed(e);

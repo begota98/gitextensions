@@ -383,13 +383,14 @@ public sealed partial class PreviewabilityTests
             {
                 issues.Should().BeEmpty();
                 driver!.Checks.Should().Contain(check => check.Contains("#nextChangeButton pressed GitExtensionsNativeToolStripButtonPressedBrush"));
+                driver.Checks.Should().Contain(check => check.Contains("#encodingToolStripComboBox enabled GitExtensionsKnownColorControlBrush"));
                 driver.Checks.Should().Contain(check => check.Contains("#encodingToolStripComboBox selected foreground"));
                 driver.Checks.Should().Contain(check => check.Contains("FileViewerTextArea# focused selection"));
             }
 
             string? requiredCheck = Path.GetFileName(view.Path) switch
             {
-                "GitUI.SettingControlBindings.SettingControlBindingsCaptureSurface" => "#numberTextControl disabled background GitExtensionsControlBackgroundBrush",
+                "GitUI.SettingControlBindings.SettingControlBindingsCaptureSurface" => "#numberTextControl disabled background GitExtensionsNativeDisabledNumberEditBackgroundBrush",
                 "Dashboard.axaml" => "DashboardLinkLabel# caption pressed GitExtensionsDashboardLinkActiveBrush",
                 "UserRepositoriesList.axaml" => "#listView1 selected tile GitExtensionsDashboardStartBackgroundBrush",
                 "FormDiff.axaml" or "FormLog.axaml" => "FileViewerTextArea# focused selection GitExtensionsSelectionBackgroundBrush",
@@ -1088,7 +1089,8 @@ public sealed partial class PreviewabilityTests
         HyperlinkButton plain = new() { Content = "Privacy" };
         XhtmlTextBlock block = new();
         block.SetXHTMLText("Revision");
-        StackPanel content = new() { Children = { button, editor, link, number, plain, block } };
+        NativeToolStripTextBox author = new() { Width = 230, Classes = { "gitextensions-fixed-single" } };
+        StackPanel content = new() { Children = { button, editor, link, number, plain, block, author } };
         Window host = new() { Content = content };
         try
         {
@@ -1101,7 +1103,8 @@ public sealed partial class PreviewabilityTests
             driver.Checks.Should().Contain(entry => entry.Contains("pressed GitExtensionsControlPressedBackgroundBrush"));
             driver.Checks.Should().Contain(entry => entry.Contains("read only GitExtensionsReadOnlyTextInputBackgroundBrush"));
             driver.Checks.Should().Contain(entry => entry.Contains("pressed GitExtensionsNativeLinkActiveBrush"));
-            driver.Checks.Count(entry => entry.Contains("disabled arrow GitExtensionsDisabledForegroundBrush")).Should().Be(2);
+            driver.Checks.Count(entry => entry.Contains("fixed single rim GitExtensionsNativeFixedSingleBorderBrush")).Should().Be(2);
+            driver.Checks.Count(entry => entry.Contains("disabled arrow GitExtensionsNativeSpinnerDisabledArrowBrush")).Should().Be(2);
             block.SelectionStart.Should().Be(block.SelectionEnd);
             block.GetPlainText().Should().Be("Revision");
             editor.IsReadOnly.Should().BeTrue();

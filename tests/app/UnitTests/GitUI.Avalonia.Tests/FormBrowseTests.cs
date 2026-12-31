@@ -112,6 +112,7 @@ public sealed class FormBrowseTests
         ObjectId head = module.GetCurrentCheckout();
         GitUICommands commands = new(_serviceContainer, module);
         AppSettings.RevisionFilterDropdowns = [];
+        AppSettings.ShowGitStatusInBrowseToolbar.Value = true;
         using (FormBrowse browse = await OpenAsync())
         {
             FilterToolBar toolbar = browse.FindControl<FilterToolBar>("ToolStripFilters")!;
@@ -121,33 +122,38 @@ public sealed class FormBrowseTests
             Button primary = advanced.GetVisualDescendants().OfType<Button>().Single(button => button.Name == "PART_PrimaryButton");
             Button arrow = advanced.GetVisualDescendants().OfType<Button>().Single(button => button.Name == "PART_SecondaryButton");
 
-            // Revision loading can finish before the toolbar has its final hit target. Send a single
-            // click to the rendered primary, without pumping layout again between the probe and press.
-            Point point = default;
-            Visual? target = null;
-            await WaitUntilAsync(() =>
-            {
-                using WriteableBitmap? frame = browse.CaptureRenderedFrame();
-                if (!primary.IsEffectivelyEnabled || !primary.IsEffectivelyVisible || primary.Bounds.Width <= 0
-                    || primary.TranslatePoint(new Rect(primary.Bounds.Size).Center, browse) is not Point center)
-                {
-                    return false;
-                }
-
-                browse.MouseMove(center);
-                point = center;
-                target = browse.InputHitTest(point) as Visual;
-                return ReferenceEquals(target, primary) || (target is not null && primary.IsVisualAncestorOf(target));
-            }, () => $"Advanced Filter primary should be under the pointer at {point}, hit {target}");
             menu.Items.OfType<MenuItem>().Single(item => item.Name == "tsmiResetAllFilters").IsEnabled.Should().BeFalse();
             int clicks = 0;
             advanced.Click += (_, _) => clicks++;
             await EditAdvancedAsync(() =>
             {
+                using WriteableBitmap? frame = browse.CaptureRenderedFrame();
+                browse.toolStripButtonCommit.Bounds.Width.Should().Be(browse.toolStripButtonCommit.Width);
+                primary.IsEffectivelyEnabled.Should().BeTrue();
+                primary.IsEffectivelyVisible.Should().BeTrue();
+                Rect bounds = PrimaryBounds();
+                bounds.Width.Should().BeGreaterThan(0);
+                Point point = bounds.Center;
+                browse.MouseMove(point);
+                Visual? target = browse.InputHitTest(point) as Visual;
+                (ReferenceEquals(target, primary) || (target is not null && primary.IsVisualAncestorOf(target)))
+                    .Should().BeTrue($"Advanced Filter primary should be under the pointer at {point}, hit {target}");
+
                 browse.MouseDown(point, MouseButton.Left, RawInputModifiers.None);
-                browse.MouseUp(point, MouseButton.Left, RawInputModifiers.None);
+                try
+                {
+                    advanced.ButtonPressed.Should().BeTrue();
+                    PrimaryBounds().Should().Be(bounds, "the filter strip should stay in place through the first press");
+                }
+                finally
+                {
+                    browse.MouseUp(point, MouseButton.Left, RawInputModifiers.None);
+                }
+
                 clicks.Should().Be(1, "one primary click should reach Advanced Filter");
                 menu.IsOpen.Should().BeFalse("the empty filter opens the editor directly");
+
+                Rect PrimaryBounds() => new(primary.TranslatePoint(default, browse)!.Value, primary.Bounds.Size);
             }, expected: string.Empty, text: discarded, approve: false);
             status.Text.Should().Be("2 revisions");
             AppSettings.RevisionFilterDropdowns.Should().NotContain(discarded);
@@ -241,8 +247,13 @@ public sealed class FormBrowseTests
         {
             FormBrowse form = new(commands, new BrowseArguments()) { Width = 1650, Height = 880 };
             form.Show();
+            await form.JoinLoadOperationsForTestAsync().WaitAsync(TimeSpan.FromSeconds(20));
+
+            // The status monitor can widen Commit and move the filter strip after the grid has loaded both revisions.
             await WaitUntilAsync(() => form.RevisionGrid.SelectedRevision?.ObjectId == head
-                && form.RevisionGrid.FindControl<TextBlock>("lblLoadingStatus")!.Text == "2 revisions");
+                && form.RevisionGrid.FindControl<TextBlock>("lblLoadingStatus")!.Text == "2 revisions"
+                && form.toolStripButtonCommit.Content is "Commit (0)",
+                () => $"the clean two-commit repository should have loaded its toolbar status, got {form.toolStripButtonCommit.Content}");
             form.UpdateLayout();
             return form;
         }
@@ -462,9 +473,12 @@ public sealed class FormBrowseTests
                     .FirstOrDefault(row => row.DataContext is FileTreeNode { IsFolder: false } node && node.FullPath == name);
 
             string? RowIcon(string name)
-                => FindRow(name)?.GetVisualDescendants().OfType<Image>().FirstOrDefault()?.Source is Bitmap bitmap
-                    ? Fingerprint(bitmap)
+            {
+                IImage? source = FindRow(name)?.GetVisualDescendants().OfType<Image>().FirstOrDefault()?.Source;
+                return source is NativeTreeImageListImage.ScaledImage { Original: Bitmap file }
+                    ? Fingerprint(file)
                     : null;
+            }
         }
         finally
         {
@@ -834,11 +848,14 @@ public sealed class FormBrowseTests
                 Click(form, chooseFolder, MouseButton.Left);
                 controls.DefaultCloneDestination.Text.Should().Be(clonePath);
                 requests.Should().Be(2);
-                Click(form, controls.DefaultPullAction, MouseButton.Left);
+                PathIcon arrow = controls.DefaultPullAction.GetVisualDescendants().OfType<PathIcon>()
+                    .Single(icon => icon.Name == "DropDownGlyph");
+                Click(form, arrow, MouseButton.Left);
                 await WaitUntilAsync(() => controls.DefaultPullAction.IsDropDownOpen);
                 ComboBoxItem rebase = controls.DefaultPullAction.Items.OfType<ComboBoxItem>()
                     .Single(item => item.Tag is GitPullAction.Rebase);
                 Click(TopLevel.GetTopLevel(rebase)!, rebase, MouseButton.Left);
+                controls.DefaultPullAction.Text.Should().Be("Pull - rebase");
                 Click(form, form.FindControl<Button>("buttonOk")!, MouseButton.Left);
                 await WaitUntilAsync(() => !form.IsVisible);
             }
@@ -865,6 +882,7 @@ public sealed class FormBrowseTests
                 controls.MaxCommits.Value.Should().Be(maximumCommits);
                 controls.DefaultCloneDestination.Text.Should().Be(clonePath);
                 ((ComboBoxItem)controls.DefaultPullAction.SelectedItem!).Tag.Should().Be(GitPullAction.Rebase);
+                controls.DefaultPullAction.Text.Should().Be("Pull - rebase");
                 foreach ((string field, bool? value) in preferenceValues)
                 {
                     page.FindControl<CheckBox>(field)!.IsChecked.Should().Be(value);
@@ -1105,10 +1123,16 @@ public sealed class FormBrowseTests
                     TextBox name = page.FindControl<TextBox>("GlobalUserName")!;
                     TextBox email = page.FindControl<TextBox>("GlobalUserEmail")!;
                     TextBox commitTemplate = page.FindControl<TextBox>("txtCommitTemplatePath")!;
+                    ComboBox encodings = page.FindControl<ComboBox>("Global_FilesEncoding")!;
                     Click(form, header.FindControl<RadioButton>("EffectiveRB")!, MouseButton.Left);
                     page.ReadOnly.Should().BeTrue();
+                    encodings.IsEditable.Should().BeTrue();
+                    EditablePart(encodings).IsEffectivelyVisible.Should().BeTrue();
+                    EditablePart(encodings).IsEffectivelyEnabled.Should().BeFalse();
                     Click(form, header.FindControl<RadioButton>("LocalRB")!, MouseButton.Left);
                     page.ReadOnly.Should().BeFalse();
+                    EditablePart(encodings).IsEffectivelyEnabled.Should().BeTrue();
+                    EditablePart(encodings).Text.Should().BeNullOrEmpty();
                     Replace(form, name, "Local Name");
                     Replace(form, email, "local@example.test");
                     ComboBox editor = page.FindControl<ComboBox>("GlobalEditor")!;
@@ -1192,7 +1216,8 @@ public sealed class FormBrowseTests
                     Click(form, configureEncoding, MouseButton.Left);
                     encodingFailure.Should().BeNull();
                     AppSettings.AvailableEncodings.Keys.Should().Contain(Encoding.Unicode.WebName);
-                    ComboBox encodings = page.FindControl<ComboBox>("Global_FilesEncoding")!;
+                    Replace(form, EditablePart(encodings), "UTF");
+                    EditablePart(encodings).Text.Should().Be("UTF");
                     encodingChoice = encodings.Items.OfType<Encoding>()
                         .Single(candidate => candidate.CodePage == Encoding.Unicode.CodePage);
                     Point toggle = encodings.TranslatePoint(
@@ -1202,11 +1227,13 @@ public sealed class FormBrowseTests
                     await WaitUntilAsync(() => encodings.IsDropDownOpen
                         && encodings.ContainerFromItem(encodingChoice) is { IsEffectivelyVisible: true });
                     Control choice = encodings.ContainerFromItem(encodingChoice)!;
+                    choice.GetVisualDescendants().OfType<TextBlock>().Should().Contain(block => block.Text == encodingChoice.EncodingName);
                     TopLevel menu = TopLevel.GetTopLevel(choice)!;
                     Point pick = choice.TranslatePoint(new Rect(choice.Bounds.Size).Center, menu)!.Value;
                     menu.MouseDown(pick, MouseButton.Left);
                     menu.MouseUp(pick, MouseButton.Left);
                     encodings.SelectedItem.Should().Be(encodingChoice);
+                    EditablePart(encodings).Text.Should().Be(encodingChoice.EncodingName);
                     Button browse = page.FindControl<Button>("btnCommitTemplateBrowse")!;
                     string? initial = commitTemplate.Text;
                     Click(form, browse, MouseButton.Left);
@@ -1249,7 +1276,9 @@ public sealed class FormBrowseTests
                 TextBox name = page.FindControl<TextBox>("GlobalUserName")!;
                 name.Text.Should().Be("Local Name");
                 page.FindControl<TextBox>("txtCommitTemplatePath")!.Text.Should().Be(template);
-                (page.FindControl<ComboBox>("Global_FilesEncoding")!.SelectedItem as Encoding).Should().Be(encodingChoice);
+                ComboBox encodings = page.FindControl<ComboBox>("Global_FilesEncoding")!;
+                (encodings.SelectedItem as Encoding).Should().Be(encodingChoice);
+                EditablePart(encodings).Text.Should().Be(encodingChoice!.EncodingName);
                 page.FindControl<TextBox>("txtDiffToolCommand")!.Text.Should().Be("fixture-diff");
                 page.FindControl<TextBox>("txtMergeToolCommand")!.Text.Should().Be("fixture-merge");
                 Replace(reopened, name, "Unapproved");
@@ -2360,18 +2389,30 @@ public sealed class FormBrowseTests
                 .Should().NotBeEmpty().And.OnlyContain(icon => ReferenceEquals(icon.Background, transparent));
             form.TryFindResource("GitExtensionsKnownColorControlDarkBrush", form.ActualThemeVariant, out object? disabledText).Should().BeTrue();
             ((ISolidColorBrush)caption.Foreground!).Color.Should().Be(((ISolidColorBrush)disabledText!).Color);
-            form.TryFindResource("GitExtensionsNativeButtonDisabledBackgroundBrush", form.ActualThemeVariant, out object? disabledBackground).Should().BeTrue();
+            field.IsEditable.Should().BeTrue();
             Border surface = field.GetVisualDescendants().OfType<Border>().Single(border => border.Name == "Background");
-            ((ISolidColorBrush)surface.Background!).Color.Should().Be(((ISolidColorBrush)disabledBackground!).Color);
+            Border inset = field.GetVisualDescendants().OfType<Border>().Single(border => border.Name == "EditInset");
             TextBox editor = field.GetVisualDescendants().OfType<TextBox>().Single(textBox => textBox.Name == "PART_EditableTextBox");
             Border editorSurface = editor.GetVisualDescendants().OfType<Border>().Single(border => border.Name == "PART_BorderElement");
-            form.TryFindResource("GitExtensionsTextInputBackgroundBrush", form.ActualThemeVariant, out object? textInputBackground).Should().BeTrue();
-            ((ISolidColorBrush)editorSurface.Background!).Color.Should().Be(((ISolidColorBrush)textInputBackground!).Color);
+            CheckColor(surface.Background, "GitExtensionsNativeComboDisabledFaceBrush");
+            CheckColor(surface.BorderBrush, "GitExtensionsNativeComboDisabledBorderBrush");
+            inset.IsVisible.Should().BeTrue();
+            CheckColor(inset.Background, "GitExtensionsNativeComboDisabledEditBrush");
+            CheckColor(editor.Foreground, "GitExtensionsNativeComboDisabledTextBrush");
+            ((ISolidColorBrush)editorSurface.Background!).Color.A.Should().Be(0, "the editable combo paints its disabled field in the inset");
         }
 
         Click(form, header.FindControl<RadioButton>("LocalRB")!, MouseButton.Left);
         await WaitUntilAsync(() => field.IsEffectivelyEnabled);
+        CheckColor(field.GetVisualDescendants().OfType<Border>().Single(border => border.Name == "Background").Background,
+            "GitExtensionsNativeComboEditBackgroundBrush");
         Click(form, form.FindControl<Button>("buttonCancel")!, MouseButton.Left);
+
+        void CheckColor(IBrush? brush, string key)
+        {
+            form.TryFindResource(key, form.ActualThemeVariant, out object? expected).Should().BeTrue();
+            brush.Should().BeAssignableTo<ISolidColorBrush>().Which.Color.Should().Be(((ISolidColorBrush)expected!).Color);
+        }
     }
 
     [AvaloniaTest]
@@ -2557,6 +2598,36 @@ public sealed class FormBrowseTests
 
         static GitSettingsPage Page(FormSettings form)
             => form.GetTestAccessor().SettingsTreeView.SettingsPages.OfType<GitSettingsPage>().Single();
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    public async Task Scripts_settings_tree_navigation_should_focus_the_selected_script_after_sizing_the_command_column()
+    {
+        GitModule module = CreateRepositoryWithInitialCommit();
+        GitUICommands commands = new(_serviceContainer, module);
+        IScriptsManager scripts = _serviceContainer.GetRequiredService<IScriptsManager>();
+        scripts.GetScripts().Clear();
+        scripts.GetScripts().Add(new ScriptInfo { Name = "Example", Command = "git", Arguments = new string('W', 120) });
+        using FormSettings form = new(commands, HotkeysSettingsPage.GetPageReference()) { Width = 1000, Height = 790 };
+        form.Show();
+        try
+        {
+            TreeView tree = form.GetTestAccessor().SettingsTreeView.FindControl<TreeView>("treeView1")!;
+            await WaitUntilAsync(() => tree.SelectedItem is TreeViewItem { Tag: HotkeysSettingsPage });
+            TreeViewItem node = tree.GetVisualDescendants().OfType<TreeViewItem>().Single(item => item.Tag is ScriptsSettingsPage);
+            await ClickSettingsTreeItemAsync(form, node);
+            Dispatcher.UIThread.RunJobs();
+            form.UpdateLayout();
+            ListBox list = ((ScriptsSettingsPage)node.Tag!).FindControl<ListBox>("lvScripts")!;
+            list.SelectedIndex.Should().Be(0);
+            list.IsKeyboardFocusWithin.Should().BeTrue();
+            list.Scroll!.Extent.Width.Should().BeGreaterThan(list.Scroll.Viewport.Width + 100);
+        }
+        finally
+        {
+            form.Close();
+        }
     }
 
     [AvaloniaTest]
@@ -3614,6 +3685,61 @@ public sealed class FormBrowseTests
         finally
         {
             reopened.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    public async Task Browse_activation_should_skip_artificial_diff_refresh_while_a_process_dialog_is_open()
+    {
+        AppSettings.RefreshArtificialCommitOnApplicationActivated.Value = true;
+        GitUICommands commands = new(_serviceContainer, CreateRepositoryWithInitialCommit());
+        using FormBrowse browse = new(commands, new BrowseArguments());
+        browse.Show();
+        await browse.JoinLoadOperationsForTestAsync().WaitAsync(TimeSpan.FromSeconds(20));
+        Click(browse, browse.DiffTabPage, MouseButton.Left);
+        await WaitUntilAsync(() => browse.revisionDiff.IsEffectivelyVisible);
+
+        IRevisionGridInfo grid = Substitute.For<IRevisionGridInfo>();
+        grid.GetSelectedRevisions().Returns(Array.Empty<GitRevision>());
+        browse.revisionDiff.Bind(grid, Substitute.For<IRevisionGridUpdate>(), null, null, null);
+        using (IdleProcessDialog process = new(commands))
+        {
+            process.Show();
+            ActivateBrowse();
+            grid.DidNotReceive().GetSelectedRevisions();
+            process.Close();
+        }
+
+        ActivateBrowse();
+        grid.Received(1).GetSelectedRevisions();
+
+        void ActivateBrowse()
+        {
+            // Headless windows can stay active simultaneously. Deliver the native focus return.
+            RaiseNativeActivation(browse, active: false);
+            grid.ClearReceivedCalls();
+            RaiseNativeActivation(browse, active: true);
+            browse.IsActive.Should().BeTrue();
+        }
+    }
+
+    // The headless platform has no window manager. Raise the backend callbacks driven by WM_ACTIVATE on Windows.
+    private static void RaiseNativeActivation(Window window, bool active)
+    {
+        object impl = window.PlatformImpl!;
+        PropertyInfo callback = impl.GetType().GetInterfaces()
+            .Select(contract => contract.GetProperty(active ? "Activated" : "Deactivated"))
+            .First(property => property?.PropertyType == typeof(Action))!;
+        ((Action)callback.GetValue(impl)!).Invoke();
+    }
+
+    private sealed class IdleProcessDialog(IGitUICommands commands)
+        : FormProcess(commands, "version", commands.Module.WorkingDir, input: null, useDialogSettings: false)
+    {
+        // Only the open process window matters for activation. Do not start an external command.
+        protected override void OnRuntimeLoad(EventArgs e)
+        {
         }
     }
 
@@ -6694,7 +6820,8 @@ public sealed class FormBrowseTests
             dialog.Show();
             activeWindow = dialogHandle;
             ApplicationForms.ActiveForm.Should().BeSameAs(dialog);
-            RaiseNativeDeactivation(form);
+            RaiseNativeActivation(form, active: false);
+            Dispatcher.UIThread.RunJobs();
             shell.AddedButtons.Select(button => button.Enabled).Should().Equal(false, false, false, true);
 
             // Another application taking activation keeps them available for a repository.
@@ -6702,7 +6829,8 @@ public sealed class FormBrowseTests
             ApplicationForms.ActiveForm.Should().BeNull();
             form.Activate();
             Dispatcher.UIThread.RunJobs();
-            RaiseNativeDeactivation(form);
+            RaiseNativeActivation(form, active: false);
+            Dispatcher.UIThread.RunJobs();
             shell.AddedButtons.Select(button => button.Enabled).Should().Equal(!isDashboard, !isDashboard, !isDashboard, true);
         }
         finally
@@ -6714,18 +6842,6 @@ public sealed class FormBrowseTests
             WindowsCloseRequests.TestAccessor.Broadcast = previousBroadcast;
             ApplicationForms.TestAccessor.Handle = previousHandle;
             ApplicationForms.TestAccessor.ActiveWindow = previousActiveWindow;
-        }
-
-        // The headless platform has no window manager; raise the window implementation's own
-        // deactivation callback, which the native WM_ACTIVATE message drives on Windows.
-        static void RaiseNativeDeactivation(Window window)
-        {
-            object impl = typeof(TopLevel).GetProperty("PlatformImpl", BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance)!.GetValue(window)!;
-            PropertyInfo deactivated = impl.GetType().GetInterfaces()
-                .Select(contract => contract.GetProperty("Deactivated"))
-                .First(property => property?.PropertyType == typeof(Action))!;
-            ((Action)deactivated.GetValue(impl)!).Invoke();
-            Dispatcher.UIThread.RunJobs();
         }
 
         static string? HandlerName(ThumbnailToolBarButton button)
@@ -6974,6 +7090,68 @@ public sealed class FormBrowseTests
         {
             form.Close();
         }
+    }
+
+    [AvaloniaTest]
+    [TestCase(true, 96, 300, 300)]
+    [TestCase(false, 144, 522, 348)]
+    public async Task Browse_should_font_scale_only_the_unsaved_file_pane_when_first_shown(bool restoreDiff, int dpi, int distance, int restoredWidth)
+    {
+        AppSettings.ShowSplitViewLayout.Value = true;
+        AppSettings.CommitInfoPosition.Value = CommitInfoPosition.BelowList;
+        AppSettingsPath settings = new("FormBrowse.Avalonia");
+        string prefix = restoreDiff ? "revisionDiff.DiffSplitContainer" : "fileTree.DiffSplitContainer";
+        string[] suffixes = ["Size", "Distance", "Dpi", "FontSize", "Panel1Collapsed", "Panel2Collapsed"];
+        foreach (string panePrefix in new[] { "revisionDiff.DiffSplitContainer", "fileTree.DiffSplitContainer" })
+        {
+            foreach (string suffix in suffixes)
+            {
+                settings.SetValue(panePrefix + "_" + suffix, null);
+            }
+        }
+
+        settings.SetInt(prefix + "_Size", 1200);
+        settings.SetInt(prefix + "_Dpi", dpi);
+        settings.SetInt(prefix + "_Distance", distance);
+
+        using FormBrowse form = new(new GitUICommands(_serviceContainer, CreateRepositoryWithInitialCommit()), new BrowseArguments());
+        form.Show();
+        try
+        {
+            await form.JoinLoadOperationsForTestAsync().WaitAsync(TimeSpan.FromSeconds(30));
+            form.CommitInfoTabControl.SelectedItem = form.CommitInfoTabPage;
+            foreach (double scale in new[] { 1.5, 1.0, 1.5 })
+            {
+                form.SetRenderScaling(scale);
+                form.Width = 1200;
+                form.Height = 800;
+                CheckPane(form.revisionDiff, form.DiffTabPage, restoreDiff);
+                CheckPane(form.fileTree, form.TreeTabPage, !restoreDiff);
+                CheckPane(form.revisionDiff, form.DiffTabPage, restoreDiff);
+
+                void CheckPane(RevisionDiffControl pane, TabItem page, bool restored)
+                {
+                    form.CommitInfoTabControl.SelectedItem = page;
+                    Dispatcher.UIThread.RunJobs();
+                    form.UpdateLayout();
+                    Dispatcher.UIThread.RunJobs();
+                    form.UpdateLayout();
+                    Grid split = pane.HorizontalSplitter;
+                    int fontUnit = WinFormsTextMeasurer.GetFontAutoScaleWidth(split, scale);
+                    double expected = restored ? restoredWidth * scale : Math.Round(300d * fontUnit / 7);
+                    (split.ColumnDefinitions[0].ActualWidth * scale).Should().BeApproximately(expected, 0.01);
+                    (pane.FileStatusList.Bounds.Width * scale).Should().BeApproximately(expected, 0.01);
+                    split.ColumnDefinitions[1].ActualWidth.Should().Be(6);
+                }
+            }
+        }
+        finally
+        {
+            form.Close();
+        }
+
+        settings.GetInt(prefix + "_Distance").Should().Be(restoredWidth);
+        settings.GetInt(prefix + "_Dpi").Should().Be(96);
     }
 
     [AvaloniaTest]
@@ -8212,6 +8390,46 @@ public sealed class FormBrowseTests
             => node.FieldName == "toolStripSplitStash"
                 ? node
                 : node.Children.Select(FindStashOrNull).FirstOrDefault(child => child is not null);
+    }
+
+    [AvaloniaTest]
+    [Category("P8.6i.126")]
+    public void Browse_shell_should_use_native_menu_and_toolbar_device_pixel_heights()
+    {
+        using FormBrowse form = new() { Width = 1184, Height = 713 };
+        form.Show();
+        try
+        {
+            foreach ((double scale, int menuHeight, int toolbarHeight) in new[]
+            {
+                (1.0, 27, 27), (1.5, 41, 34), (1.0, 27, 27),
+            })
+            {
+                form.SetRenderScaling(scale);
+                Dispatcher.UIThread.RunJobs();
+                form.UpdateLayout();
+                double nativeTextHeight = WinFormsTextMeasurer.GetSystemMenuTextHeight(scale) * scale;
+                (form.mainMenuStrip.Bounds.Height * scale).Should().BeApproximately(menuHeight, 0.01,
+                    "the default native menu text is {0} device pixels and the row also contains its borders and padding", nativeTextHeight);
+                double expectedToolbarHeight = scale == 1 || OperatingSystem.IsWindows() ? toolbarHeight
+                    : Math.Max(Math.Round(16 * scale), nativeTextHeight) + 4 + Math.Round(scale) + Math.Round(2 * scale);
+                (form.FindControl<SourceControls.ToolStripPanel>("_topPanel")!.Bounds.Height * scale).Should().BeApproximately(expectedToolbarHeight, 0.01,
+                    "the native tool strip text is {0} device pixels plus its borders and margins", nativeTextHeight);
+                NativeToolStrip filters = form.ToolStripFilters.Strip;
+                foreach (ToolbarComboBox combo in filters.Items.OfType<ToolbarComboBox>())
+                {
+                    (filters.GetItemPreferredSize(combo).Height * scale).Should().BeApproximately(nativeTextHeight + 8, 0.01);
+                    if (filters.GetItemPlacement(combo) == NativeToolStripItemPlacement.Main)
+                    {
+                        (combo.Bounds.Height * scale).Should().BeApproximately(nativeTextHeight + 8, 0.01);
+                    }
+                }
+            }
+        }
+        finally
+        {
+            form.Close();
+        }
     }
 
     [AvaloniaTest]
@@ -10025,7 +10243,7 @@ public sealed class FormBrowseTests
             form.Show();
             RepoObjectsTree repoObjectsTree = form.FindControl<RepoObjectsTree>("repoObjectsTree")!;
             RepoObjectsTree.TestAccessor accessor = repoObjectsTree.GetTestAccessor();
-            IconSplitButton worktreeButton = form.FindControl<IconSplitButton>("toolStripWorktrees")!;
+            IconSplitButton worktreeButton = form.GetTestAccessor().ToolStripWorktrees;
 
             await WaitUntilAsync(() => accessor.TreeView.Items.OfType<TreeViewItem>()
                 .Any(item => HeaderText(item).StartsWith("Worktrees", StringComparison.Ordinal) && item.Items.Count == 2));
@@ -10037,18 +10255,35 @@ public sealed class FormBrowseTests
             root.Items.Cast<TreeViewItem>().Should().HaveCount(2);
 
             MenuFlyout flyout = (MenuFlyout)worktreeButton.Flyout!;
+
+            // Read the original image before the disabled menu template replaces it for painting.
+            IImage? currentIcon = null;
+            flyout.Opening += (_, _) => currentIcon = (flyout.Items.OfType<MenuItem>().FirstOrDefault(item => item.IsChecked)?.Icon as Image)?.Source;
             flyout.ShowAt(worktreeButton);
             Dispatcher.UIThread.RunJobs();
             MenuItem[] worktreeItems = flyout.Items.OfType<MenuItem>().Take(2).ToArray();
             worktreeItems.Should().HaveCount(2);
             worktreeItems[0].IsChecked.Should().BeTrue();
             worktreeItems[0].IsEnabled.Should().BeFalse();
+            currentIcon.Should().BeSameAs(Images.WorkTree);
+            worktreeItems[1].Icon.Should().BeOfType<Image>().Which.Source.Should().BeSameAs(Images.WorkTree);
             worktreeItems[1].Header!.ToString().Should().Contain("feature");
             worktreeItems[1].IsEnabled.Should().BeTrue();
-            flyout.Items.OfType<MenuItem>().Skip(2).Select(item => item.Header!.ToString()).Should().Equal(
+            MenuItem[] commands = flyout.Items.OfType<MenuItem>().Skip(2).ToArray();
+            commands.Select(item => item.Header!.ToString()).Should().Equal(
                 GitUI.TranslatedStrings.CreateWorktree,
                 GitUI.TranslatedStrings.PruneWorktrees,
                 GitUI.TranslatedStrings.ManageWorktrees);
+            commands[0].Icon.Should().BeOfType<Image>().Which.Source.Should().BeSameAs(Images.WorkTree);
+            commands[1].Icon.Should().BeNull();
+            commands[2].Icon.Should().BeNull();
+            flyout.Hide();
+
+            module.GitExecutable.RunCommand(new GitArgumentBuilder("worktree") { "remove", linkedPath.Quote() }).Should().BeTrue();
+            flyout.ShowAt(worktreeButton);
+            await WaitUntilAsync(() => flyout.Items.OfType<MenuItem>().Count() == 4);
+            flyout.IsOpen.Should().BeTrue();
+            flyout.Items.OfType<MenuItem>().First().IsChecked.Should().BeTrue();
             flyout.Hide();
         }
         finally
@@ -10146,8 +10381,15 @@ public sealed class FormBrowseTests
     [AvaloniaTest]
     [Category("P8.6i.126")]
     [NonParallelizable]
-    public void FormBrowse_should_publish_submodule_provider_updates_in_the_source_toolbar_menu()
+    [TestCase(Key.F12, PhysicalKey.F12, WinFormsShims.Keys.F12)]
+    [TestCase(Key.F5, PhysicalKey.F5, WinFormsShims.Keys.F5)]
+    public void FormBrowse_should_publish_submodule_provider_updates_in_the_source_toolbar_menu(Key key, PhysicalKey physicalKey, WinFormsShims.Keys shortcut)
     {
+        GetOpenCommandLog()?.Close();
+        IHotkeySettingsManager hotkeys = _serviceContainer.GetRequiredService<IHotkeySettingsManager>();
+        hotkeys.SaveSettings([new HotkeySettings(
+            FormBrowse.HotkeySettingsName,
+            new HotkeyCommand((int)FormBrowse.Command.GoToSubmodule, nameof(FormBrowse.Command.GoToSubmodule)) { KeyData = shortcut })]);
         GitModule module = CreateRepositoryWithInitialCommit();
         string childPath = Path.Combine(_workingDirectory, "child");
         Directory.CreateDirectory(childPath);
@@ -10207,6 +10449,20 @@ public sealed class FormBrowseTests
         form.ExecuteCommand(FormBrowse.Command.GoToSubmodule).Should().BeTrue();
         flyout.IsOpen.Should().BeTrue();
         flyout.Hide();
+        Dispatcher.UIThread.RunJobs();
+
+        form.PressKey(key, physicalKey);
+        Dispatcher.UIThread.RunJobs();
+        try
+        {
+            flyout.IsOpen.Should().BeTrue("the configured command precedes the static menu accelerator");
+            GetOpenCommandLog().Should().BeNull();
+        }
+        finally
+        {
+            GetOpenCommandLog()?.Close();
+            flyout.Hide();
+        }
     }
 
     [AvaloniaTest]
@@ -12086,8 +12342,17 @@ public sealed class FormBrowseTests
                 form.fileViewer.TextEditor.Text.Should().Contain("+second");
                 form.revisionDiff.FileViewer.TextEditor.TextArea.TextView.ScrollOffset.Y.Should().Be(0,
                     "a newly opened Diff tab should show the patch header before its changed lines");
-                form.revisionDiff.FileViewer.TextEditor.Options.AllowScrollBelowDocument.Should().BeFalse(
-                    "the source editor hides its vertical scrollbar when the short patch fits");
+                form.UpdateLayout();
+                AvaloniaEdit.Rendering.TextView view = form.revisionDiff.FileViewer.TextEditor.TextArea.TextView;
+                ScrollViewer scroll = view.FindAncestorOfType<ScrollViewer>()!;
+                view.DocumentHeight.Should().BeLessThan(scroll.Viewport.Height);
+                scroll.GetVisualDescendants().OfType<ScrollBar>().Single(bar => bar.Orientation == Avalonia.Layout.Orientation.Vertical)
+                    .IsEffectivelyVisible.Should().BeFalse("the source editor hides its vertical scrollbar when the short patch fits");
+                double row = view.DefaultLineHeight;
+                int pageLines = 1 + (int)(scroll.Viewport.Height / row);
+                double range = ((view.Document.LineCount + (pageLines * 2 / 3)) * row) + 1 - scroll.Viewport.Height;
+                scroll.ScrollBarMaximum.Y.Should().BeApproximately(Math.Max(0, range), 0.01,
+                    "the hidden bar keeps the original two-thirds page allowance");
                 Border toolbar = form.revisionDiff.FileViewer.FindControl<Border>("fileviewerToolbar")!;
                 ComboBox encoding = form.revisionDiff.FileViewer.FindControl<ComboBox>("encodingToolStripComboBox")!;
                 toolbar.IsVisible.Should().BeFalse();
@@ -12160,6 +12425,9 @@ public sealed class FormBrowseTests
             "the native TabPage retains a one-pixel side inset without an extra painted border");
         bitmap.GetPixel((int)pageOrigin.X + 10, (int)pageOrigin.Y).Should().Be(new SKColor(255, 255, 255),
             "WinForms places CommitInfo directly inside the TabPage display rectangle");
+        int pageBottom = (int)(pageOrigin.Y + pageHost.Bounds.Height);
+        bitmap.GetPixel((int)pageOrigin.X + 10, pageBottom).Should().Be(new SKColor(243, 243, 243),
+            "the Commit page must leave the native lower frame visible like Diff and File tree");
 
         CaptureNode root = new AvaloniaControlTreeReader(form, renderScale: 1)
             .ReadPrimary(form, new PixelSize(bitmap.Width, bitmap.Height)).Root;
@@ -12820,13 +13088,24 @@ public sealed class FormBrowseTests
                 form.GpgInfoTabPage.IsVisible.Should().BeTrue();
                 form.CommitInfoTabControl.Items.IndexOf(form.GpgInfoTabPage)
                     .Should().Be(form.CommitInfoTabControl.Items.IndexOf(form.TreeTabPage) + 1);
-                form.revisionGpgInfo1.Margin.Should().Be(new Thickness(1, 0, 1, 1));
+                ContentPresenter pageHost = form.CommitInfoTabControl.GetVisualDescendants().OfType<ContentPresenter>()
+                    .Single(presenter => presenter.Name == "PART_SelectedContentHost");
+                pageHost.Margin.Should().Be(new Thickness(1, 0, 1, 1));
                 _ = provider.DidNotReceive().LoadGpgInfoAsync(Arg.Any<GitRevision?>(), Arg.Any<CancellationToken>());
 
                 Click(form, form.GpgInfoTabPage, MouseButton.Left);
                 form.CommitInfoTabControl.SelectedItem.Should().BeSameAs(form.GpgInfoTabPage);
                 await WaitUntilAsync(() => completions.ContainsKey(headRevision.ObjectId));
+                form.GpgInfoTabPage.IsFocused.Should().BeTrue();
+                form.revisionGpgInfo1.IsKeyboardFocusWithin.Should().BeFalse();
+
+                form.PressKey(Key.D5, PhysicalKey.Digit5, RawInputModifiers.Control);
+                Dispatcher.UIThread.RunJobs();
+                form.CommitInfoTabControl.SelectedItem.Should().BeSameAs(form.GpgInfoTabPage);
                 form.revisionGpgInfo1.IsKeyboardFocusWithin.Should().BeTrue();
+                _ = provider.Received(1).LoadGpgInfoAsync(headRevision, Arg.Any<CancellationToken>());
+                form.revisionGpgInfo1.Bounds.Should().Be(new Rect(pageHost.Bounds.Size));
+                form.revisionGpgInfo1.Background.Should().BeNull("the native GPG host leaves the tab background visible");
                 form.revisionGpgInfo1.FindControl<TextBox>("txtCommitGpgInfo")!.Text.Should().Be(GitUI.TranslatedStrings.LoadingData);
                 cancellationTokens[headRevision.ObjectId].CanBeCanceled.Should().BeTrue();
 
@@ -13188,6 +13467,8 @@ public sealed class FormBrowseTests
             rebase.IsEnabled.Should().BeFalse("the selected HEAD has no other branch to rebase onto");
             rebaseInteractively.IsEnabled.Should().BeFalse();
             rebaseWithAdvancedOptions.IsEnabled.Should().BeFalse();
+            rebaseWithAdvancedOptions.InputGesture.Should().Be(new KeyGesture(Key.E, KeyModifiers.Control | KeyModifiers.Shift));
+            WinFormsToolStripMenuSizer.GetShortcutDisplayString(rebaseWithAdvancedOptions).Should().Be("Ctrl+Shift+E");
             rebaseOn.IsSubMenuOpen = false;
             contextMenu.Close();
         }

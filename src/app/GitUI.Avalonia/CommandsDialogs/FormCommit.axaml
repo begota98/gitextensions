@@ -16,9 +16,6 @@
         Foreground="{DynamicResource GitExtensionsKnownColorControlTextBrush}"
         Title="Commit">
   <Window.Styles>
-    <Style Selector="gitui|FileStatusList StackPanel#Toolbar">
-      <Setter Property="Background" Value="{DynamicResource GitExtensionsPaneBorderBrush}" />
-    </Style>
     <Style Selector="gitui|FileStatusList StackPanel#Toolbar Button,
                      gitui|FileStatusList StackPanel#Toolbar ToggleButton,
                      gitui|FileStatusList StackPanel#Toolbar compat|IconSplitButton,
@@ -27,33 +24,48 @@
     </Style>
   </Window.Styles>
   <Grid RowDefinitions="*,22">
+    <!-- Snap the three splitter tracks together. The panel contents keep the window's unrounded layout. -->
     <Grid x:Name="splitMain"
+          UseLayoutRounding="True"
           Grid.Row="0"
           ColumnDefinitions="397,6,*">
       <Grid x:Name="splitLeft"
             Grid.Column="0"
             Margin="6,6,0,6"
             RowDefinitions="268,6,*">
+        <!-- The source paints each SplitterPanel behind the one-pixel inset of its contents. -->
+        <Border Grid.Row="0" Classes="gitextensions-section" IsHitTestVisible="False" />
+        <Border Grid.Row="2" Classes="gitextensions-section" IsHitTestVisible="False" />
         <Grid x:Name="toolStripContainer1"
               Grid.Row="0"
+              UseLayoutRounding="False"
               Margin="1"
               RowDefinitions="Auto,*">
           <Grid x:Name="_topPanel"
                 Grid.Row="0">
-            <StackPanel x:Name="toolbarSelectionFilter"
-                        Height="25"
-                        Margin="2,0,0,0"
-                        Orientation="Horizontal"
-                        IsVisible="False">
-              <TextBlock x:Name="toolStripLabel1"
-                         Width="84"
-                         VerticalAlignment="Center"
-                         Text="Selection Filter" />
-              <ComboBox x:Name="selectionFilter"
-                        compat:TranslationCompat.TranslateToolTip="False"
-                        Width="121"
-                        IsEditable="True" />
-            </StackPanel>
+            <compat:NativeToolStrip x:Name="toolbarSelectionFilter"
+                                    Height="25"
+                                    Margin="3,0,0,0"
+                                    Padding="4,0,1,0"
+                                    HorizontalAlignment="Left"
+                                    Background="{DynamicResource GitExtensionsStandaloneToolStripBackgroundBrush}"
+                                    IsVisible="False">
+              <Label x:Name="toolStripLabel1"
+                     Classes="gitextensions-toolbar-label"
+                     Margin="0,1,0,2"
+                     Padding="0"
+                     HorizontalContentAlignment="Center"
+                     VerticalContentAlignment="Center"
+                     Content="Selection Filter" />
+              <compat:ToolbarComboBox x:Name="selectionFilter"
+                                      Classes="gitextensions-popup-combo"
+                                      compat:TranslationCompat.TranslateToolTip="False"
+                                      compat:NativeToolStrip.ItemIsControlHost="True"
+                                      compat:NativeToolStrip.ItemAutoSize="False"
+                                      compat:NativeToolStrip.ItemHeight="23"
+                                      Width="121"
+                                      IsEditable="True" />
+            </compat:NativeToolStrip>
           </Grid>
           <Grid x:Name="_bottomPanel"
                 Grid.RowSpan="2"
@@ -82,6 +94,7 @@
                       ResizeDirection="Rows" />
 
         <Grid Grid.Row="2"
+              UseLayoutRounding="False"
               Margin="1"
               RowDefinitions="28,*">
           <Grid x:Name="toolbarStaged"
@@ -130,6 +143,8 @@
                                Icon="{x:Static properties:Images.StageAll}"
                                IsEnabled="False" />
           </Grid>
+          <!-- Setting RenderMode.System after DrawBorder=false replaces the renderer that checks DrawBorder. -->
+          <compat:NativeToolStripEdge Grid.Row="0" />
           <Grid Grid.Row="1">
             <gitui:FileStatusList x:Name="Staged" SelectFirstItemOnSetItems="False" />
             <ProgressBar x:Name="LoadingStaged"
@@ -158,7 +173,10 @@
             Grid.Column="2"
             Margin="0,6,6,6"
             RowDefinitions="*,6,192">
+        <Border Grid.Row="0" Classes="gitextensions-section" IsHitTestVisible="False" />
+        <Border Grid.Row="2" Classes="gitextensions-section" IsHitTestVisible="False" />
         <Grid Grid.Row="0"
+              UseLayoutRounding="False"
               Margin="1">
           <editor:FileViewer x:Name="SelectedDiff" />
           <compat:IconButton x:Name="SolveMergeconflicts"
@@ -178,7 +196,9 @@
                       ResizeDirection="Rows" />
 
         <Grid x:Name="tableLayoutPanel1"
+              Background="{DynamicResource GitExtensionsKnownColorControlBrush}"
               Grid.Row="2"
+              UseLayoutRounding="False"
               Margin="1"
               ColumnDefinitions="Auto,*"
               RowDefinitions="28,*">
@@ -309,7 +329,7 @@
                         FlyoutPresenterClasses="gitextensions-toolstrip-flyout">
                   <Border Classes="gitextensions-toolstrip-flyout-body"
                           Width="315"
-                          Height="222"
+                          MinHeight="222"
                           Padding="0"
                           BorderThickness="1">
                     <StackPanel Spacing="0">
@@ -341,7 +361,8 @@
                                                 Header="Author: (Format: &quot;name &lt;mail&gt;&quot;)"
                                                 IsEnabled="False"
                                                 ToggleType="CheckBox" />
-                      <TextBox x:Name="toolAuthor"
+                      <compat:NativeToolStripTextBox x:Name="toolAuthor"
+                               Classes="gitextensions-fixed-single"
                                Width="230"
                                Height="23"
                                Margin="33,1,0,0"
@@ -353,7 +374,9 @@
                       <wf:ToolStripSeparator x:Name="toolStripSeparator14"
                                                  Height="6"
                                                  Margin="0" />
-                      <ComboBox x:Name="gpgSignCommitToolStripComboBox"
+                      <compat:ToolbarComboBox x:Name="gpgSignCommitToolStripComboBox"
+                                 Classes="gitextensions-popup-combo"
+                                 Background="{DynamicResource GitExtensionsControlBackgroundBrush}"
                                  compat:TranslationCompat.TranslateText="False"
                                  Width="230"
                                  Height="23"
@@ -364,11 +387,12 @@
                         <ComboBoxItem Content="Do not sign commit" />
                         <ComboBoxItem Content="Sign with default GPG" />
                         <ComboBoxItem Content="Sign with specific GPG" />
-                      </ComboBox>
-                      <TextBox x:Name="toolStripGpgKeyTextBox"
+                      </compat:ToolbarComboBox>
+                      <compat:NativeToolStripTextBox x:Name="toolStripGpgKeyTextBox"
+                               Classes="gitextensions-fixed-single"
                                Width="230"
                                Height="23"
-                               Margin="33,3,0,0"
+                               Margin="33,3,0,2"
                                HorizontalAlignment="Left"
                                IsVisible="False" />
                     </StackPanel>
@@ -399,6 +423,7 @@
                                Content="Create _branch"
                                ToolTip.Tip="Create branch" />
           </compat:NativeToolStrip>
+          <compat:NativeToolStripEdge Grid.Row="0" Grid.Column="1" />
 
           <Grid Grid.Row="1"
                 Grid.Column="1">
@@ -426,10 +451,12 @@
     <Border x:Name="commitStatusStrip"
             Grid.Row="1"
             Padding="1,0,11,0"
-            BorderBrush="{DynamicResource GitExtensionsPaneBorderBrush}"
+            Background="{DynamicResource GitExtensionsKnownColorControlBrush}"
+            BorderBrush="{DynamicResource GitExtensionsStatusStripTopBrush}"
             BorderThickness="0,1,0,0">
       <Grid ColumnDefinitions="*,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,1">
         <HyperlinkButton x:Name="commitAuthorStatus"
+                         Classes="gitextensions-hover-underline"
                          compat:TranslationCompat.TranslateToolTip="False"
                          Grid.Column="0"
                          Height="17"
@@ -442,11 +469,14 @@
                      Width="150"
                      Height="15"
                      IsVisible="False" />
-        <Image x:Name="toolStripStatusBranchIcon"
-               Grid.Column="2"
-               Width="17"
-               Height="17"
-               Source="{x:Static properties:Images.Branch}" />
+        <!-- The 17px ToolStripStatusLabel right-aligns a standard icon. An Image alone stretches it to the label size. -->
+        <Border Grid.Column="2" Width="17" Height="17">
+          <Image x:Name="toolStripStatusBranchIcon"
+                 Classes="gitextensions-icon-16"
+                 HorizontalAlignment="Right"
+                 VerticalAlignment="Center"
+                 Source="{x:Static properties:Images.Branch}" />
+        </Border>
         <TextBlock x:Name="branchNameLabel"
                    Grid.Column="3"
                    Height="17"
@@ -454,6 +484,7 @@
                    VerticalAlignment="Center"
                    Text="(Branch name)" />
         <HyperlinkButton x:Name="remoteNameLabel"
+                         Classes="gitextensions-hover-underline"
                          Grid.Column="4"
                          Margin="0,0,25,0"
                          Height="17"
@@ -497,6 +528,7 @@
                    Grid.Column="11"
                    Width="1"
                    Height="17" />
+        <compat:NativeStatusStripSizingGrip Grid.Column="11" Classes="gitextensions-commit-status-grip" />
       </Grid>
     </Border>
   </Grid>

@@ -89,10 +89,9 @@ public partial class FileViewerInternal : GitModuleControl, IFileViewer
         TextEditor.TextChanged += (sender, e) =>
         {
             UpdateValidationMarkers();
-            UpdateScrollBelowDocument();
             TextChanged?.Invoke(sender, e);
         };
-        TextEditor.LayoutUpdated += (_, _) => UpdateScrollBelowDocument();
+        TextEditor.LayoutUpdated += (_, _) => TextEditor.UpdateVerticalScrollBar();
         TextEditor.TextArea.SelectionChanged += SelectionManagerSelectionChanged;
         Vector lastScrollOffset = TextEditor.TextArea.TextView.ScrollOffset;
         TextEditor.TextArea.TextView.ScrollOffsetChanged += (_, _) =>
@@ -447,7 +446,7 @@ public partial class FileViewerInternal : GitModuleControl, IFileViewer
     {
         SetHighlightingStrategy(string.IsNullOrEmpty(syntax)
             ? null
-            : HighlightingManager.Instance.GetDefinition(syntax));
+            : SourceHighlightingDefinition.FindHighlighter(syntax));
     }
 
     public void SetHighlightingForFile(string filename)
@@ -471,10 +470,9 @@ public partial class FileViewerInternal : GitModuleControl, IFileViewer
                 : new CommitMessageHighlightingStrategy(module);
         }
 
-        string extension = Path.GetExtension(filename);
-        SetHighlightingStrategy(isGitMessage || string.IsNullOrEmpty(extension)
+        SetHighlightingStrategy(isGitMessage
             ? null
-            : HighlightingManager.Instance.GetDefinitionByExtension(extension), gitHighlightingStrategy);
+            : SourceHighlightingDefinition.FindHighlighterForFile(filename), gitHighlightingStrategy);
     }
 
     // Avalonia uses a syntax definition and a separate line transformer for Git files.
@@ -503,6 +501,11 @@ public partial class FileViewerInternal : GitModuleControl, IFileViewer
 
     public int GetSelectionPosition() => TextEditor.SelectionStart;
 
+    /// <summary>
+    /// Gets the caret offset, which may be at either end of a selection.
+    /// </summary>
+    public int GetCaretPosition() => TextEditor.CaretOffset;
+
     public int GetSelectionLength() => TextEditor.SelectionLength;
 
     public void EnableScrollBars(bool enable)
@@ -510,24 +513,6 @@ public partial class FileViewerInternal : GitModuleControl, IFileViewer
         ScrollBarVisibility visibility = enable ? ScrollBarVisibility.Auto : ScrollBarVisibility.Hidden;
         TextEditor.HorizontalScrollBarVisibility = visibility;
         TextEditor.VerticalScrollBarVisibility = visibility;
-    }
-
-    private void UpdateScrollBelowDocument()
-    {
-        TextView textView = TextEditor.TextArea.TextView;
-        if (textView.Bounds.Height <= 0 || textView.DefaultLineHeight <= 0)
-        {
-            return;
-        }
-
-        // The source editor hides its vertical bar when the complete document fits, but
-        // retains extra below-document travel for longer files. AvaloniaEdit's default
-        // extra travel would otherwise force a scrollbar even for a short patch.
-        bool allowScrollBelowDocument = textView.DocumentHeight > textView.Bounds.Height;
-        if (TextEditor.Options.AllowScrollBelowDocument != allowScrollBelowDocument)
-        {
-            TextEditor.Options.AllowScrollBelowDocument = allowScrollBelowDocument;
-        }
     }
 
     /// <summary>
@@ -754,12 +739,16 @@ public partial class FileViewerInternal : GitModuleControl, IFileViewer
 
     public int VScrollPosition
     {
-        get => (int)TextEditor.TextArea.TextView.ScrollOffset.Y;
+        get => (int)Math.Round(TextEditor.TextArea.TextView.ScrollOffset.Y * WinFormsTextMeasurer.GetRenderScaling(TextEditor));
         set
         {
             if (TextEditor.TextArea.FindAncestorOfType<ScrollViewer>() is { } scrollViewer)
             {
-                scrollViewer.Offset = new Vector(scrollViewer.Offset.X, value);
+                // VScrollPosition transfers device pixels between editors. Its programmatic limit
+                // is Maximum - LargeChange, one pixel before the inclusive wheel endpoint.
+                double scale = WinFormsTextMeasurer.GetRenderScaling(TextEditor);
+                double max = Math.Max(0, Math.Round(scrollViewer.ScrollBarMaximum.Y * scale) - 1);
+                FileViewerTextEditor.SetVerticalOffset(scrollViewer, Math.Min(max, value) / scale);
             }
         }
     }
@@ -826,9 +815,7 @@ public partial class FileViewerInternal : GitModuleControl, IFileViewer
                 // AvaloniaEdit's ScrollToLine can center its target. Set the viewport's top directly.
                 TextView textView = TextEditor.TextArea.TextView;
                 double top = textView.GetVisualTopByDocumentLine(Math.Min(documentLine, document.LineCount));
-
-                // AvaloniaEdit includes the previous row at its exact bottom edge.
-                scrollViewer.Offset = new Vector(scrollViewer.Offset.X, top > 0 ? Math.BitIncrement(top) : 0);
+                FileViewerTextEditor.SetVerticalOffset(scrollViewer, top);
             }
             else
             {
@@ -984,10 +971,14 @@ public partial class FileViewerInternal : GitModuleControl, IFileViewer
         {
             e.Handled = _continuousScrollEventManager?.RaiseTopScrollReached(e.KeyModifiers) == true;
         }
-        else if (e.Delta.Y < 0
-                 && textView.ScrollOffset.Y + textView.Bounds.Height >= textView.DocumentHeight)
+        else if (e.Delta.Y < 0 && TextEditor.IsAtBottom)
         {
             e.Handled = _continuousScrollEventManager?.RaiseBottomScrollReached(e.KeyModifiers) == true;
+        }
+
+        if (!e.Handled)
+        {
+            TextEditor.HandleMouseWheel(e);
         }
     }
 

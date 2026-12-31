@@ -450,7 +450,37 @@ public sealed class RepoObjectsTreeTests
             window.UpdateLayout();
             StackPanel toolbar = tree.FindControl<StackPanel>("leftPanelToolStrip")!;
             toolbar.Children.Should().HaveCount(7);
-            toolbar.Children.Should().OnlyContain(control => control.Bounds.Width == 23 && control.Bounds.Height == 22);
+            Grid search = tree.FindControl<Grid>("branchSearchPanel")!;
+            IconButton searchButton = tree.FindControl<IconButton>("btnSearch")!;
+            SearchControl<string> searchControl = tree.GetVisualDescendants().OfType<SearchControl<string>>().Single();
+            TextBox searchEdit = searchControl.GetVisualDescendants().OfType<TextBox>().Single();
+            foreach ((double scale, int width, int height, int stripHeight, int searchHeight, int buttonWidth, int buttonHeight, int editHeight) in new[]
+            {
+                (1.0, 23, 22, 25, 26, 26, 26, 23),
+                (1.25, 29, 24, 27, 29, 36, 26, 27),
+                (1.5, 34, 28, 33, 34, 42, 30, 31),
+                (1.0, 23, 22, 25, 26, 26, 26, 23),
+            })
+            {
+                window.SetRenderScaling(scale);
+                Dispatcher.UIThread.RunJobs();
+                window.UpdateLayout();
+                (toolbar.Bounds.Height * scale).Should().BeApproximately(stripHeight, 0.01);
+                (search.Bounds.Top * scale).Should().BeApproximately(stripHeight, 0.01);
+                (search.Bounds.Height * scale).Should().BeApproximately(searchHeight, 0.01);
+                (searchButton.Bounds.Width * scale).Should().BeApproximately(buttonWidth, 0.01);
+                (searchButton.Bounds.Height * scale).Should().BeApproximately(buttonHeight, 0.01);
+                (searchEdit.Bounds.Height * scale).Should().BeApproximately(editHeight, 0.01);
+                for (int index = 0; index < toolbar.Children.Count; index++)
+                {
+                    Control item = toolbar.Children[index];
+                    Point point = item.TranslatePoint(default, toolbar)!.Value;
+                    (point.X * scale).Should().BeApproximately(index * width, 0.01);
+                    (point.Y * scale).Should().BeApproximately(Math.Round(scale), 0.01);
+                    (item.Bounds.Width * scale).Should().BeApproximately(width, 0.01);
+                    (item.Bounds.Height * scale).Should().BeApproximately(height, 0.01);
+                }
+            }
         }
         finally
         {

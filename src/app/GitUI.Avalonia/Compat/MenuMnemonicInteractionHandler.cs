@@ -1,3 +1,4 @@
+using System.Reactive.Disposables;
 using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Controls.Platform;
@@ -13,9 +14,10 @@ namespace GitUI.Compat;
 ///  Supplies ToolStrip character mnemonics while retaining native menu activation and navigation.
 /// </summary>
 internal sealed class MenuMnemonicInteractionHandler(bool isContextMenu)
-    : DefaultMenuInteractionHandler(isContextMenu), IMenuInteractionHandler
+    : ToolStripMenuInteractionHandler(isContextMenu), IMenuInteractionHandler
 {
     private MenuBase? _menu;
+    private IDisposable? _disabledSelection;
     private KeyModifiers _modifiers;
     private string? _handledText;
     private TopLevel? _titleInputRoot;
@@ -29,6 +31,12 @@ internal sealed class MenuMnemonicInteractionHandler(bool isContextMenu)
         menu.AddHandler(InputElement.KeyDownEvent, PreviewKeyDown, RoutingStrategies.Tunnel);
         menu.AddHandler(InputElement.KeyUpEvent, PreviewKeyUp, RoutingStrategies.Tunnel);
         menu.AddHandler(InputElement.TextInputEvent, PreviewTextInput, RoutingStrategies.Tunnel);
+        menu.AddHandler(MenuItem.SubmenuOpenedEvent, OnSubmenuOpened);
+        if (menu is ContextMenu or MenuFlyoutPresenter)
+        {
+            _disabledSelection = WinFormsToolStripMenuSizer.TrackDisabledRows(menu, menu);
+        }
+
         if (menu is Menu && TopLevel.GetTopLevel(menu) is { } root)
         {
             _titleInputRoot = root;
@@ -46,6 +54,9 @@ internal sealed class MenuMnemonicInteractionHandler(bool isContextMenu)
         menu.RemoveHandler(InputElement.KeyDownEvent, PreviewKeyDown);
         menu.RemoveHandler(InputElement.KeyUpEvent, PreviewKeyUp);
         menu.RemoveHandler(InputElement.TextInputEvent, PreviewTextInput);
+        menu.RemoveHandler(MenuItem.SubmenuOpenedEvent, OnSubmenuOpened);
+        _disabledSelection?.Dispose();
+        _disabledSelection = null;
         if (_titleInputRoot is { } root)
         {
             root.RemoveHandler(InputElement.PointerReleasedEvent, PreviewTitleReleased);
@@ -60,6 +71,62 @@ internal sealed class MenuMnemonicInteractionHandler(bool isContextMenu)
         _menu = null;
         _modifiers = KeyModifiers.None;
         _handledText = null;
+    }
+
+    // Transient toolbar menus retain focus on a control outside the presenter.
+    internal IDisposable TrackOwnerInput(TopLevel root, MenuFlyoutPresenter presenter, Func<bool> isActive)
+    {
+        _modifiers = KeyModifiers.None;
+        _handledText = null;
+        root.AddHandler(InputElement.KeyDownEvent, OnKeyDown, RoutingStrategies.Tunnel);
+        root.AddHandler(InputElement.KeyUpEvent, OnKeyUp, RoutingStrategies.Tunnel);
+        root.AddHandler(InputElement.TextInputEvent, OnTextInput, RoutingStrategies.Tunnel);
+        return Disposable.Create(() =>
+        {
+            root.RemoveHandler(InputElement.KeyDownEvent, OnKeyDown);
+            root.RemoveHandler(InputElement.KeyUpEvent, OnKeyUp);
+            root.RemoveHandler(InputElement.TextInputEvent, OnTextInput);
+        });
+
+        bool FromOwner(RoutedEventArgs args)
+            => ReferenceEquals(_menu, presenter) && presenter.IsEffectivelyVisible && isActive()
+                && args.Source is Visual source && ReferenceEquals(TopLevel.GetTopLevel(source), root)
+                && GetMenuItem(source) is null
+                && !source.GetSelfAndVisualAncestors().Any(item => item is MenuBase or MenuItem);
+
+        void OnKeyDown(object? sender, KeyEventArgs args)
+        {
+            if (args.Key is not (Key.Escape or Key.LeftAlt or Key.RightAlt) && FromOwner(args))
+            {
+                ProcessKeyDown(args, presenter);
+            }
+        }
+
+        void OnKeyUp(object? sender, KeyEventArgs args)
+        {
+            if (FromOwner(args))
+            {
+                PreviewKeyUp(sender, args);
+            }
+        }
+
+        void OnTextInput(object? sender, TextInputEventArgs args)
+        {
+            if (FromOwner(args))
+            {
+                ProcessTextInput(args, presenter, consumeUnmatched: true);
+            }
+        }
+    }
+
+    private static void OnSubmenuOpened(object? sender, RoutedEventArgs e)
+    {
+        // A submenu's rows render in its popup, outside the menu title's hit-test area.
+        if (e.Source is MenuItem { IsSubMenuOpen: true } owner
+            && owner.GetVisualDescendants().OfType<Popup>().FirstOrDefault(popup => ReferenceEquals(popup.TemplatedParent, owner))?.Child is { } surface)
+        {
+            _ = WinFormsToolStripMenuSizer.TrackDisabledRows(owner, surface);
+        }
     }
 
     private void PreviewTitlePressed(object? sender, PointerPressedEventArgs e)
@@ -112,10 +179,18 @@ internal sealed class MenuMnemonicInteractionHandler(bool isContextMenu)
     }
 
     private void PreviewKeyDown(object? sender, KeyEventArgs e)
+        => ProcessKeyDown(e, e.Source);
+
+    private void ProcessKeyDown(KeyEventArgs e, object? mnemonicSource)
     {
         _modifiers = e.KeyModifiers;
         _handledText = null;
-        if (e.Key == Key.Escape && GetMenuItem(e.Source) is { IsTopLevel: false, IsSubMenuOpen: true } owner)
+        if (_menu is ContextMenu or MenuFlyoutPresenter && MenuPopup.IsAltPress(e))
+        {
+            _menu.Close();
+            e.Handled = true;
+        }
+        else if (e.Key == Key.Escape && GetMenuItem(e.Source) is { IsTopLevel: false, IsSubMenuOpen: true } owner)
         {
             // Pointer expansion can leave focus on the submenu owner. ToolStrip closes the
             // active dropdown and restores that owner's selection on the previous level.
@@ -124,7 +199,7 @@ internal sealed class MenuMnemonicInteractionHandler(bool isContextMenu)
             e.Handled = true;
         }
         else if (e.KeyModifiers.HasFlag(KeyModifiers.Alt)
-            && e.KeySymbol is { Length: 1 } text && ProcessMnemonic(e.Source, text[0]))
+            && e.KeySymbol is { Length: 1 } text && ProcessMnemonic(mnemonicSource, text[0]))
         {
             _handledText = text;
             e.Handled = true;
@@ -138,6 +213,9 @@ internal sealed class MenuMnemonicInteractionHandler(bool isContextMenu)
     }
 
     private void PreviewTextInput(object? sender, TextInputEventArgs e)
+        => ProcessTextInput(e, e.Source, consumeUnmatched: false);
+
+    private void ProcessTextInput(TextInputEventArgs e, object? mnemonicSource, bool consumeUnmatched)
     {
         if (e.Text is not { Length: 1 } text)
         {
@@ -152,7 +230,10 @@ internal sealed class MenuMnemonicInteractionHandler(bool isContextMenu)
         }
 
         _handledText = null;
-        e.Handled = ProcessMnemonic(e.Source, text[0]);
+
+        // WinForms keeps ordinary character input in an open transient menu even if no row matches.
+        e.Handled = ProcessMnemonic(mnemonicSource, text[0])
+            || (consumeUnmatched && !char.IsControl(text[0]) && (_modifiers & (KeyModifiers.Control | KeyModifiers.Meta)) == 0);
     }
 
     internal void ActivateAccessKey(MenuItem item)

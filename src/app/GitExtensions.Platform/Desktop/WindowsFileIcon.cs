@@ -4,15 +4,16 @@ namespace GitExtensions.Platform.Desktop;
 
 internal static class WindowsFileIcon
 {
-    private const uint DiNormal = 0x0003;
-    private const uint DibRgbColors = 0;
     private const uint FileAttributeNormal = 0x00000080;
     private const uint ShgfiIcon = 0x00000100;
-    private const uint ShgfiSmallIcon = 0x00000001;
+    private const uint ShgfiLargeIcon = 0;
     private const uint ShgfiUseFileAttributes = 0x00000010;
-    internal const int IconSize = 16;
+    private const int SmCxIcon = 11;
 
-    internal static byte[]? Get(string relativeFilePath)
+    // SHGetFileInfo sizes SHGFI_LARGEICON against SM_CXICON unless SHGFI_SHELLICONSIZE is requested.
+    internal static int GetLargeIconSize() => GetSystemMetrics(SmCxIcon);
+
+    internal static byte[]? Get(string relativeFilePath, int size)
     {
         ShFileInfo fileInfo = default;
         nuint result = SHGetFileInfo(
@@ -20,73 +21,24 @@ internal static class WindowsFileIcon
             FileAttributeNormal,
             ref fileInfo,
             (uint)Marshal.SizeOf<ShFileInfo>(),
-            ShgfiIcon | ShgfiSmallIcon | ShgfiUseFileAttributes);
-        if (result == 0 || fileInfo.Icon == IntPtr.Zero)
+            ShgfiIcon | ShgfiLargeIcon | ShgfiUseFileAttributes);
+        if (fileInfo.Icon == IntPtr.Zero)
         {
             return null;
         }
 
         try
         {
-            return CopyIcon(fileInfo.Icon);
+            return result == 0 ? null : WindowsIconBitmap.CopyIcon(fileInfo.Icon, size);
         }
         finally
         {
-            DestroyIcon(fileInfo.Icon);
+            WindowsIconBitmap.DestroyIcon(fileInfo.Icon);
         }
     }
 
-    private static byte[]? CopyIcon(IntPtr icon)
-    {
-        BitmapInfo bitmapInfo = new()
-        {
-            Header = new BitmapInfoHeader
-            {
-                Size = (uint)Marshal.SizeOf<BitmapInfoHeader>(),
-                Width = IconSize,
-                Height = -IconSize,
-                Planes = 1,
-                BitCount = 32,
-                Compression = 0,
-                SizeImage = IconSize * IconSize * 4,
-            },
-        };
-        IntPtr bits;
-        IntPtr bitmap = CreateDIBSection(IntPtr.Zero, ref bitmapInfo, DibRgbColors, out bits, IntPtr.Zero, 0);
-        if (bitmap == IntPtr.Zero || bits == IntPtr.Zero)
-        {
-            return null;
-        }
-
-        IntPtr deviceContext = CreateCompatibleDC(IntPtr.Zero);
-        if (deviceContext == IntPtr.Zero)
-        {
-            DeleteObject(bitmap);
-            return null;
-        }
-
-        IntPtr previous = SelectObject(deviceContext, bitmap);
-        try
-        {
-            int byteCount = IconSize * IconSize * 4;
-            byte[] transparent = new byte[byteCount];
-            Marshal.Copy(transparent, 0, bits, byteCount);
-            if (!DrawIconEx(deviceContext, 0, 0, icon, IconSize, IconSize, 0, IntPtr.Zero, DiNormal))
-            {
-                return null;
-            }
-
-            byte[] pixels = new byte[byteCount];
-            Marshal.Copy(bits, pixels, 0, byteCount);
-            return pixels;
-        }
-        finally
-        {
-            SelectObject(deviceContext, previous);
-            DeleteDC(deviceContext);
-            DeleteObject(bitmap);
-        }
-    }
+    [DllImport("user32.dll")]
+    private static extern int GetSystemMetrics(int index);
 
     [DllImport("shell32.dll", CharSet = CharSet.Unicode)]
     private static extern nuint SHGetFileInfo(
@@ -95,46 +47,6 @@ internal static class WindowsFileIcon
         ref ShFileInfo fileInfo,
         uint fileInfoSize,
         uint flags);
-
-    [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool DestroyIcon(IntPtr icon);
-
-    [DllImport("user32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool DrawIconEx(
-        IntPtr deviceContext,
-        int x,
-        int y,
-        IntPtr icon,
-        int width,
-        int height,
-        uint step,
-        IntPtr flickerFreeBrush,
-        uint flags);
-
-    [DllImport("gdi32.dll")]
-    private static extern IntPtr CreateCompatibleDC(IntPtr deviceContext);
-
-    [DllImport("gdi32.dll")]
-    private static extern IntPtr CreateDIBSection(
-        IntPtr deviceContext,
-        ref BitmapInfo bitmapInfo,
-        uint usage,
-        out IntPtr bits,
-        IntPtr section,
-        uint offset);
-
-    [DllImport("gdi32.dll")]
-    private static extern IntPtr SelectObject(IntPtr deviceContext, IntPtr value);
-
-    [DllImport("gdi32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool DeleteDC(IntPtr deviceContext);
-
-    [DllImport("gdi32.dll")]
-    [return: MarshalAs(UnmanagedType.Bool)]
-    private static extern bool DeleteObject(IntPtr value);
 
     [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
     private struct ShFileInfo
@@ -148,28 +60,5 @@ internal static class WindowsFileIcon
 
         [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 80)]
         public string TypeName;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct BitmapInfo
-    {
-        public BitmapInfoHeader Header;
-        public uint Colors;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct BitmapInfoHeader
-    {
-        public uint Size;
-        public int Width;
-        public int Height;
-        public ushort Planes;
-        public ushort BitCount;
-        public uint Compression;
-        public int SizeImage;
-        public int XPixelsPerMeter;
-        public int YPixelsPerMeter;
-        public uint ColorsUsed;
-        public uint ColorsImportant;
     }
 }

@@ -12,6 +12,7 @@ using GitExtensions.Extensibility.Extensions;
 using GitExtensions.Extensibility.Git;
 using GitUI;
 using GitUI.CommandsDialogs.BrowseDialog;
+using GitUI.Compat;
 using GitUI.Properties;
 using GitUI.UserControls;
 using GitUI.UserControls.RevisionGrid;
@@ -293,6 +294,33 @@ public sealed class RevisionGridSupportTests
         finally
         {
             releaseOldReader.Set();
+            control.CancelBackgroundTasks();
+        }
+    }
+
+    [AvaloniaTest]
+    public void Refresh_should_cancel_the_reader_when_a_loading_callback_throws()
+    {
+        using AppSettingsTestScope settings = new();
+        using ReferenceRepository repository = new();
+        repository.CreateCommit("Cancelled load");
+        IGitUICommandsSource source = CreateUICommandsSource();
+        source.UICommands.Module.Returns(repository.Module);
+        RevisionGridControl control = new() { UICommandsSource = source };
+        control.RevisionsLoading += (_, _) => throw new InvalidOperationException("Callback failed");
+        try
+        {
+            Action refresh = () => control.PerformRefreshRevisions(repository.Module.GetRefs);
+            refresh.Should().Throw<InvalidOperationException>().WithMessage("Callback failed");
+            control.GetNativeTestAccessor().JoinBackgroundOperations();
+            Dispatcher.UIThread.RunJobs();
+
+            control.GetTestAccessor().IsDataLoadComplete.Should().BeTrue();
+            control.GetRevision(repository.Module.GetCurrentCheckout()).Should().BeNull();
+            control.revisionPage.Content.Should().BeOfType<ErrorControl>();
+        }
+        finally
+        {
             control.CancelBackgroundTasks();
         }
     }
@@ -638,7 +666,7 @@ public sealed class RevisionGridSupportTests
         ContextMenu contextMenu = control.FindControl<ContextMenu>("mainContextMenu")
             ?? throw new InvalidOperationException("The revision context menu was not created.");
 
-        contextMenu.MinWidth.Should().Be(266);
+        contextMenu.MinWidth.Should().Be(0, "the source sets Size but leaves MinimumSize empty");
         contextMenu.Width.Should().Be(double.NaN, "the menu must measure the full caption and shortcut together");
         contextMenu.Items.OfType<Control>().Select(item => item.Name).Should().Equal(
             "markRevisionAsBadToolStripMenuItem",
@@ -706,6 +734,58 @@ public sealed class RevisionGridSupportTests
             "compareToBaseToolStripMenuItem",
             "compareToWorkingDirectoryMenuItem",
             "compareSelectedCommitsMenuItem");
+    }
+
+    [AvaloniaTest]
+    [TestCase(1.0)]
+    [TestCase(1.5)]
+    public void Revision_grid_context_menu_should_resize_with_its_commands_and_shortcuts(double scale)
+    {
+        RevisionGridControl control = new();
+        GitUI.Compat.WinFormsControls.ContextMenuStrip menu = control.FindControl<GitUI.Compat.WinFormsControls.ContextMenuStrip>("mainContextMenu")!;
+        MenuItem commit = control.FindControl<MenuItem>("commitToolStripMenuItem")!;
+        MenuItem reset = control.FindControl<MenuItem>("resetCurrentBranchToHereToolStripMenuItem")!;
+        Window window = new() { Width = 500, Height = 240, Content = control };
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            menu.Items.Clear();
+            menu.Items.Add(commit);
+            commit.IsVisible = true;
+            double compact = OpenAndMeasure();
+            compact.Should().BeLessThan(266, "the 100% full menu width is not a minimum for other command sets");
+
+            menu.Items.Add(reset);
+            reset.IsVisible = false;
+            double expanded = OpenAndMeasure();
+            expanded.Should().BeGreaterThan(compact);
+            reset.InputGesture = new KeyGesture(Key.R, KeyModifiers.Control | KeyModifiers.Shift);
+            OpenAndMeasure().Should().BeGreaterThan(expanded);
+            menu.Items.Remove(reset);
+            OpenAndMeasure().Should().BeApproximately(compact, 1);
+        }
+        finally
+        {
+            menu.Close();
+            window.Close();
+        }
+
+        double OpenAndMeasure()
+        {
+            menu.Open(control._gridView);
+            Dispatcher.UIThread.RunJobs();
+            WinFormsToolStripMenuSizer.ApplyContextMenu(menu, scale);
+            Dispatcher.UIThread.RunJobs();
+            TopLevel.GetTopLevel(menu)!.UpdateLayout();
+            NativeToolStripDropDownLayout.Group group = new(menu, [.. menu.Items.OfType<Control>()], null, null, scale);
+            commit.MinWidth.Should().BeApproximately(group.ItemSize.Width, 0.01);
+            double width = menu.Bounds.Width;
+            width.Should().BeGreaterThanOrEqualTo(commit.MinWidth);
+            menu.Close();
+            Dispatcher.UIThread.RunJobs();
+            return width;
+        }
     }
 
     [AvaloniaTest]

@@ -28,6 +28,8 @@ using GitUI.CommandsDialogs.BrowseDialog;
 using GitUI.Compat;
 using NSubstitute;
 using ResourceManager;
+using MessageButtons = GitExtensions.Shims.WinForms.MessageBoxButtons;
+using MessageResult = GitExtensions.Shims.WinForms.DialogResult;
 using WinFormsShims = GitExtensions.Shims.WinForms;
 
 namespace GitExtensionsTests;
@@ -188,6 +190,282 @@ public sealed class ModalDialogTests
         ownerClicks.Should().Be(1);
         modelessClicks.Should().Be(3);
     }
+
+    [AvaloniaTest]
+    [TestCase(MessageButtons.OK, false)]
+    [TestCase(MessageButtons.OKCancel, false)]
+    [TestCase(MessageButtons.YesNo, true)]
+    [TestCase(MessageButtons.AbortRetryIgnore, true)]
+    public void Message_box_should_size_to_its_content_and_restrict_native_close(MessageButtons buttons, bool restricted)
+    {
+        using TestForm owner = new();
+        owner.Show();
+        double width = 0;
+        bool? cancelled = null;
+        Exception? inputError = null;
+        using IDisposable observer = DialogTestSupport.OnMessageBoxOpened(dialog =>
+        {
+            try
+            {
+                width = dialog.ClientSize.Width;
+                dialog.Icon.Should().BeNull();
+                dialog.Classes.Contains(SystemDialogChrome.DisabledCloseClass).Should().Be(restricted);
+                Button[] actions = dialog.GetVisualDescendants().OfType<Button>().Where(button => button.Classes.Contains("gitextensions-dialog-action")).ToArray();
+                actions.Should().NotBeEmpty();
+                foreach (Button button in actions)
+                {
+                    button.MinWidth.Should().Be(75);
+                    button.MinHeight.Should().Be(23);
+                }
+
+                WinFormsTextMeasurer.GetSystemDialogFontHeight(1).Should().Be(13);
+                int scaledFontHeight = OperatingSystem.IsWindows() ? 23 : 20;
+                WinFormsTextMeasurer.GetSystemDialogFontHeight(1.5).Should().Be(scaledFontHeight);
+                dialog.SetRenderScaling(1.5);
+                Dispatcher.UIThread.RunJobs();
+                foreach (Button button in actions)
+                {
+                    (button.MinHeight * 1.5).Should().Be(Math.Round(14d * scaledFontHeight / 8, MidpointRounding.AwayFromZero));
+                }
+
+                dialog.SetRenderScaling(1);
+                cancelled = FindAndReplaceTestSupport.HandleClosing(dialog, WindowCloseReason.WindowClosing);
+            }
+            catch (Exception exception)
+            {
+                inputError = exception;
+            }
+            finally
+            {
+                if (dialog.IsVisible)
+                {
+                    dialog.Close();
+                }
+            }
+        });
+
+        AvaloniaMessageBoxHost host = new(new ClassicDesktopStyleApplicationLifetime());
+        host.Show(owner, "Continue?", "Confirmation", buttons, WinFormsShims.MessageBoxIcon.Question, WinFormsShims.MessageBoxDefaultButton.Button1);
+        inputError.Should().BeNull();
+        width.Should().BeLessThan(320);
+        cancelled.Should().Be(restricted);
+    }
+
+    [AvaloniaTest]
+    public void Message_box_should_center_on_the_owners_screen_and_keep_the_modal_owner()
+    {
+        using TestForm owner = new()
+        {
+            Width = 240,
+            Height = 180,
+            WindowStartupLocation = WindowStartupLocation.Manual,
+            Position = new PixelPoint(60, 75),
+        };
+        owner.Show();
+        Exception? failure = null;
+        using IDisposable observer = DialogTestSupport.OnMessageBoxOpened(dialog =>
+        {
+            try
+            {
+                dialog.Owner.Should().BeSameAs(owner);
+                dialog.WindowStartupLocation.Should().Be(WindowStartupLocation.CenterScreen);
+                Screen screen = owner.Screens.ScreenFromWindow(owner)!;
+                PixelSize size = PixelSize.FromSize(dialog.FrameSize ?? dialog.ClientSize, dialog.RenderScaling);
+                SystemDialogChrome.GetCenteredPosition(screen.Bounds, size)
+                    .Should().Be(dialog.Position);
+                dialog.Position.Should().NotBe(owner.Position);
+            }
+            catch (Exception exception)
+            {
+                failure = exception;
+            }
+            finally
+            {
+                dialog.AnswerMessageBox(accept: true);
+            }
+        });
+
+        AvaloniaMessageBoxHost host = new(new ClassicDesktopStyleApplicationLifetime());
+        host.Show(owner, "Continue?", "Confirmation", MessageButtons.YesNo,
+            WinFormsShims.MessageBoxIcon.Question, WinFormsShims.MessageBoxDefaultButton.Button1).Should().Be(MessageResult.Yes);
+        failure.Should().BeNull();
+        owner.IsVisible.Should().BeTrue();
+    }
+
+    [Test]
+    public void System_dialog_placement_should_center_the_portable_frame_in_the_screen_bounds()
+    {
+        PixelRect monitor = new(100, 200, 1000, 800);
+        SystemDialogChrome.GetCenteredPosition(monitor, new PixelSize(284, 180)).Should().Be(new PixelPoint(458, 510));
+    }
+
+    [TestCase(267, 120, 23, 1, 3, 827, 527)]
+    [TestCase(396, 204, 34, 1, 3, 763, 480)]
+    [TestCase(248, 120, 23, 1, 3, 836, 527)]
+    [TestCase(371, 204, 34, 1, 3, 774, 480)]
+    public void System_dialog_placement_should_follow_the_native_template_center(
+        int width, int height, int caption, int border, int fixedFrame, int x, int y)
+    {
+        PixelPoint actual = SystemDialogChrome.GetNativeMessageBoxPosition(new PixelRect(0, 0, 1920, 1200),
+            new PixelSize(width, height), caption, border, fixedFrame);
+        actual.X.Should().BeInRange(x - 1, x + 1);
+        actual.Y.Should().Be(y);
+    }
+
+    [AvaloniaTest]
+    public void Message_box_placement_should_defer_to_the_wayland_transient_owner()
+    {
+        LinuxDesktopBackend.Backend? previous = LinuxDesktopBackend.Selected;
+        LinuxDesktopBackend.Selected = LinuxDesktopBackend.Backend.Wayland;
+        try
+        {
+            using TestForm owner = new();
+            Window owned = new();
+            Window ownerless = new();
+            SystemDialogChrome.ConfigureMessageBoxPlacement(owned, owner);
+            SystemDialogChrome.ConfigureMessageBoxPlacement(ownerless, null);
+            owned.WindowStartupLocation.Should().Be(WindowStartupLocation.CenterOwner);
+            ownerless.WindowStartupLocation.Should().Be(WindowStartupLocation.CenterScreen);
+            owned.Close();
+            ownerless.Close();
+        }
+        finally
+        {
+            LinuxDesktopBackend.Selected = previous;
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Message_box_initial_focus_cue_should_follow_the_portable_owners_last_input(bool keyboard)
+    {
+        Button origin = new() { Content = "Open" };
+        using TestForm owner = new() { Content = origin };
+        owner.Show();
+        origin.Focus();
+        owner.PressKey(Key.Tab, PhysicalKey.Tab);
+        if (!keyboard)
+        {
+            owner.ClickControl(origin);
+        }
+
+        bool focused = false;
+        bool cue = false;
+        using IDisposable observer = DialogTestSupport.OnMessageBoxOpened(dialog =>
+        {
+            Button action = dialog.GetVisualDescendants().OfType<Button>().Single(button => button.IsDefault);
+            focused = action.IsFocused;
+            cue = HasDialogActionFocusCue(action);
+            dialog.AnswerMessageBox(accept: true);
+        });
+        AvaloniaMessageBoxHost host = new(new ClassicDesktopStyleApplicationLifetime());
+        host.Show(owner, "Continue?", "Confirmation", MessageButtons.YesNo,
+            WinFormsShims.MessageBoxIcon.Question, WinFormsShims.MessageBoxDefaultButton.Button1).Should().Be(MessageResult.Yes);
+        focused.Should().BeTrue();
+        cue.Should().Be(keyboard);
+    }
+
+    [AvaloniaTest]
+    [TestCase(MessageButtons.OK, "enter", MessageResult.OK)]
+    [TestCase(MessageButtons.OK, "escape", MessageResult.OK)]
+    [TestCase(MessageButtons.OK, "tab", MessageResult.OK)]
+    [TestCase(MessageButtons.OKCancel, "enter", MessageResult.Cancel)]
+    [TestCase(MessageButtons.OKCancel, "escape", MessageResult.Cancel)]
+    [TestCase(MessageButtons.OKCancel, "tab", MessageResult.OK)]
+    [TestCase(MessageButtons.YesNo, "enter", MessageResult.Yes)]
+    [TestCase(MessageButtons.YesNo, "escape", MessageResult.None)]
+    [TestCase(MessageButtons.YesNo, "tab", MessageResult.No)]
+    public void Message_box_should_focus_the_requested_action_and_answer_the_actual_key(
+        MessageButtons buttons, string route, MessageResult expected)
+    {
+        using TestForm owner = new();
+        owner.Show();
+        WinFormsShims.MessageBoxDefaultButton requested = buttons == MessageButtons.OKCancel
+            ? WinFormsShims.MessageBoxDefaultButton.Button2
+            : WinFormsShims.MessageBoxDefaultButton.Button1;
+        string first = buttons switch
+        {
+            MessageButtons.OKCancel => "Cancel",
+            MessageButtons.YesNo => "Yes",
+            _ => "OK",
+        };
+        string? initial = null;
+        string? afterTab = null;
+        bool keyboardCue = false;
+        bool cueAfterTab = false;
+        bool secondaryCue = false;
+        bool titleRestricted = false;
+        bool stillOpen = false;
+        Exception? inputError = null;
+        using IDisposable observer = DialogTestSupport.OnMessageBoxOpened(dialog =>
+        {
+            try
+            {
+                Button[] actions = dialog.GetVisualDescendants().OfType<Button>()
+                    .Where(button => button.Classes.Contains("gitextensions-dialog-action")).ToArray();
+                Button configured = actions.Single(button => button.IsDefault);
+                configured.Content.Should().Be(first);
+                initial = actions.SingleOrDefault(button => button.IsFocused)?.Content as string;
+                keyboardCue = HasDialogActionFocusCue(configured);
+                titleRestricted = !dialog.CanMinimize && !dialog.CanMaximize && !dialog.CanResize;
+                if (route == "tab")
+                {
+                    dialog.PressKey(Key.Tab, PhysicalKey.Tab);
+                    Dispatcher.UIThread.RunJobs();
+                    afterTab = actions.SingleOrDefault(button => button.IsFocused)?.Content as string;
+                    cueAfterTab = actions.SingleOrDefault(button => button.IsFocused) is Button focused && HasDialogActionFocusCue(focused);
+                    secondaryCue = dialog.Classes.Contains("gitextensions-secondary-action-focused");
+                    configured.IsDefault.Should().BeTrue();
+                }
+
+                if (route == "escape")
+                {
+                    dialog.PressKey(Key.Escape, PhysicalKey.Escape);
+                }
+                else
+                {
+                    dialog.PressKey(Key.Enter, PhysicalKey.Enter);
+                }
+
+                stillOpen = dialog.IsVisible;
+            }
+            catch (Exception exception)
+            {
+                inputError = exception;
+            }
+            finally
+            {
+                if (dialog.IsVisible)
+                {
+                    dialog.Close();
+                }
+            }
+        });
+
+        AvaloniaMessageBoxHost host = new(new ClassicDesktopStyleApplicationLifetime());
+        MessageResult result = host.Show(owner, "Continue?", "Confirmation", buttons,
+            buttons == MessageButtons.OK ? WinFormsShims.MessageBoxIcon.Error : WinFormsShims.MessageBoxIcon.Question, requested);
+        inputError.Should().BeNull();
+        stillOpen.Should().Be(expected == MessageResult.None);
+        if (expected != MessageResult.None)
+        {
+            result.Should().Be(expected);
+        }
+
+        initial.Should().Be(first);
+        keyboardCue.Should().BeFalse();
+        titleRestricted.Should().BeTrue();
+        if (route == "tab")
+        {
+            afterTab.Should().Be(expected.ToString());
+            cueAfterTab.Should().BeTrue();
+            secondaryCue.Should().Be(buttons != MessageButtons.OK);
+        }
+    }
+
+    private static bool HasDialogActionFocusCue(Button action)
+        => action.Classes.Contains(":focus-visible") || AdornerLayer.GetAdorner(action) is WinFormsFocusAdorner { IsEffectivelyVisible: true };
 
     [AvaloniaTest]
     public void Message_box_should_cancel_accepted_reply_when_its_owner_closes()

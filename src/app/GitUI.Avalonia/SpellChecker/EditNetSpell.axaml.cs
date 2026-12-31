@@ -244,7 +244,6 @@ public partial class EditNetSpell : GitModuleControl
         {
             HideWatermark();
             _watermarkText = value;
-            TextBox.PlaceholderText = value;
             ShowWatermark();
         }
     }
@@ -609,7 +608,6 @@ public partial class EditNetSpell : GitModuleControl
         };
         _spellCheckContextMenuItems.Add(mi);
 
-        WinFormsToolStripMenuSizer.Apply(SpellCheckContextMenu);
         ContextMenuPopulating?.Invoke(this, SpellCheckContextMenu);
     }
 
@@ -830,12 +828,15 @@ public partial class EditNetSpell : GitModuleControl
         TextBox.FontStyle = _isWatermarkShowing || _textBoxFont.Italic
             ? Avalonia.Media.FontStyle.Italic
             : Avalonia.Media.FontStyle.Normal;
-        TextBox.PlaceholderText = _watermarkText;
+        TextBox.PlaceholderText = _isWatermarkShowing ? _watermarkText : null;
     }
 
     private void HideWatermark()
     {
         _isWatermarkShowing = false;
+
+        // Fluent displays an empty editor's placeholder even while the editor has focus.
+        TextBox.PlaceholderText = null;
         TextBox.Classes.Set("winforms-watermark", false);
         TextBox.FontStyle = _textBoxFont.Italic
             ? Avalonia.Media.FontStyle.Italic
@@ -960,8 +961,7 @@ public partial class EditNetSpell : GitModuleControl
         }
 
         // WinForms ListBox.IntegralHeight reduces SetBounds heights to complete 15-pixel rows.
-        double clientHeight = Math.Max(itemHeight, height - (2 * listBorderWidth));
-        height = (Math.Floor(clientHeight / itemHeight) * itemHeight) + (2 * listBorderWidth);
+        height = NativeIntegralListLayout.GetIntegralHeight(height, itemHeight, 2 * listBorderWidth);
 
         Canvas.SetLeft(AutoComplete, Math.Clamp(cursorPosition.X, 0, Math.Max(0, Bounds.Width - width)));
         Canvas.SetTop(AutoComplete, top);

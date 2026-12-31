@@ -258,28 +258,40 @@ internal sealed class NativeToolStripDropDownLayout : IDisposable
         private readonly Dictionary<MenuItem, Thickness> _itemTextPadding = [];
         private readonly Dictionary<MenuItem, int> _shortcutHeights = [];
 
-        public Group(TemplatedControl owner, Control[] items, MenuItem? filterHost, TextBox? filter)
+        public Group(TemplatedControl owner, Control[] items, MenuItem? filterHost, TextBox? filter, double? contextMenuScale = null, double? toolbarScale = null)
         {
+            // ContextMenuStrip(IContainer) takes the parameterless ToolStripDropDownMenu
+            // path. Its columns stay at 96 DPI while text and item padding use DeviceDpi.
+            // A Professional toolbar scales the columns as well, but still paints
+            // its one-pixel border over the canvas and uses physical row margins.
+            ContextMenuScale = contextMenuScale;
+            Scale = contextMenuScale ?? toolbarScale ?? 1;
+            double scale = Scale;
             Items = items;
             FilterHost = filterHost;
             Filter = filter;
             RightToLeft = owner.FlowDirection == FlowDirection.RightToLeft;
             int textWidth = 0;
             int textHeight = 0;
-            int tabWidth = (int)Math.Ceiling(MeasureSourceText(owner, "\t").Width);
+            TextBlock menuFont = CreateFontMetrics(owner, scale);
+            TextPadding = WinFormsTextMeasurer.GetTextRendererPadding(menuFont);
+
+            // ContextMenuStrip uses an unexpanded tab. Hosted selectors and split-button flyouts use the full tab stop.
+            int tabWidth = owner is ContextMenu
+                ? (int)(TextPadding.Left + TextPadding.Right)
+                : (int)Math.Ceiling(Measure(owner, menuFont, "\t").Width);
             foreach (MenuItem item in items.OfType<MenuItem>().Where(item => item != filterHost))
             {
-                Size caption = MeasureSourceText(item, ToSourceText(item.Header as string ?? string.Empty));
+                // ItemsSource rows can still be detached when ContextMenu opens. Resolve inherited font values before sizing.
+                TemplatedControl? parent = owner is ContextMenu { ItemsSource: not null } && item.Parent is null ? owner : null;
+                TextBlock label = CreateFontMetrics(item, scale, parent);
+                Size caption = Measure(item, label, ToSourceText(item.Header as string ?? string.Empty));
                 string shortcutText = GetShortcut(item);
-                Size shortcut = MeasureSourceText(item, shortcutText);
+                Size shortcut = Measure(item, label, shortcutText);
                 textWidth = Math.Max(textWidth, (int)Math.Ceiling(caption.Width + tabWidth + shortcut.Width));
                 textHeight = Math.Max(textHeight, (int)Math.Ceiling(Math.Max(caption.Height, shortcut.Height)));
 
-                // GDI's text rectangle can be shorter than the line Avalonia actually draws.
-                TextBlock label = CreateFontMetrics(item);
-                label.Text = item.Header as string;
-                label.Measure(Size.Infinity);
-                textHeight = Math.Max(textHeight, (int)Math.Ceiling(label.DesiredSize.Height));
+                textHeight = Math.Max(textHeight, MeasureCaptionHeight(item, label));
                 _itemTextPadding.Add(item, WinFormsTextMeasurer.GetTextRendererPadding(label));
                 _shortcutHeights.Add(item, (int)Math.Ceiling(shortcut.Height));
             }
@@ -293,22 +305,35 @@ internal sealed class NativeToolStripDropDownLayout : IDisposable
 
             // The source has a 16px default check/image, image padding 2, text padding
             // (8,1,9,1), a 10px arrow with 8 trailing pixels, and a 25px image gutter.
-            int height = Math.Max(textHeight + 2, 16 + 4);
-            int textRectangleHeight = height - 2;
-            height += height % 2;
-            ItemWidth = 25 + 8 + textWidth + 9 + 10 + 8;
-            ItemHeight = height + 2;
-            int textX = 25 + 8;
+            int imageSize = toolbarScale.HasValue || (contextMenuScale.HasValue && items.OfType<MenuItem>().Any(item => item.Icon is not null))
+                ? Math.Max(16, (int)Math.Round(16 * scale))
+                : 16;
+            int imageLeft = 1 + Column(4);
+            ImageMarginWidth = imageSize + (2 * Column(4)) + 1;
+            int leading = ImageMarginWidth + Column(8);
+            ItemWidth = leading + textWidth + Column(9) + Column(10) + Column(8);
+            ItemHeight = GetItemHeight(textHeight, out int textRectangleHeight, scale, imageSize, Column(2), Column(1));
+            int height = ItemHeight - (2 * (int)Math.Round(scale));
+            int textX = leading;
             if (RightToLeft)
             {
                 textX = ItemWidth - (textX + textWidth);
             }
 
-            TextRectangle = new Rect(textX, ((height - textRectangleHeight) / 2) + (textRectangleHeight % 2), textWidth, textRectangleHeight);
-            ImageRectangle = new Rect(RightToLeft ? ItemWidth - 5 - 16 : 5, (ItemHeight - 16) / 2, 16, 16);
-            ArrowRectangle = new Rect(RightToLeft ? 8 : ItemWidth - 8 - 10, (ItemHeight - height) / 2, 10, height);
-            Padding = RightToLeft ? new Thickness(1, 2, 25 + 9, 2) : new Thickness(25 + 8, 2, 1, 2);
-            TextPadding = WinFormsTextMeasurer.GetTextRendererPadding(CreateFontMetrics(owner));
+            int textY = contextMenuScale.HasValue
+                ? (ItemHeight - textRectangleHeight + 1) / 2
+                : ((height - textRectangleHeight) / 2) + (textRectangleHeight % 2);
+            TextRectangle = new Rect(textX, textY, textWidth, textRectangleHeight);
+            ImageRectangle = new Rect(RightToLeft ? ItemWidth - imageLeft - imageSize : imageLeft, (ItemHeight - imageSize) / 2, imageSize, imageSize);
+            ArrowRectangle = new Rect(RightToLeft ? Column(8) : ItemWidth - Column(8) - Column(10), (ItemHeight - height) / 2, Column(10), height);
+            Padding = RightToLeft ? new Thickness(1, 2, ImageMarginWidth + Column(9), 2) : new Thickness(leading, 2, 1, 2);
+
+            int Column(int units) => (int)Math.Round(units * (toolbarScale ?? 1));
+
+            Size Measure(TemplatedControl control, TextBlock font, string text)
+                => contextMenuScale.HasValue || toolbarScale.HasValue
+                    ? WinFormsTextMeasurer.MeasureTextRenderer(font, text)
+                    : MeasureSourceText(control, text);
         }
 
         public Control[] Items { get; }
@@ -318,6 +343,15 @@ internal sealed class NativeToolStripDropDownLayout : IDisposable
         public TextBox? Filter { get; }
 
         public bool RightToLeft { get; }
+
+        public double? ContextMenuScale { get; }
+
+        public double Scale { get; }
+
+        // Source rectangles and dimensions remain integers until the layout boundary.
+        public Size ItemSize => new Size(ItemWidth, ItemHeight) / Scale;
+
+        public int ImageMarginWidth { get; }
 
         public int ItemWidth { get; }
 
@@ -343,16 +377,40 @@ internal sealed class NativeToolStripDropDownLayout : IDisposable
             return new Thickness(padding.Left, Math.Max(0, ((int)TextRectangle.Height - _shortcutHeights[item]) / 2), padding.Right, 0);
         }
 
-        internal static string GetShortcut(MenuItem item)
-            => WinFormsToolStripMenuSizer.GetShortcutDisplayString(item) ?? item.InputGesture?.ToString() ?? string.Empty;
+        internal static int MeasureCaptionHeight(MenuItem item)
+            => MeasureCaptionHeight(item, CreateFontMetrics(item, 1));
 
-        private static TextBlock CreateFontMetrics(TemplatedControl owner)
+        private static int MeasureCaptionHeight(MenuItem item, TextBlock label)
+        {
+            // GDI's text rectangle can be shorter than the lines Avalonia actually draws.
+            label.Text = item.Header as string;
+            label.Measure(Size.Infinity);
+            return (int)Math.Ceiling(label.DesiredSize.Height);
+        }
+
+        internal static int GetItemHeight(int textHeight, out int textRectangleHeight, double scale = 1, int imageSize = 16,
+            int imagePadding = 2, int textPadding = 1)
+        {
+            int height = Math.Max(textHeight + (2 * textPadding), imageSize + (2 * imagePadding));
+            textRectangleHeight = height - (2 * textPadding);
+
+            // ToolStripMenuItem.DefaultPadding scales each one-pixel side separately.
+            return height + (height % 2) + (2 * (int)Math.Round(scale));
+        }
+
+        internal static string GetShortcut(MenuItem item)
+            => WinFormsToolStripMenuSizer.GetShortcutDisplayString(item)
+                ?? ToolStripKeyGestureConverter.GetWindowsShortcut(item.InputGesture)
+                ?? item.InputGesture?.ToString()
+                ?? string.Empty;
+
+        private static TextBlock CreateFontMetrics(TemplatedControl owner, double scale, TemplatedControl? parent = null)
             => new()
             {
-                FontFamily = owner.FontFamily,
-                FontSize = owner.FontSize,
-                FontStyle = owner.FontStyle,
-                FontWeight = owner.FontWeight,
+                FontFamily = parent is null || owner.IsSet(TemplatedControl.FontFamilyProperty) ? owner.FontFamily : parent.FontFamily,
+                FontSize = (parent is null || owner.IsSet(TemplatedControl.FontSizeProperty) ? owner.FontSize : parent.FontSize) * scale,
+                FontStyle = parent is null || owner.IsSet(TemplatedControl.FontStyleProperty) ? owner.FontStyle : parent.FontStyle,
+                FontWeight = parent is null || owner.IsSet(TemplatedControl.FontWeightProperty) ? owner.FontWeight : parent.FontWeight,
             };
 
         private static string ToSourceText(string text)

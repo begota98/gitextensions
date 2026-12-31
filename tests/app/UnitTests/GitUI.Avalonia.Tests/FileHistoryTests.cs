@@ -882,6 +882,41 @@ public sealed class FileHistoryTests
     }
 
     [AvaloniaTest]
+    public void FormFileHistory_load_split_should_keep_both_hit_areas_inside_the_toolbar_item()
+    {
+        FormFileHistory form = new() { Width = 1200, Height = 700 };
+        try
+        {
+            form.Show();
+            Dispatcher.UIThread.RunJobs();
+            form.UpdateLayout();
+            IconSplitButton load = form.FindControl<IconSplitButton>("toolStripSplitLoad")!;
+            load.UseNativeToolStripLayout.Should().BeTrue();
+            load.Bounds.Width.Should().Be(32);
+            Button[] parts = load.GetVisualDescendants().OfType<Button>()
+                .Where(button => button.Name is "PART_PrimaryButton" or "PART_SecondaryButton").ToArray();
+            parts.Should().HaveCount(2);
+            foreach (Button part in parts)
+            {
+                Rect bounds = new(part.TranslatePoint(default, load)!.Value, part.Bounds.Size);
+                bounds.Should().Be(part.Name == "PART_PrimaryButton" ? load.ButtonBounds : load.DropDownButtonBounds);
+            }
+
+            MenuFlyout menu = (MenuFlyout)load.Flyout!;
+            menu.ShowAt(load);
+            Dispatcher.UIThread.RunJobs();
+            MenuItem option = menu.Items.OfType<MenuItem>().First();
+            option.GetVisualAncestors().OfType<NativeFilterToolStripDropDownPanel>().Should().ContainSingle();
+            menu.Hide();
+        }
+        finally
+        {
+            form.Close();
+            Dispatcher.UIThread.RunJobs();
+        }
+    }
+
+    [AvaloniaTest]
     [TestCase("ShowFullHistory")]
     [TestCase("toolStripBlameOptions")]
     public void FormFileHistory_icon_dropdowns_should_retain_source_owner_paint_and_image_bounds_with_actual_popup_hover(string fieldName)
@@ -1215,6 +1250,19 @@ public sealed class FileHistoryTests
 
             tabs.SelectedItem.Should().BeSameAs(tab);
             AssertTabHeaderIcon(tab);
+
+            Border frame = tabs.GetVisualDescendants().OfType<Border>()
+                .Single(border => border.Classes.Contains("gitextensions-workspace-page-frame"));
+            Control content = (Control)tab.Content!;
+            Rect page = new(content.TranslatePoint(default, frame)!.Value, content.Bounds.Size);
+            page.Left.Should().Be(1);
+            page.Right.Should().Be(frame.Bounds.Width - 1);
+            page.Bottom.Should().Be(frame.Bounds.Height - 1);
+            Grid split = form.FindControl<Grid>("splitContainer1")!;
+            Point origin = frame.TranslatePoint(default, split)!.Value;
+            origin.Y.Should().Be(Math.Round(origin.Y), "the proportional split must start the page on a device row");
+            (origin.Y + frame.Bounds.Height).Should().Be(split.Bounds.Height,
+                "rounding the tab control alone clips its bottom frame");
         }
     }
 

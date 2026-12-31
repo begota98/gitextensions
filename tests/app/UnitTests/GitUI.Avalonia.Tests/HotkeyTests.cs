@@ -184,6 +184,12 @@ public sealed class HotkeyTests
                 command.CommandCode == (int)FormCommit.Command.FocusUnstagedFiles
                 && command.KeyData == (WinFormsShims.Keys.Control | WinFormsShims.Keys.D1));
             hotkeys.Should().ContainSingle(command =>
+                command.CommandCode == (int)FormCommit.Command.FocusSelectedDiff
+                && command.KeyData == (WinFormsShims.Keys.Control | WinFormsShims.Keys.D2));
+            hotkeys.Should().ContainSingle(command =>
+                command.CommandCode == (int)FormCommit.Command.FocusStagedFiles
+                && command.KeyData == (WinFormsShims.Keys.Control | WinFormsShims.Keys.D3));
+            hotkeys.Should().ContainSingle(command =>
                 command.CommandCode == (int)FormCommit.Command.FocusCommitMessage
                 && command.KeyData == (WinFormsShims.Keys.Control | WinFormsShims.Keys.D4));
             hotkeys.Should().ContainSingle(command =>
@@ -264,7 +270,16 @@ public sealed class HotkeyTests
 
             IReadOnlyList<HotkeyCommand> hotkeys = loader.LoadHotkeys(FileViewer.HotkeySettingsName);
 
-            hotkeys.Should().HaveCount(20);
+            hotkeys.Should().HaveCount(23);
+            hotkeys.Should().ContainSingle(command =>
+                command.CommandCode == (int)FileViewer.Command.StageHunk
+                && command.KeyData == (WinFormsShims.Keys.Shift | WinFormsShims.Keys.S));
+            hotkeys.Should().ContainSingle(command =>
+                command.CommandCode == (int)FileViewer.Command.UnstageHunk
+                && command.KeyData == (WinFormsShims.Keys.Shift | WinFormsShims.Keys.U));
+            hotkeys.Should().ContainSingle(command =>
+                command.CommandCode == (int)FileViewer.Command.ResetHunk
+                && command.KeyData == (WinFormsShims.Keys.Shift | WinFormsShims.Keys.R));
             hotkeys.Should().ContainSingle(command =>
                 command.CommandCode == (int)FileViewer.Command.Find
                 && command.KeyData == (WinFormsShims.Keys.Control | WinFormsShims.Keys.F));

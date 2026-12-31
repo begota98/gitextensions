@@ -2,6 +2,7 @@ using Avalonia;
 using Avalonia.Controls;
 using Avalonia.Media;
 using Avalonia.Styling;
+using GitExtensions.Platform;
 using GitExtUtils.GitUI.Theming;
 using GitUI.CommandsDialogs.BrowseDialog.DashboardControl;
 using GitUI.Theming;
@@ -106,6 +107,9 @@ internal static class AvaloniaThemeResources
     ];
 
     public static void Apply(Application application, ThemeSettings settings)
+        => ApplyPalette(application, settings, AppPlatform.WindowsHighlight);
+
+    internal static void ApplyPalette(Application application, ThemeSettings settings, DrawingColor? lightToolStripHighlight)
     {
         // WinForms applies its color mode before ColorHelper resolves the system color pairs.
         ThemeSettings adaptationSettings = CreatePortableAdaptationSettings(settings);
@@ -153,9 +157,10 @@ internal static class AvaloniaThemeResources
         DrawingColor nativeButtonBorder = isDark
             ? DrawingColor.FromArgb(155, 155, 155)
             : DrawingColor.FromArgb(208, 208, 208);
+        DrawingColor systemButtonPressedBackground = DrawingColor.FromArgb(204, 228, 247);
         DrawingColor nativeButtonPressedBackground = isDark
             ? DrawingColor.FromArgb(102, 102, 102)
-            : DrawingColor.FromArgb(204, 228, 247);
+            : systemButtonPressedBackground;
         DrawingColor nativeButtonPressedBorder = isDark
             ? DrawingColor.FromArgb(160, 160, 160)
             : DrawingColor.FromArgb(0, 84, 153);
@@ -168,10 +173,18 @@ internal static class AvaloniaThemeResources
         DrawingColor nativeButtonDisabledForeground = isDark
             ? DrawingColor.FromArgb(204, 204, 204)
             : DrawingColor.FromArgb(160, 160, 160);
-        DrawingColor nativeTabBorder = isDark
-            ? DrawingColor.FromArgb(59, 59, 59)
-            : DrawingColor.FromArgb(229, 229, 229);
-        DrawingColor nativeTabSelectedBackground = isDark ? controlLight : window;
+
+        // Win32's dark system tabs keep the same face on selection and hover. ThemeFix paints its own tabs otherwise.
+        bool darkSystemTabs = isDark && settings.UseSystemVisualStyle;
+        DrawingColor nativeTabBorder = darkSystemTabs
+            ? DrawingColor.Black
+            : isDark ? DrawingColor.FromArgb(59, 59, 59) : DrawingColor.FromArgb(229, 229, 229);
+        DrawingColor nativeTabSelectedBackground = settings.UseSystemVisualStyle
+            ? darkSystemTabs ? DrawingColor.FromArgb(51, 51, 51) : DrawingColor.FromArgb(249, 249, 249)
+            : window;
+        DrawingColor nativeTabUnselectedBackground = settings.UseSystemVisualStyle
+            ? darkSystemTabs ? nativeTabSelectedBackground : DrawingColor.FromArgb(243, 243, 243)
+            : control;
         DrawingColor nativeTabPageBackground = isDark ? control : DrawingColor.FromArgb(249, 249, 249);
         DrawingColor highlight = ResolveSystemColor(settings, KnownColor.Highlight);
         DrawingColor highlightText = ResolveSystemColor(settings, KnownColor.HighlightText);
@@ -213,7 +226,7 @@ internal static class AvaloniaThemeResources
         DrawingColor resetSoft = DrawingColor.FromArgb(128, 255, 128);
         DrawingColor resetMixed = DrawingColor.FromArgb(255, 255, 128);
         DrawingColor resetHard = DrawingColor.FromArgb(255, 128, 128);
-        DrawingColor warningPanel = DrawingColor.FromArgb(230, 99, 99);
+        DrawingColor warningPanel = DrawingColor.FromArgb(230, 99, 99).AdaptBackColor(adaptationSettings);
         DrawingColor interactiveAction = DrawingColor.LightSkyBlue.AdaptBackColor(adaptationSettings);
         DrawingColor interactiveConflict = DrawingColor.Orange.AdaptBackColor(adaptationSettings);
         DrawingColor commitSummaryTags = DrawingColor.LightSteelBlue.AdaptBackColor(adaptationSettings);
@@ -223,7 +236,6 @@ internal static class AvaloniaThemeResources
             resetSoft = resetSoft.DimColor();
             resetMixed = resetMixed.DimColor();
             resetHard = resetHard.DimColor();
-            warningPanel = warningPanel.DimColor();
         }
 
         DrawingColor alternatingRow = panel.MakeDarkerBy(isDark ? -0.018 : 0.025);
@@ -320,11 +332,18 @@ internal static class AvaloniaThemeResources
         SetBrush(resources, "GitExtensionsNativeTreeDefaultBackgroundBrush", ResolveNativeSystemColor(isDark, KnownColor.Window));
         SetBrush(resources, "GitExtensionsNativeDisabledGutterBackgroundBrush", ResolveNativeSystemColor(isDark, KnownColor.InactiveBorder));
         SetBrush(resources, "GitExtensionsNativeDisabledEditBackgroundBrush", ResolveNativeSystemColor(isDark, isDark ? KnownColor.ControlLight : KnownColor.Control));
+        SetBrush(resources, "GitExtensionsNativeDisabledNumberEditBackgroundBrush", ResolveNativeSystemColor(isDark, isDark ? KnownColor.Window : KnownColor.Control));
         SetBrush(resources, "GitExtensionsNativeDisabledRichEditBackgroundBrush", isDark ? ResolveNativeSystemColor(true, KnownColor.ControlDark) : control);
+
+        // RichEdit's non-client edge retains the system bevel even when the app themes its client area.
+        SetBrush(application.Resources, "GitExtensionsNativeRichEditOuterShadowBrush", ResolveNativeSystemColor(false, KnownColor.ControlDark));
+        SetBrush(application.Resources, "GitExtensionsNativeRichEditInnerShadowBrush", ResolveNativeSystemColor(false, KnownColor.ControlDarkDark));
+        SetBrush(application.Resources, "GitExtensionsNativeRichEditOuterLightBrush", ResolveNativeSystemColor(false, KnownColor.ControlLightLight));
+        SetBrush(application.Resources, "GitExtensionsNativeRichEditInnerLightBrush", ResolveNativeSystemColor(false, KnownColor.ControlLight));
 
         // The disabled native date picker keeps the system window and gray text even in a dark dialog.
         SetBrush(resources, "GitExtensionsNativeDisabledDateBackgroundBrush", ResolveNativeSystemColor(false, KnownColor.Window));
-        SetBrush(resources, "GitExtensionsNativeDisabledDateForegroundBrush", ResolveNativeSystemColor(false, KnownColor.GrayText));
+        SetBrush(resources, "GitExtensionsNativeDisabledEditForegroundBrush", ResolveNativeSystemColor(false, KnownColor.GrayText));
         SetBrush(resources, "GitExtensionsNativeGrayTextBrush", ResolveNativeSystemColor(isDark, KnownColor.GrayText));
         SetBrush(resources, "GitExtensionsNativeDiscussionSurfaceBrush", ResolveNativeSystemColor(isDark, KnownColor.Control));
         SetBrush(resources, "GitExtensionsNativeDiscussionTextBrush", ResolveNativeSystemColor(isDark, KnownColor.ControlText));
@@ -332,6 +351,16 @@ internal static class AvaloniaThemeResources
         SetBrush(resources, "GitExtensionsNativeDiscussionAuthorBrush", ResolveNativeSystemColor(isDark, KnownColor.Highlight));
         SetBrush(resources, "GitExtensionsCleanupPreviewBackgroundBrush", isDark ? controlLight : control);
         SetBrush(resources, "GitExtensionsDataGridViewGridLineBrush", dataGridViewGridLine);
+        SetBrush(resources, "GitExtensionsDataGridViewFrameBrush", ResolveNativeSystemColor(isDark, KnownColor.ControlText));
+
+        // ThemeFix.SetupDataGridView disables visual styles. The unstyled header uses
+        // the native Control face, while styled headers retain the system header surface.
+        MediaColor headerBackground = settings.UseSystemVisualStyle
+            && application.TryGetResource("GitExtensionsNativeListHeaderBackgroundBrush", isDark ? ThemeVariant.Dark : ThemeVariant.Light, out object? header)
+            && header is ISolidColorBrush styledHeader
+                ? styledHeader.Color
+                : ToMediaColor(ResolveNativeSystemColor(isDark, settings.UseSystemVisualStyle ? KnownColor.Window : KnownColor.Control));
+        SetBrush(resources, "GitExtensionsDataGridViewHeaderBackgroundBrush", headerBackground);
 
         // DataGridView check cells are painted by the native checkbox renderer in both application themes.
         SetBrush(resources, "GitExtensionsGridCheckBackgroundBrush", ResolveNativeSystemColor(false, KnownColor.Window));
@@ -342,12 +371,13 @@ internal static class AvaloniaThemeResources
         SetBrush(resources, "GitExtensionsNativeButtonBorderBrush", nativeButtonBorder);
         SetBrush(resources, "GitExtensionsNativeButtonFocusBorderBrush", isDark ? nativeButtonBorder : ResolveNativeSystemColor(false, KnownColor.Highlight));
 
+        SetBrush(resources, "GitExtensionsNativeButtonFocusCueBrush", DrawingColor.Black);
+        SetBrush(resources, "GitExtensionsNativeButtonPointerOverBorderBrush", isDark ? nativeButtonBorder : ResolveNativeSystemColor(false, KnownColor.Highlight));
+
         // WinForms dark buttons keep a separate accept-button outline even while disabled.
-        DrawingColor nativeDefaultButtonBorder = isDark
-            ? DrawingColor.FromArgb(160, 160, 160)
-            : ResolveNativeSystemColor(false, KnownColor.Highlight);
-        SetBrush(resources, "GitExtensionsNativeDefaultButtonBorderBrush", nativeDefaultButtonBorder);
-        SetBrush(resources, "GitExtensionsNativeDisabledDefaultButtonBorderBrush", isDark ? nativeDefaultButtonBorder : nativeButtonDisabledBorder);
+        SetBrush(resources, "GitExtensionsNativeDefaultButtonBorderBrush", isDark ? nativeButtonBorder : ResolveNativeSystemColor(false, KnownColor.Highlight));
+        SetBrush(resources, "GitExtensionsNativeButtonInnerBorderBrush", isDark ? nativeButtonPressedBorder : DrawingColor.Transparent);
+        SetBrush(resources, "GitExtensionsNativeDisabledDefaultButtonBorderBrush", nativeButtonDisabledBorder);
         SetBrush(resources, "GitExtensionsNativeButtonPressedBackgroundBrush", nativeButtonPressedBackground);
         SetBrush(resources, "GitExtensionsNativeButtonPressedBorderBrush", nativeButtonPressedBorder);
         SetBrush(resources, "GitExtensionsNativeButtonDisabledBackgroundBrush", nativeButtonDisabledBackground);
@@ -383,8 +413,15 @@ internal static class AvaloniaThemeResources
         SetBrush(application.Resources, "GitExtensionsNativeTabArrowDisabledBrush", ResolveNativeSystemColor(false, KnownColor.GrayText));
         SetBrush(application.Resources, "GitExtensionsNativeTabArrowActiveBrush", ResolveNativeSystemColor(false, KnownColor.ControlLight));
         SetBrush(resources, "GitExtensionsNativeTabSelectedBackgroundBrush", nativeTabSelectedBackground);
-        SetBrush(resources, "GitExtensionsNativeTabUnselectedBackgroundBrush", control);
+        SetBrush(resources, "GitExtensionsNativeTabUnselectedBackgroundBrush", nativeTabUnselectedBackground);
+        SetBrush(resources, "GitExtensionsBrowseTabSelectedBackgroundBrush", nativeTabSelectedBackground);
+        SetBrush(resources, "GitExtensionsBrowseTabUnselectedBackgroundBrush", nativeTabUnselectedBackground);
+
+        SetBrush(resources, "GitExtensionsNativeTabHoverBackgroundBrush", settings.UseSystemVisualStyle
+            ? darkSystemTabs ? nativeTabSelectedBackground : DrawingColor.FromArgb(237, 237, 237)
+            : ColorHelper.Lerp(control, ResolveSystemColor(settings, KnownColor.HotTrack), 64f / 255f));
         SetBrush(resources, "GitExtensionsNativeTabPageBackgroundBrush", nativeTabPageBackground);
+        SetBrush(resources, "GitExtensionsNativeTabPageEdgeBrush", settings.UseSystemVisualStyle && !isDark ? nativeTabUnselectedBackground : nativeTabBorder);
         SetBrush(resources, "GitExtensionsCommitMessageBackgroundBrush", commitMessageBackground);
         SetBrush(resources, "GitExtensionsControlBackgroundBrush", control);
         SetBrush(resources, "GitExtensionsControlForegroundBrush", controlText);
@@ -396,25 +433,21 @@ internal static class AvaloniaThemeResources
         SetBrush(resources, "GitExtensionsMenuForegroundBrush", menuText);
         SetBrush(resources, "GitExtensionsDisabledForegroundBrush", grayText);
 
-        // CheckBoxRenderer and RadioButtonRenderer take their state colors from the native visual style.
-        DrawingColor toggleSurface = ResolveNativeSystemColor(isDark, KnownColor.Control);
-        DrawingColor toggleSelected = isDark ? DrawingColor.FromArgb(96, 205, 255) : DrawingColor.FromArgb(0, 95, 184);
-        SetBrush(resources, "GitExtensionsNativeToggleBorderBrush",
-            ResolveNativeSystemColor(isDark, isDark ? KnownColor.GrayText : KnownColor.ControlDarkDark));
-        SetBrush(resources, "GitExtensionsNativeToggleHoverBrush", ResolveNativeSystemColor(isDark, KnownColor.ControlLight));
-        SetBrush(resources, "GitExtensionsNativeTogglePressedBrush",
-            ResolveNativeSystemColor(isDark, isDark ? KnownColor.AppWorkspace : KnownColor.ControlLight));
-        SetBrush(resources, "GitExtensionsNativeTogglePressedBorderBrush",
-            ResolveNativeSystemColor(isDark, isDark ? KnownColor.ButtonShadow : KnownColor.ScrollBar));
-        SetBrush(resources, "GitExtensionsNativeToggleSelectedBrush", toggleSelected);
-        SetBrush(resources, "GitExtensionsNativeToggleSelectedHoverBrush", BlendNativeColors(toggleSelected, toggleSurface, 7));
-        SetBrush(resources, "GitExtensionsNativeToggleSelectedPressedBrush", BlendNativeColors(toggleSelected, toggleSurface, 22));
+        // CheckBoxRenderer and RadioButtonRenderer use the visual style's own palette, independent of the panel behind them.
+        SetBrush(resources, "GitExtensionsNativeToggleBackgroundBrush", isDark ? DrawingColor.FromArgb(36, 36, 36) : DrawingColor.FromArgb(243, 243, 243));
+        SetBrush(resources, "GitExtensionsNativeToggleBorderBrush", isDark ? DrawingColor.FromArgb(170, 170, 170) : DrawingColor.FromArgb(98, 98, 98));
+        SetBrush(resources, "GitExtensionsNativeToggleHoverBrush", isDark ? DrawingColor.FromArgb(49, 49, 49) : DrawingColor.FromArgb(234, 234, 234));
+        SetBrush(resources, "GitExtensionsNativeTogglePressedBrush", isDark ? DrawingColor.FromArgb(55, 55, 55) : DrawingColor.FromArgb(226, 226, 226));
+        SetBrush(resources, "GitExtensionsNativeTogglePressedBorderBrush", isDark ? DrawingColor.FromArgb(74, 74, 74) : DrawingColor.FromArgb(195, 195, 195));
+        SetBrush(resources, "GitExtensionsNativeToggleSelectedBrush", isDark ? DrawingColor.FromArgb(96, 205, 255) : DrawingColor.FromArgb(0, 95, 184));
+        SetBrush(resources, "GitExtensionsNativeToggleSelectedHoverBrush", isDark ? DrawingColor.FromArgb(91, 189, 233) : DrawingColor.FromArgb(25, 110, 191));
+        SetBrush(resources, "GitExtensionsNativeToggleSelectedPressedBrush", isDark ? DrawingColor.FromArgb(85, 172, 212) : DrawingColor.FromArgb(50, 126, 197));
         SetBrush(resources, "GitExtensionsNativeToggleDisabledBorderBrush",
             ResolveNativeSystemColor(isDark, isDark ? KnownColor.ButtonShadow : KnownColor.ScrollBar));
-        SetBrush(resources, "GitExtensionsNativeToggleDisabledTextBrush",
-            ResolveNativeSystemColor(isDark, isDark ? KnownColor.ButtonHighlight : KnownColor.GrayText));
+        SetBrush(resources, "GitExtensionsNativeToggleDisabledTextBrush", isDark ? DrawingColor.FromArgb(17, 17, 17) : DrawingColor.FromArgb(85, 85, 85));
         SetBrush(resources, "GitExtensionsNativeToggleDisabledFillBrush", isDark ? ResolveNativeSystemColor(isDark, KnownColor.ControlDark) : DrawingColor.FromArgb(195, 195, 195));
         SetBrush(resources, "GitExtensionsNativeToggleDisabledGlyphBrush", isDark ? ResolveNativeSystemColor(isDark, KnownColor.GrayText) : DrawingColor.White);
+        SetBrush(resources, "GitExtensionsNativeRadioPressedCenterBrush", ResolveNativeSystemColor(isDark, KnownColor.HighlightText));
         SetBrush(resources, "GitExtensionsNativeRadioInactiveCenterBrush", ResolveNativeSystemColor(isDark, isDark ? KnownColor.Desktop : KnownColor.Window));
         SetBrush(resources, "GitExtensionsNativeRadioUncheckedDisabledBrush", isDark ? ResolveNativeSystemColor(true, KnownColor.AppWorkspace) : control);
         SetBrush(resources, "GitExtensionsHighlightBackgroundBrush", highlight);
@@ -445,6 +478,12 @@ internal static class AvaloniaThemeResources
         SetBrush(resources, "GitExtensionsTagRefBrush", ResolveAppColor(settings, AppColor.Tag));
         SetBrush(resources, "GitExtensionsOtherRefBrush", ResolveAppColor(settings, AppColor.OtherTag));
         SetBrush(resources, "GitExtensionsTreeConnectorBrush", treeConnector);
+        resources["GitExtensionsTreeUseClassicGlyph"] = !isDark;
+
+        // Explorer supplies separate glyphs for closed, open and hot tree buttons.
+        SetBrush(resources, "GitExtensionsTreeCollapsedBrush", isDark ? DrawingColor.FromArgb(217, 217, 217) : DrawingColor.FromArgb(139, 139, 139));
+        SetBrush(resources, "GitExtensionsTreeExpandedBrush", isDark ? DrawingColor.White : DrawingColor.FromArgb(27, 27, 27));
+        SetBrush(resources, "GitExtensionsTreeExpandedHoverBrush", isDark ? DrawingColor.FromArgb(217, 217, 217) : DrawingColor.FromArgb(106, 106, 106));
         SetBrush(resources, "GitExtensionsInactiveSelectionBackgroundBrush", ResolveAppColor(settings, AppColor.InactiveSelectionHighlight));
 
         SetBrush(resources, "GitExtensionsSelectionBackgroundBrush", selection);
@@ -454,17 +493,44 @@ internal static class AvaloniaThemeResources
         SetBrush(resources, "GitExtensionsNativeEditBorderBrush", isDark ? windowText : controlDark);
 
         // Native combo faces created with the system palette keep the system glyph and arrow well.
+        DrawingColor systemComboBorder = DrawingColor.FromArgb(141, 141, 141);
+        DrawingColor systemComboHover = DrawingColor.FromArgb(229, 241, 251);
+        DrawingColor systemComboFocus = ResolveNativeSystemColor(false, KnownColor.Highlight);
+        SetBrush(resources, "GitExtensionsNativeComboSystemEditBorderBrush", systemComboBorder);
+        SetBrush(resources, "GitExtensionsNativeComboSystemHoverBackgroundBrush", systemComboHover);
+        SetBrush(resources, "GitExtensionsNativeComboSystemFocusBorderBrush", systemComboFocus);
+        SetBrush(resources, "GitExtensionsNativeComboSystemPressedBackgroundBrush", systemButtonPressedBackground);
         SetBrush(resources, "GitExtensionsNativeComboFaceBrush", ResolveNativeSystemColor(false, KnownColor.Window));
         SetBrush(resources, "GitExtensionsNativeComboTextBrush", ResolveNativeSystemColor(false, KnownColor.WindowText));
         SetBrush(resources, "GitExtensionsNativeComboFocusBorderBrush", isDark ? windowText : highlight);
         SetBrush(resources, "GitExtensionsNativeComboIdleBorderBrush", isDark ? ResolveNativeSystemColor(true, KnownColor.ControlDarkDark) : controlDark);
+        DrawingColor comboEditBorder = isDark ? nativeButtonBorder : systemComboBorder;
+        SetBrush(resources, "GitExtensionsNativeComboEditBackgroundBrush", isDark ? DrawingColor.FromArgb(56, 56, 56) : window);
+        DrawingColor disabledComboBorder = isDark ? DrawingColor.FromArgb(64, 64, 64) : DrawingColor.FromArgb(200, 200, 200);
+        SetBrush(resources, "GitExtensionsNativeComboDisabledEditBrush", isDark ? disabledComboBorder : window);
+        SetBrush(resources, "GitExtensionsNativeComboDisabledFaceBrush", isDark ? nativeButtonDisabledBackground : DrawingColor.FromArgb(254, 254, 254));
+        SetBrush(resources, "GitExtensionsNativeComboDisabledBorderBrush", disabledComboBorder);
+        SetBrush(resources, "GitExtensionsNativeComboDisabledTextBrush", ResolveNativeSystemColor(false, KnownColor.GrayText));
+        SetBrush(resources, "GitExtensionsNativeComboEditBorderBrush", comboEditBorder);
+        SetBrush(resources, "GitExtensionsNativeComboEditHoverBorderBrush", isDark ? DrawingColor.FromArgb(200, 200, 200) : comboEditBorder);
+        SetBrush(resources, "GitExtensionsNativeComboEditFocusBorderBrush", isDark ? DrawingColor.White : systemComboFocus);
+        SetBrush(resources, "GitExtensionsNativeComboListBorderBrush", isDark ? nativeButtonBorder : DrawingColor.FromArgb(210, 210, 210));
+        SetBrush(resources, "GitExtensionsNativeComboHoverBackgroundBrush", isDark ? DrawingColor.FromArgb(69, 69, 69) : systemComboHover);
+        SetBrush(resources, "GitExtensionsNativeComboHoverBorderBrush", isDark ? nativeButtonBorder : ResolveNativeSystemColor(false, KnownColor.Highlight));
+        SetBrush(resources, "GitExtensionsNativeComboOpenBorderBrush", isDark ? nativeButtonBorder : DrawingColor.FromArgb(0, 95, 183));
         SetBrush(resources, "GitExtensionsNativeEditFocusUnderlineBrush", ResolveNativeSystemColor(false, KnownColor.Highlight));
         SetBrush(resources, "GitExtensionsNativeEditSelectionForegroundBrush", ResolveNativeSystemColor(false, KnownColor.HighlightText));
         SetBrush(resources, "GitExtensionsNativeEditFocusBorderBrush", ResolveNativeSystemColor(isDark, isDark ? KnownColor.WindowText : KnownColor.ControlLight));
         SetBrush(resources, "GitExtensionsNativeSelectionBackgroundBrush", highlight);
         SetBrush(resources, "GitExtensionsNativeSelectionForegroundBrush", highlightText);
-        SetBrush(resources, "GitExtensionsNativeListBoxSelectionBackgroundBrush", ResolveNativeSystemColor(false, KnownColor.Highlight));
+        DrawingColor nativeListBoxHighlight = DrawingColor.FromArgb(0, 120, 215);
+        SetBrush(resources, "GitExtensionsNativeListBoxSelectionBackgroundBrush", nativeListBoxHighlight);
         SetBrush(resources, "GitExtensionsNativeListBoxSelectionForegroundBrush", ResolveNativeSystemColor(false, KnownColor.HighlightText));
+
+        // CheckedListBox keeps the light LISTBOX highlight and uses the native dark system color.
+        SetBrush(resources, "GitExtensionsNativeCheckedListSelectionBackgroundBrush", isDark ? ResolveNativeSystemColor(true, KnownColor.Highlight) : nativeListBoxHighlight);
+        SetBrush(resources, "GitExtensionsNativeCheckedListSelectionForegroundBrush", ResolveNativeSystemColor(isDark, KnownColor.HighlightText));
+        SetBrush(resources, "GitExtensionsNativeCheckedListDisabledSelectionBackgroundBrush", ResolveNativeSystemColor(isDark, KnownColor.InactiveBorder));
 
         // Native Explorer's image-based TREEVIEW selection is separate from CSS Highlight.
         NativeTreePaintPalette treeSelection = NativeTreePaintPalette.Resolve(isDark, ToMediaColor(panel));
@@ -473,6 +539,9 @@ internal static class AvaloniaThemeResources
         // Dialog trees retain the standard Windows selection in light mode and the dark Explorer theme.
         SetBrush(resources, "GitExtensionsNativeDialogTreeSelectionBackgroundBrush", isDark ? treeSelection.Background : ToMediaColor(highlight));
         SetBrush(resources, "GitExtensionsNativeDialogTreeSelectionForegroundBrush", isDark ? treeSelection.Foreground : ToMediaColor(highlightText));
+        SetBrush(resources, "GitExtensionsNativeTreeHotBackgroundBrush", isDark ? DrawingColor.FromArgb(77, 77, 77) : DrawingColor.FromArgb(229, 243, 255));
+        SetBrush(resources, "GitExtensionsNativeTreeSelectedHotBackgroundBrush", isDark ? MediaColor.FromRgb(80, 80, 80) : treeSelection.Background);
+        SetBrush(resources, "GitExtensionsNativeTreeSelectedHotBorderBrush", isDark ? DrawingColor.FromArgb(195, 195, 195) : DrawingColor.Black);
         SetBrush(resources, "GitExtensionsNativeTreeSelectionBackgroundBrush", treeSelection.Background);
         SetBrush(resources, "GitExtensionsNativeTreeSelectionForegroundBrush", treeSelection.Foreground);
         SetBrush(resources, "GitExtensionsNativeTreeSelectionBorderBrush", treeSelection.Border);
@@ -500,13 +569,18 @@ internal static class AvaloniaThemeResources
         resources["GitExtensionsToolStripSeparatorUseSystemVisualStyle"] = settings.UseSystemVisualStyle;
         SetBrush(resources, "GitExtensionsToolStripSeparatorDarkBrush", separatorDark);
         SetBrush(resources, "GitExtensionsToolStripSeparatorLightBrush", ResolveNativeSystemColor(isDark, KnownColor.ButtonHighlight));
+        SetBrush(resources, "GitExtensionsStatusStripTopBrush", isDark ? ResolveNativeSystemColor(true, KnownColor.ButtonHighlight) : control);
         SetBrush(resources, "GitExtensionsNativeToolStripGripDarkBrush", ResolveNativeSystemColor(isDark, KnownColor.ControlText));
         SetBrush(resources, "GitExtensionsNativeToolStripArrowBrush", ResolveNativeSystemColor(isDark, KnownColor.ControlText));
         SetBrush(resources, "GitExtensionsNativeMenuDisabledArrowBrush", ResolveNativeSystemColor(isDark, KnownColor.ControlDark));
         SetBrush(resources, "GitExtensionsNativeMenuSelectedArrowBrush", ResolveNativeSystemColor(isDark, KnownColor.HighlightText));
         SetBrush(resources, "GitExtensionsNativeToolStripGripLightBrush", ResolveNativeSystemColor(isDark, KnownColor.ButtonHighlight));
         DrawingColor nativeWindow = ResolveNativeSystemColor(isDark, KnownColor.Window);
-        DrawingColor nativeHighlight = ResolveNativeSystemColor(isDark, KnownColor.Highlight);
+
+        // WinForms reads SystemColors.Highlight for both ToolStrip renderers. Its dark color mode supplies a separate palette.
+        DrawingColor nativeHighlight = !isDark && lightToolStripHighlight is { } highlightColor
+            ? highlightColor
+            : ResolveNativeSystemColor(isDark, KnownColor.Highlight);
         resources["GitExtensionsNativeToolStripButtonUseSystemVisualStyle"] = settings.UseSystemVisualStyle;
         SetBrush(resources, "GitExtensionsNativeToolStripButtonBorderBrush", nativeHighlight);
         SetBrush(resources, "GitExtensionsNativeToolStripButtonSelectedBrush", settings.UseSystemVisualStyle
@@ -545,13 +619,67 @@ internal static class AvaloniaThemeResources
             BlendNativeColors(ResolveNativeSystemColor(isDark, KnownColor.ButtonShadow),
                 ResolveNativeSystemColor(isDark, KnownColor.ControlText), 20));
 
+        // ScriptsEngine.SplitButton clears the surface and uses SystemPens directly, independent of the toolbar renderer.
+        SetBrush(resources, "GitExtensionsNativeWindowBrush", nativeWindow);
+        SetBrush(resources, "GitExtensionsNativeButtonShadowBrush", separatorShadow);
+        SetBrush(resources, "GitExtensionsNativeButtonFaceBrush", nativeButtonFace);
+
+        // ThemeFix replaces System with Professional. ProfessionalColorTable.ToolStripBorder
+        // uses 165 parts Window per thousand over ButtonFace in its high-resolution palette.
+        SetBrush(resources, "GitExtensionsToolStripEdgeBrush", settings.UseSystemVisualStyle
+            ? ResolveNativeSystemColor(isDark, KnownColor.InactiveBorder)
+            : BlendNativeColors(nativeButtonFace, nativeWindow, 165, 1000));
+
         // MenuStrip and ContextMenuStrip default to Professional, even when a
         // neighbouring toolbar uses System. Their paint uses native system colors,
         // not configurable CSS Highlight; the item foreground still honors CSS.
-        SetBrush(resources, "GitExtensionsNativeMenuSelectedBackgroundBrush", BlendNativeColors(nativeWindow, nativeHighlight, 30));
-        SetBrush(resources, "GitExtensionsNativeMenuSelectedBorderBrush", nativeHighlight);
+        DrawingColor menuHighlight = isDark ? nativeHighlight : ResolveNativeSystemColor(false, KnownColor.MenuHighlight);
+        SetBrush(resources, "GitExtensionsNativeMenuSelectedBackgroundBrush", BlendNativeColors(nativeWindow, menuHighlight, 30));
+        SetBrush(resources, "GitExtensionsNativeMenuSelectedBorderBrush", menuHighlight);
+
+        // Explicit ToolStripRenderMode.Professional uses the menu highlight even in a System toolbar theme.
+        SetBrush(resources, "GitExtensionsProfessionalToolbarSplitterBrush", isDark ? DrawingColor.Silver : menuHighlight);
+        SetBrush(resources, "GitExtensionsProfessionalToolbarPressedBrush", BlendNativeColors(nativeWindow, menuHighlight, 50));
+        resources["GitExtensionsProfessionalToolbarBackgroundBrush"] = new LinearGradientBrush
+        {
+            StartPoint = new RelativePoint(0, 0, RelativeUnit.Relative),
+            EndPoint = new RelativePoint(0, 1, RelativeUnit.Relative),
+            GradientStops =
+            [
+                new GradientStop(ToMediaColor(openBegin), 0),
+                new GradientStop(ToMediaColor(openEnd), 0.5),
+                new GradientStop(ToMediaColor(nativeButtonFace), 1),
+            ],
+        };
+
+        resources["GitExtensionsStandaloneToolStripBackgroundBrush"] = settings.UseSystemVisualStyle
+            ? resources["GitExtensionsNativeButtonFaceBrush"]
+            : resources["GitExtensionsProfessionalToolbarBackgroundBrush"];
+
         resources["GitExtensionsNativeMenuOpenBackgroundBrush"] = resources["GitExtensionsNativeToolStripSplitProfessionalOpenBrush"];
         resources["GitExtensionsNativeMenuOpenBorderBrush"] = resources["GitExtensionsNativeToolStripSplitProfessionalOpenBorderBrush"];
+
+        // ProfessionalColorTable reuses the menu-title blends for ImageMarginGradientBegin
+        // and Middle. FillWithDoubleGradient omits Middle when the two ramps overlap.
+        MediaColor marginEnd = ToMediaColor(ResolveNativeSystemColor(isDark, KnownColor.Control));
+        resources["GitExtensionsNativeContextMenuImageMarginBrush"] = new LinearGradientBrush
+        {
+            StartPoint = new RelativePoint(0, 0, RelativeUnit.Relative),
+            EndPoint = new RelativePoint(1, 0, RelativeUnit.Relative),
+            GradientStops =
+            [
+                new GradientStop(ToMediaColor(openBegin), 0),
+                new GradientStop(ToMediaColor(openEnd), 0.5),
+                new GradientStop(marginEnd, 1),
+            ],
+        };
+        resources["GitExtensionsNativeContextMenuSingleGradientBrush"] = new LinearGradientBrush
+        {
+            StartPoint = new RelativePoint(0, 0, RelativeUnit.Relative),
+            EndPoint = new RelativePoint(1, 0, RelativeUnit.Relative),
+            GradientStops = [new GradientStop(ToMediaColor(openBegin), 0), new GradientStop(marginEnd, 1)],
+        };
+
         SetBrush(resources, "GitExtensionsRevisionAlternatingRowBrush", alternatingRow);
         SetBrush(resources, "GitExtensionsRevisionAuthoredBrush", ResolveAppColor(settings, AppColor.AuthoredHighlight));
         SetBrush(resources, "GitExtensionsRevisionSelectedSubjectBrush", isDark ? controlText : highlightText);
@@ -806,11 +934,11 @@ internal static class AvaloniaThemeResources
                 ? light
                 : DrawingColor.FromKnownColor(name);
 
-    private static DrawingColor BlendNativeColors(DrawingColor window, DrawingColor highlight, int highlightPercent)
+    private static DrawingColor BlendNativeColors(DrawingColor window, DrawingColor highlight, int weight, int total = 100)
         => DrawingColor.FromArgb(
-            ((window.R * (100 - highlightPercent)) + (highlight.R * highlightPercent) + 50) / 100,
-            ((window.G * (100 - highlightPercent)) + (highlight.G * highlightPercent) + 50) / 100,
-            ((window.B * (100 - highlightPercent)) + (highlight.B * highlightPercent) + 50) / 100);
+            ((window.R * (total - weight)) + (highlight.R * weight) + (total / 2)) / total,
+            ((window.G * (total - weight)) + (highlight.G * weight) + (total / 2)) / total,
+            ((window.B * (total - weight)) + (highlight.B * weight) + (total / 2)) / total);
 
     private static bool TryGetLightSystemColor(KnownColor name, out DrawingColor color)
     {

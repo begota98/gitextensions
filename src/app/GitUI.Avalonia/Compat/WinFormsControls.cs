@@ -325,13 +325,37 @@ public class MenuStripEx : MenuStrip
 
     public MenuStripEx()
     {
+        // The source MenuStrip auto-sizes its height; the generic Menu style fixes a row height.
+        Height = double.NaN;
         Items.CollectionChanged += OnItemCollectionChanged;
         PropertyChanged += OnOwnedItemPropertyChanged;
+        WinFormsTextMeasurer.ObserveRenderScaling(this, InvalidateMeasure);
         LayoutUpdated += (_, _) =>
         {
             ProcessPendingItemChanges();
             RoundAutoItemWidths();
         };
+    }
+
+    protected override Avalonia.Size MeasureOverride(Avalonia.Size availableSize)
+    {
+        double scale = WinFormsTextMeasurer.GetRenderScaling(this);
+        double defaultTextHeight = WinFormsTextMeasurer.GetSystemMenuTextHeight(scale);
+        foreach (MenuItem item in Items.OfType<MenuItem>())
+        {
+            if (item.Header is string header && double.IsNaN(item.Height))
+            {
+                string text = AvaloniaTranslationUtils.RemoveAvaloniaMnemonics(header);
+                bool defaultFont = item.FontFamily == AvaloniaFontSettings.UiFamily && item.FontSize == AvaloniaFontSettings.DefaultUiFontSize
+                    && item.FontStyle == FontStyle.Normal && item.FontWeight == FontWeight.Normal;
+                double textHeight = defaultFont ? defaultTextHeight : Math.Round(WinFormsTextMeasurer.MeasureTextRenderer(item, text, scale).Height * scale) / scale;
+                double height = textHeight + ((2 * NativeItemBorderWidth) / scale);
+                item.SetCurrentValue(MinHeightProperty, height);
+            }
+        }
+
+        Avalonia.Size measured = base.MeasureOverride(availableSize);
+        return measured.WithHeight(Math.Ceiling(Math.Max(measured.Height, MinHeight) * scale) / scale);
     }
 
     /// <summary>
@@ -783,10 +807,7 @@ public class ToolStripDropDownItem : MenuItem
 
         // Framework constraint: Avalonia measures each popup from its own template. WinForms
         // instead gives every item the widest ToolStrip text-and-shortcut layout when it opens.
-        WinFormsToolStripMenuSizer.Apply(this);
-        Dispatcher.UIThread.Post(
-            () => WinFormsToolStripMenuSizer.Apply(this),
-            DispatcherPriority.Loaded);
+        WinFormsToolStripMenuSizer.ApplySubmenu(this);
     }
 }
 
@@ -813,6 +834,19 @@ public class ContextMenuStrip : ContextMenu
     public ContextMenuStrip()
         : base(new MenuMnemonicInteractionHandler(true))
     {
+        Classes.Add("gitextensions-toolstrip-context-menu");
+
+        // ContextMenuStrip measures after Opening has populated the commands, including hidden rows.
+        WinFormsTextMeasurer.ObserveRenderScaling(this, () => WinFormsToolStripMenuSizer.ApplyContextMenu(this, WinFormsTextMeasurer.GetRenderScaling(this)));
+
+        // Plain MenuItem owners have no ToolStripDropDownItem.OnSubmenuOpened override.
+        AddHandler(MenuItem.SubmenuOpenedEvent, (_, e) =>
+        {
+            if (e.Source is MenuItem item && item is not ToolStripDropDownItem)
+            {
+                WinFormsToolStripMenuSizer.ApplySubmenu(item);
+            }
+        });
     }
 
     protected override Type StyleKeyOverride => typeof(ContextMenu);

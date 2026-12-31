@@ -251,6 +251,12 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
     private readonly FormBrowseDiagnosticsReporter _formBrowseDiagnosticsReporter;
     private BuildReportTabPageExtension? _buildReportTabPageExtension;
     private readonly IShellProvider _shellProvider = new ShellProvider();
+
+    private readonly Lazy<WorktreeListProvider> _workTreeListProvider;
+
+    // Supersedes the wait for the worktree refresh requested by a previous dropdown opening.
+    private readonly CancellationTokenSequence _worktreesDropDownSequence = new();
+
     private IConsoleShellRunner? _terminal;
     private Dashboard? _dashboard;
     private bool _isFileHistoryMode;
@@ -270,6 +276,7 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
 
     public FormBrowse()
     {
+        _workTreeListProvider = new(() => new WorktreeListProvider(() => Module));
         _commitDataManager = new CommitDataManager(() => Module);
         _commitDataManager.RevisionDetailsLoaded += (_, _) => RevisionGrid.InvalidateVisual();
         InitializeComponent();
@@ -303,6 +310,7 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
     internal FormBrowse(IGitUICommands commands, BrowseArguments args, SettingsSource settingsSource)
         : base(commands, enablePositionRestore: true)
     {
+        _workTreeListProvider = new(() => new WorktreeListProvider(() => Module));
         _commitDataManager = new CommitDataManager(() => Module);
         _commitDataManager.RevisionDetailsLoaded += (_, _) => RevisionGrid.InvalidateVisual();
         InitializeComponent();
@@ -359,7 +367,7 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
 
         InitCommitDetails();
         RevisionInfo.CommandClicked += RevisionInfo_CommandClicked;
-        CommitInfoTabControl.SelectionChanged += CommitInfoTabControl_SelectedIndexChanged;
+        CommitInfoTabControl.SelectedIndexChanged += CommitInfoTabControl_SelectedIndexChanged;
 
         refreshToolStripMenuItem.Click += RefreshToolStripMenuItemClick;
         refreshDashboardToolStripMenuItem.Click += RefreshDashboardToolStripMenuItemClick;
@@ -562,7 +570,7 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
     private void UpdateMainToolbarOverflow()
     {
         double preferredWidth = ToolStripMain.PreferredSize.Width;
-        double preferredHeight = Math.Max(25, ToolStripMain.PreferredSize.Height);
+        double preferredHeight = ToolStripMain.PreferredSize.Height;
         if (_topPanel.MainPreferredWidth != preferredWidth || _topPanel.MainPreferredHeight != preferredHeight)
         {
             _topPanel.MainPreferredWidth = preferredWidth;
@@ -573,7 +581,8 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
 
     protected override void OnApplicationActivated()
     {
-        if (_hasRuntimeCommands && AppSettings.RefreshArtificialCommitOnApplicationActivated)
+        // The mintty console integration in FormStatus/FormProcess moves the focus to the external mintty process and back to GE. Do not react on this.
+        if (_hasRuntimeCommands && AppSettings.RefreshArtificialCommitOnApplicationActivated && !ApplicationForms.GetWindows().OfType<FormProcess>().Any())
         {
             if (CommitInfoTabControl.SelectedItem == DiffTabPage)
             {
@@ -725,6 +734,16 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
 
         _submoduleStatusProvider?.Init();
         _gpgInfoSequence.Dispose();
+        _worktreesDropDownSequence.Dispose();
+
+        // _workTreeListProvider is only assigned in the constructor, so it can be null when
+        // the form is created without the constructor running to completion (e.g. the
+        // translation tooling instantiates translatable forms via reflection).
+        if (_workTreeListProvider is not null && _workTreeListProvider.IsValueCreated)
+        {
+            _workTreeListProvider.Value.Dispose();
+        }
+
         _gitStatusMonitor?.Dispose();
         _windowsJumpListManager?.Dispose();
         ((IDisposable)RevisionGrid).Dispose();
@@ -975,6 +994,11 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
 
             return;
         }
+
+        // Start a fresh worktree fetch off the UI thread (independent of the left panel being
+        // visible), so a dead UNC path never blocks the UI. The left-panel tree consumes the
+        // same fetch when the revision grid raises RevisionsLoading (see #13059).
+        _workTreeListProvider.Value.StartFetch();
 
         // Pre-warm the ahead/behind cache in the background so the revision grid can pick it up synchronously. GetData checks the AppSetting itself.
         ThreadHelper.FileAndForget(() => _ = _aheadBehindDataProvider?.GetData());
@@ -1588,7 +1612,7 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
 
     private void RefreshLeftPanel(Func<RefsFilter, IReadOnlyList<IGitRef>> getRefs, Lazy<IReadOnlyCollection<GitRevision>> getStashRevs, bool forceRefresh)
     {
-        repoObjectsTree.RefreshRevisionsLoading(getRefs, getStashRevs, forceRefresh);
+        repoObjectsTree.RefreshRevisionsLoading(getRefs, getStashRevs, _workTreeListProvider.Value.GetWorktreesAsync(), forceRefresh);
     }
 
     private void CheckoutToolStripMenuItemClick(object sender, EventArgs e)
@@ -2219,12 +2243,6 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
 
     private void CommitInfoTabControl_SelectedIndexChanged(object? sender, SelectionChangedEventArgs e)
     {
-        // Avalonia bubbles child selections; WinForms raises this only for a tab change.
-        if (!ReferenceEquals(e.Source, CommitInfoTabControl))
-        {
-            return;
-        }
-
         object? selectedTab = CommitInfoTabControl.SelectedItem;
         bool selectingGpgInfo = selectedTab == GpgInfoTabPage;
         if (!selectingGpgInfo)
@@ -2255,9 +2273,8 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
         }
         else if (selectingGpgInfo)
         {
-            // Avalonia keeps the revision prepared by the selection event while the GPG tab receives focus.
+            // Avalonia keeps the revision prepared by the selection event. Only FocusGpgInfo moves focus into the page.
             FillGpgInfo();
-            revisionGpgInfo1.Focus();
         }
         else if (CommitInfoTabControl.SelectedItem == _consoleTabPage)
         {
@@ -2379,6 +2396,17 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
         module.ResetRemoteColors();
 
         UICommands = UICommands.WithGitModule(module);
+
+        // Invalidate the cached worktree list and the in-flight fetch chain when the
+        // repository changes so the previous repository's entries don't linger in the dropdown
+        // while the new repository's fetch is pending (or indefinitely if it fails) and the
+        // new repository's fetch runs immediately (see #13059). The previous value is
+        // retained only for refreshes of the same repository.
+        if (!string.Equals(originalWorkingDir, Module.WorkingDir, FileSystemPath.Comparison))
+        {
+            _workTreeListProvider.Value.Reset();
+        }
+
         RevisionGrid.OnRepositoryChanged();
 
         // The native dashboard also clears the old repository's filters when its working directory changes.
@@ -3845,33 +3873,15 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
 
     protected override void OnKeyDown(KeyEventArgs e)
     {
-        // Avalonia does not execute a closed submenu item's InputGesture, so route the
-        // original static F12 accelerator through the owning form.
-        MenuItem gitCommandLog = toolsToolStripMenuItem.GitCommandLogMenuItem;
-        if (gitCommandLog.InputGesture?.Matches(e) == true)
-        {
-            gitCommandLog.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent, gitCommandLog));
-            e.Handled = true;
-            return;
-        }
-
         base.OnKeyDown(e);
 
-        // WinForms executes the original F5 ShortcutKeys; Avalonia's InputGesture only displays them.
-        if (!e.Handled && (RefreshIfMatched(refreshToolStripMenuItem) || RefreshIfMatched(refreshDashboardToolStripMenuItem)))
+        // Avalonia only displays closed menu InputGestures; route static F12/F5 after the
+        // configured hotkeys have had the original ProcessCmdKey precedence.
+        if (MenuPopup.TryInvokeShortcut(toolsToolStripMenuItem.GitCommandLogMenuItem, e)
+            || MenuPopup.TryInvokeShortcut(refreshToolStripMenuItem, e)
+            || MenuPopup.TryInvokeShortcut(refreshDashboardToolStripMenuItem, e))
         {
             e.Handled = true;
-        }
-
-        bool RefreshIfMatched(MenuItem item)
-        {
-            if (!item.IsEffectivelyEnabled || item.InputGesture?.Matches(e) != true)
-            {
-                return false;
-            }
-
-            item.RaiseEvent(new RoutedEventArgs(MenuItem.ClickEvent, item));
-            return true;
         }
     }
 
@@ -3891,8 +3901,46 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
 
     private void toolStripWorktrees_DropDownOpening(object? sender, EventArgs e)
     {
+        // Show the last completed worktree fetch right away instead of running
+        // `git worktree list` (and its existence probes) on the UI thread, then update the open
+        // menu from a background refresh. External worktree changes (e.g. `git worktree add` in
+        // a terminal) do not trigger a revision refresh, so the cached list alone can be stale.
+        // The refresh joins a fetch already in flight, so repeated openings never start
+        // concurrent probes behind a slow (e.g. disconnected UNC) path.
+        WorktreeListProvider provider = _workTreeListProvider.Value;
+        IReadOnlyList<GitWorktree> shownWorktrees = provider.Worktrees;
+        PopulateWorktreesDropDown(shownWorktrees);
+
+        IGitModule module = Module;
+        CancellationToken cancellationToken = _worktreesDropDownSequence.Next();
+        Task<IReadOnlyList<GitWorktree>> refresh = provider.RefreshWorktreesAsync();
+        this.InvokeAndForget(
+            async () =>
+            {
+                // Also waits for a fetch queued by a refresh meanwhile, so the open menu does not
+                // stay on the older list; the wait is abandoned when the dropdown is reopened.
+                // The fetch runs on the thread pool and does not need the UI thread to complete.
+#pragma warning disable VSTHRD003 // Avoid awaiting foreign Tasks
+                await provider.WaitForNewestFetchAsync(refresh, cancellationToken);
+#pragma warning restore VSTHRD003 // Avoid awaiting foreign Tasks
+
+                await this.SwitchToMainThreadAsync(cancellationToken);
+
+                // Read the published list: it is never a previous repository's list.
+                IReadOnlyList<GitWorktree> worktrees = provider.Worktrees;
+                if (WorktreeFlyout.IsOpen
+                    && ReferenceEquals(Module, module)
+                    && !worktrees.SequenceEqual(shownWorktrees))
+                {
+                    PopulateWorktreesDropDown(worktrees);
+                }
+            },
+            cancellationToken: cancellationToken);
+    }
+
+    private void PopulateWorktreesDropDown(IReadOnlyList<GitWorktree> worktrees)
+    {
         WorktreeFlyout.Items.Clear();
-        IReadOnlyList<GitWorktree> worktrees = Module.GetWorktrees();
         string currentWorkingDirectory = Module.WorkingDir.TrimEnd(Path.DirectorySeparatorChar, Path.AltDirectorySeparatorChar);
 
         foreach (GitWorktree worktree in worktrees)
@@ -3943,7 +3991,7 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
         };
         WorktreeFlyout.Items.Add(pruneItem);
 
-        MenuItem manageItem = CreateWorktreeFlyoutItem(TranslatedStrings.ManageWorktrees, Properties.Images.WorkTree);
+        MenuItem manageItem = CreateWorktreeFlyoutItem(TranslatedStrings.ManageWorktrees);
         manageItem.Click += manageWorktreeToolStripMenuItem_Click;
         WorktreeFlyout.Items.Add(manageItem);
     }
@@ -4005,6 +4053,7 @@ public partial class FormBrowse : GitModuleForm, IBrowseRepo
         public FilterToolBar ToolStripFilters => _form.ToolStripFilters;
         public CommitInfo.CommitInfo RevisionInfo => _form.RevisionInfo;
         public SourceControls.TabPage CommitInfoTabPage => _form.CommitInfoTabPage;
+        public IconSplitButton ToolStripWorktrees => _form.toolStripWorktrees;
 
         public void RefreshRevisions() => _form.RefreshRevisions();
         public void SetWorkingDir(string? path) => _form.SetWorkingDir(path);

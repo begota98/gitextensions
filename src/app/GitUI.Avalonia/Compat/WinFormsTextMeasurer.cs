@@ -2,6 +2,7 @@ using System.Globalization;
 using System.Runtime.InteropServices;
 using System.Text;
 using Avalonia.Controls;
+using Avalonia.Controls.Documents;
 using Avalonia.Controls.Primitives;
 using Avalonia.Media;
 using GitExtensions.Platform;
@@ -25,8 +26,8 @@ internal static class WinFormsTextMeasurer
     public static Avalonia.Thickness GetTextRendererPadding(TextBlock owner)
         => GetTextRendererPadding(owner.FontFamily, owner.FontStyle, owner.FontWeight, owner.FontSize);
 
-    internal static Avalonia.Thickness GetTextRendererPadding(TemplatedControl owner)
-        => GetTextRendererPadding(owner.FontFamily, owner.FontStyle, owner.FontWeight, owner.FontSize);
+    internal static Avalonia.Thickness GetTextRendererPadding(TemplatedControl owner, double renderScaling = 1)
+        => GetTextRendererPadding(owner.FontFamily, owner.FontStyle, owner.FontWeight, owner.FontSize * renderScaling);
 
     private static Avalonia.Thickness GetTextRendererPadding(FontFamily fontFamily, FontStyle fontStyle, FontWeight fontWeight, double fontSize)
     {
@@ -41,6 +42,44 @@ internal static class WinFormsTextMeasurer
 
         double overhangPadding = MeasureSize(fontFamily, fontStyle, fontWeight, fontSize, "0").Height / 6;
         return new Avalonia.Thickness(Math.Ceiling(overhangPadding), 0, Math.Ceiling(overhangPadding * 1.5), 0);
+    }
+
+    // The system MessageBox dialog font is Segoe UI with an 11-pixel character height at 96 DPI.
+    internal static int GetSystemDialogFontHeight(double renderScaling)
+    {
+        if (AppPlatform.IsWindows && TryMeasureWithGdi(new FontFamily("Segoe UI"), FontStyle.Normal, FontWeight.Normal,
+            11 * renderScaling, "0", true, false, out _, out _, out TextMetric metrics))
+        {
+            return metrics.Height;
+        }
+
+        // Other desktops have no Win32 dialog font. Scale the source 96-DPI vertical dialog unit.
+        return (int)Math.Round(13 * renderScaling, MidpointRounding.AwayFromZero);
+    }
+
+    // ToolStripManager.DefaultFont is SystemFonts.MenuFont. Measure that font for
+    // the source's preferred item height even when the port renders its bundled face.
+    internal static double GetSystemMenuTextHeight(double scale)
+    {
+        if (AppPlatform.IsWindows)
+        {
+            const uint getNonClientMetrics = 0x0029;
+            NonClientMetrics metrics = new() { Size = (uint)Marshal.SizeOf<NonClientMetrics>() };
+            if (SystemParametersInfoForDpi(getNonClientMetrics, metrics.Size, ref metrics, 0, (uint)Math.Round(96 * scale))
+                && !string.IsNullOrEmpty(metrics.MenuFont.FaceName)
+                && TryMeasureWithGdi(new FontFamily(metrics.MenuFont.FaceName),
+                    metrics.MenuFont.Italic != 0 ? FontStyle.Italic : FontStyle.Normal,
+                    (FontWeight)metrics.MenuFont.Weight, Math.Abs(metrics.MenuFont.Height), "0", true, true,
+                    out AvaloniaSize measured, out _, out _))
+            {
+                return measured.Height / scale;
+            }
+        }
+
+        // Other platforms use the port's bundled default menu font.
+        double height = MeasureSize(AvaloniaFontSettings.UiFamily, FontStyle.Normal, FontWeight.Normal,
+            AvaloniaFontSettings.DefaultUiFontSize * scale, "0", useTextRendererPadding: true).Height;
+        return Math.Round(height) / scale;
     }
 
     public static double Measure(TemplatedControl owner, string value)
@@ -67,6 +106,29 @@ internal static class WinFormsTextMeasurer
     }
 
     public static double GetRenderScaling(Control owner) => TopLevel.GetTopLevel(owner)?.RenderScaling ?? 1;
+
+    /// <summary>Gets the integer horizontal unit used by WinForms AutoScaleMode.Font at the output DPI.</summary>
+    internal static int GetFontAutoScaleWidth(Control owner, double renderScaling)
+    {
+        const string alphabet = "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ";
+        FontFamily family = owner.GetValue(TextElement.FontFamilyProperty);
+        FontStyle style = owner.GetValue(TextElement.FontStyleProperty);
+        FontWeight weight = owner.GetValue(TextElement.FontWeightProperty);
+        double size = owner.GetValue(TextElement.FontSizeProperty) * renderScaling;
+
+        // ContainerControl uses the average character width for fixed-pitch GDI fonts,
+        // and the rounded alphabet extent for variable-pitch fonts.
+        if (AppPlatform.IsWindows && TryMeasureWithGdi(family, style, weight, size, alphabet, true, false,
+            out AvaloniaSize nativeSize, out _, out TextMetric metrics))
+        {
+            return Math.Max(1, (metrics.PitchAndFamily & 1) == 0
+                ? metrics.AverageCharacterWidth
+                : (int)Math.Round((float)nativeSize.Width / alphabet.Length));
+        }
+
+        double width = MeasureSize(family, style, weight, size, alphabet).Width;
+        return Math.Max(1, (int)Math.Round((float)width / alphabet.Length));
+    }
 
     public static void ObserveRenderScaling(Control owner, Action update)
     {
@@ -362,6 +424,52 @@ internal static class WinFormsTextMeasurer
 
     [DllImport("user32.dll")]
     private static extern nint GetDC(nint window);
+
+    [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
+    [return: MarshalAs(UnmanagedType.Bool)]
+    private static extern bool SystemParametersInfoForDpi(uint action, uint parameter, ref NonClientMetrics metrics, uint flags, uint dpi);
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct NonClientMetrics
+    {
+        public uint Size;
+        public int BorderWidth;
+        public int ScrollWidth;
+        public int ScrollHeight;
+        public int CaptionWidth;
+        public int CaptionHeight;
+        public LogFont CaptionFont;
+        public int SmallCaptionWidth;
+        public int SmallCaptionHeight;
+        public LogFont SmallCaptionFont;
+        public int MenuWidth;
+        public int MenuHeight;
+        public LogFont MenuFont;
+        public LogFont StatusFont;
+        public LogFont MessageFont;
+        public int PaddedBorderWidth;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct LogFont
+    {
+        public int Height;
+        public int Width;
+        public int Escapement;
+        public int Orientation;
+        public int Weight;
+        public byte Italic;
+        public byte Underline;
+        public byte StrikeOut;
+        public byte CharacterSet;
+        public byte OutPrecision;
+        public byte ClipPrecision;
+        public byte Quality;
+        public byte PitchAndFamily;
+
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)]
+        public string FaceName;
+    }
 
     [DllImport("user32.dll")]
     private static extern int ReleaseDC(nint window, nint deviceContext);

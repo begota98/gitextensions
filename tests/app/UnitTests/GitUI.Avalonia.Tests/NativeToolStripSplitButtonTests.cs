@@ -9,9 +9,13 @@ using Avalonia.Interactivity;
 using Avalonia.Media;
 using Avalonia.Media.Imaging;
 using Avalonia.Platform;
+using Avalonia.Styling;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using GitUI;
+using GitUI.CommandsDialogs.SettingsDialog.Pages;
 using GitUI.Compat;
+using Microsoft.VisualStudio.Threading;
 using Size = Avalonia.Size;
 
 namespace GitExtensionsTests;
@@ -21,6 +25,136 @@ namespace GitExtensionsTests;
 [Category("P8.6i.126")]
 public sealed class NativeToolStripSplitButtonTests
 {
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void FileStatusList_split_buttons_should_frame_both_halves_inside_the_item(bool dark)
+    {
+        AvaloniaSynchronizationContext.InstallIfNeeded();
+        JoinableTaskContext? previous = ThreadHelper.HasJoinableTaskContext ? ThreadHelper.JoinableTaskContext : null;
+        using JoinableTaskContext context = new(Thread.CurrentThread, SynchronizationContext.Current);
+        ThreadHelper.JoinableTaskContext = context;
+        Window window = new() { Width = 640, Height = 300, RequestedThemeVariant = dark ? ThemeVariant.Dark : ThemeVariant.Light };
+        try
+        {
+            FileStatusList list = new() { CanUseFindInCommitFilesGitGrep = true };
+            window.Content = list;
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+
+            StackPanel strip = list.FindControl<StackPanel>("Toolbar")!;
+            strip.Background.Should().BeAssignableTo<ILinearGradientBrush>();
+            Color border = Color.Parse(dark ? "#2864B4" : "#0078D7");
+            Color fill = Color.Parse(dark ? "#2F4159" : "#B3D7F3");
+            ToggleButton byPath = list.FindControl<ToggleButton>("btnByPath")!;
+            byPath.IsChecked = true;
+            foreach (Button item in new Button[] { byPath, list.FindControl<IconDropDownButton>("btnSettings")! })
+            {
+                Point itemOrigin = item.TranslatePoint(default, window)!.Value;
+                window.MouseMove(itemOrigin + new Point(3, 3));
+                using WriteableBitmap hovered = Capture(window);
+                int left = (int)itemOrigin.X;
+                int top = (int)itemOrigin.Y;
+                int right = left + (int)item.Bounds.Width - 1;
+                ReadPixel(hovered, new PixelPoint(left, top + 1)).Should().Be(border);
+                ReadPixel(hovered, new PixelPoint(right, top + 1)).Should().Be(border);
+                ReadPixel(hovered, new PixelPoint(left + 2, top + 21)).Should().Be(border);
+                Color checkedFill = Color.Parse(dark ? "#2D4B73" : "#80BCEB");
+                ReadPixel(hovered, new PixelPoint(left + 2, top + 1)).Should().Be(item == byPath ? checkedFill : fill);
+            }
+
+            foreach (string name in new[] { "btnAsTree", "btnFindInFilesGitGrep" })
+            {
+                IconSplitButton button = list.FindControl<IconSplitButton>(name)!;
+                button.IsEffectivelyVisible.Should().BeTrue();
+                button.UseNativeToolStripLayout.Should().BeTrue();
+                button.UseSystemVisualStyle.Should().BeFalse();
+                Point origin = button.TranslatePoint(default, window)!.Value;
+                foreach (Rect half in new[] { button.ButtonBounds, button.DropDownButtonBounds })
+                {
+                    window.MouseMove(origin + Centre(half));
+                    using WriteableBitmap frame = Capture(window);
+                    Part(button, "PART_PrimaryButton").Bounds.Should().Be(new Rect(0, 0, 20, 22));
+                    Part(button, "PART_SecondaryButton").Bounds.Should().Be(new Rect(21, 0, 11, 22));
+                    int left = (int)origin.X;
+                    int top = (int)origin.Y;
+                    for (int row = 0; row < 22; row++)
+                    {
+                        ReadPixel(frame, new PixelPoint(left, top + row)).Should().Be(border);
+                        ReadPixel(frame, new PixelPoint(left + 31, top + row)).Should().Be(border);
+                    }
+
+                    ReadPixel(frame, new PixelPoint(left + 20, top + 2)).Should().Be(dark ? Colors.Silver : border);
+                    ReadPixel(frame, new PixelPoint(left + 1, top + 2)).Should().Be(fill);
+                    ReadPixel(frame, new PixelPoint(left + 30, top + 2)).Should().Be(fill);
+                }
+            }
+        }
+        finally
+        {
+            window.Close();
+            Dispatcher.UIThread.RunJobs();
+            ThreadHelper.JoinableTaskContext = previous!;
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void Revision_links_Add_should_frame_both_halves_and_keep_the_icon_and_caption(bool dark)
+    {
+        using RevisionLinksSettingsPage page = new();
+        Window window = new() { Content = page.GuiControl, Width = 900, Height = 640, RequestedThemeVariant = dark ? ThemeVariant.Dark : ThemeVariant.Light };
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+            IconSplitButton button = page.FindControl<IconSplitButton>("Add")!;
+            button.IsEffectivelyEnabled.Should().BeTrue();
+            button.UseNativeToolStripLayout.Should().BeTrue();
+            int width = (int)button.Bounds.Width;
+            button.ButtonBounds.Should().Be(new Rect(0, 0, width - 12, 22));
+            button.DropDownButtonBounds.Should().Be(new Rect(width - 11, 0, 11, 22));
+            Button primary = Part(button, "PART_PrimaryButton");
+            primary.GetVisualDescendants().OfType<Image>().Single(image => image.IsEffectivelyVisible).Source.Should().BeSameAs(button.Icon);
+            primary.GetVisualDescendants().OfType<TextBlock>().Single(text => text.IsEffectivelyVisible).Text.Should().Be((string)button.Content!);
+
+            Color border = Color.Parse(dark ? "#2864B4" : "#0078D7");
+            Point origin = button.TranslatePoint(default, window)!.Value;
+            foreach (Rect half in new[] { button.ButtonBounds, button.DropDownButtonBounds })
+            {
+                window.MouseMove(origin + Centre(half));
+                using WriteableBitmap frame = Capture(window);
+                int left = (int)origin.X;
+                int top = (int)origin.Y;
+                for (int row = 0; row < 22; row++)
+                {
+                    ReadPixel(frame, new PixelPoint(left, top + row)).Should().Be(border);
+                    ReadPixel(frame, new PixelPoint(left + width - 1, top + row)).Should().Be(border);
+                }
+
+                ReadPixel(frame, new PixelPoint(left + width - 12, top + 2)).Should().Be(dark ? Colors.Silver : border);
+            }
+
+            Point arrow = origin + Centre(button.DropDownButtonBounds);
+            window.MouseDown(arrow, MouseButton.Left);
+            window.MouseUp(arrow, MouseButton.Left);
+            Dispatcher.UIThread.RunJobs();
+            button.Flyout!.IsOpen.Should().BeTrue();
+            MenuItem template = ((MenuFlyout)button.Flyout!).Items.OfType<MenuItem>().First();
+            template.GetVisualAncestors().OfType<NativeFilterToolStripDropDownPanel>().Should().ContainSingle();
+            template.Icon.Should().BeOfType<Image>().Which.IsEffectivelyVisible.Should().BeTrue();
+            button.Flyout.Hide();
+        }
+        finally
+        {
+            window.Close();
+            Dispatcher.UIThread.RunJobs();
+        }
+    }
+
     [AvaloniaTest]
     [TestCase(32, false)]
     [TestCase(32, true)]
@@ -127,6 +261,47 @@ public sealed class NativeToolStripSplitButtonTests
         finally
         {
             flyout.Hide();
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    public void Reassigning_a_toolbar_menu_should_release_nested_rows_only_from_the_current_owner()
+    {
+        MenuItem row = new() { Header = "Command" };
+        MenuItem parent = new() { Header = "Options", Items = { row } };
+        WinFormsMenuFlyout menu = new() { Items = { parent } };
+        IconSplitButton first = new() { Content = "First", Flyout = menu };
+        IconDropDownButton second = new() { Content = "Second" };
+        Window window = new() { Content = new StackPanel { Children = { first, second } } };
+        try
+        {
+            window.Show();
+            menu.ShowAt(first);
+            Dispatcher.UIThread.RunJobs();
+            row.Classes.Should().Contain("gitextensions-filter-menu");
+            menu.Hide();
+            second.Flyout = menu;
+            first.Flyout = null;
+            menu.ShowAt(second);
+            Dispatcher.UIThread.RunJobs();
+            row.Classes.Should().Contain("gitextensions-filter-menu");
+
+            parent.Items.Remove(row);
+            row.Classes.Should().NotContain("gitextensions-filter-menu");
+            row.IsSet(Control.WidthProperty).Should().BeFalse();
+            parent.Items.Add(row);
+            Dispatcher.UIThread.RunJobs();
+            row.Classes.Should().Contain("gitextensions-filter-menu");
+            menu.Hide();
+            second.Flyout = null;
+            row.Classes.Should().NotContain("gitextensions-filter-menu");
+            row.IsSet(Control.WidthProperty).Should().BeFalse();
+            menu.FlyoutPresenterClasses.Should().NotContain("gitextensions-filter-menu");
+        }
+        finally
+        {
+            menu.Hide();
             window.Close();
         }
     }
@@ -248,6 +423,53 @@ public sealed class NativeToolStripSplitButtonTests
             window.MouseMove(new Point(100, 50));
             button.ButtonSelected.Should().BeFalse();
             button.DropDownButtonSelected.Should().BeFalse();
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void System_hover_should_shade_the_bottom_and_primary_splitter_edge_on_either_half(bool rightToLeft)
+    {
+        NativeToolStripSplitButton button = NewButton(32, rightToLeft);
+        Window window = NewWindow(button);
+        window.RequestedThemeVariant = ThemeVariant.Light;
+        try
+        {
+            window.Show();
+            window.UpdateLayout();
+            button.UseSystemVisualStyle.Should().BeTrue();
+            int splitter = rightToLeft ? 11 : 20;
+            int inner = rightToLeft ? 12 : 19;
+            Color bevel = Color.Parse("#CCE8FF");
+            Color fill = Color.Parse("#E5F3FF");
+            Color outline = Color.Parse("#0078D7");
+            foreach (Rect segment in new[] { button.ButtonBounds, button.DropDownButtonBounds })
+            {
+                window.MouseMove(Centre(segment));
+                using WriteableBitmap frame = Capture(window);
+                ReadPixel(frame, new PixelPoint(5, 2)).Should().Be(fill);
+                ReadPixel(frame, new PixelPoint(25, 2)).Should().Be(fill);
+                ReadPixel(frame, new PixelPoint(inner, 10)).Should().Be(bevel);
+                ReadPixel(frame, new PixelPoint(splitter, 10)).Should().Be(outline);
+                ReadPixel(frame, new PixelPoint(5, 20)).Should().Be(bevel);
+                ReadPixel(frame, new PixelPoint(25, 20)).Should().Be(bevel);
+                ReadPixel(frame, new PixelPoint(5, 21)).Should().Be(outline);
+            }
+
+            window.Resources["GitExtensionsNativeToolStripButtonPressedBrush"] = Brushes.Orange;
+            using (WriteableBitmap changed = Capture(window))
+            {
+                ReadPixel(changed, new PixelPoint(inner, 10)).Should().Be(Colors.Orange);
+            }
+
+            window.MouseMove(new Point(100, 50));
+            using WriteableBitmap idle = Capture(window);
+            ReadPixel(idle, new PixelPoint(inner, 10)).Should().NotBe(Colors.Orange);
         }
         finally
         {
@@ -402,6 +624,8 @@ public sealed class NativeToolStripSplitButtonTests
                 ReadPixel(selected, new PixelPoint(5, 1)).Should().Be(Color.Parse("#2F4159"));
                 ReadPixel(selected, new PixelPoint(23, 1)).Should().Be(Color.Parse("#2F4159"));
                 ReadPixel(selected, new PixelPoint(rightToLeft ? 11 : 20, 10)).Should().Be(Color.Parse("#C0C0C0"));
+                ReadPixel(selected, new PixelPoint(rightToLeft ? 12 : 19, 10)).Should().Be(Color.Parse("#2F4159"));
+                ReadPixel(selected, new PixelPoint(5, 20)).Should().Be(Color.Parse("#2F4159"));
                 ReadPixel(selected, new PixelPoint(5, 0)).Should().Be(Color.Parse("#2864B4"));
             }
 

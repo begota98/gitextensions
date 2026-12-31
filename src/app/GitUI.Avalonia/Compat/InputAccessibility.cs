@@ -48,9 +48,24 @@ internal static class InputAccessibility
     private static readonly object InitializedMarker = new();
     private static readonly ConditionalWeakTable<Control, object> InitializedHosts = new();
     private static readonly ConditionalWeakTable<MenuItem, object> MenuCueHosts = new();
+    private static readonly ConditionalWeakTable<TopLevel, object> ShiftContextMenuPresses = new();
 
     static InputAccessibility()
     {
+        InputElement.KeyDownEvent.AddClassHandler<TopLevel>(HandleShiftContextMenuPress, RoutingStrategies.Bubble);
+        InputElement.KeyUpEvent.AddClassHandler<TopLevel>(HandleShiftContextMenuRelease, RoutingStrategies.Tunnel, handledEventsToo: true);
+
+        // WinForms gives the editable child the same label as the combo that owns it.
+        TemplatedControl.TemplateAppliedEvent.AddClassHandler<ComboBox>((comboBox, e) =>
+        {
+            if (comboBox.IsEditable && AutomationProperties.GetLabeledBy(comboBox) is Label
+                && e.NameScope.Find<TextBox>("PART_EditableTextBox") is { } editor
+                && !editor.IsSet(AutomationProperties.NameProperty))
+            {
+                editor[!AutomationProperties.NameProperty] = comboBox[!AutomationProperties.NameProperty];
+            }
+        });
+
         TemplatedControl.TemplateAppliedEvent.AddClassHandler<MenuItem>((menuItem, _) =>
         {
             if (MenuCueHosts.TryAdd(menuItem, InitializedMarker))
@@ -195,12 +210,23 @@ internal static class InputAccessibility
             radioButton.IsCheckedChanged += (_, _) => ApplyRadioButtonTabStop(radioButton);
         }
 
-        foreach (Control control in EnumerateControls(host, fields))
+        // Associate the mnemonic target with its translated label before generating a fallback name.
+        IReadOnlyCollection<Control> controls = EnumerateControls(host, fields);
+        foreach (Label label in controls.OfType<Label>())
+        {
+            if (label.Target is Control target && target is TextBox { AcceptsReturn: false } or (ComboBox and not ToolbarComboBox)
+                && AutomationProperties.GetLabeledBy(target) is null && string.IsNullOrWhiteSpace(AutomationProperties.GetName(target)))
+            {
+                AutomationProperties.SetLabeledBy(target, label);
+            }
+        }
+
+        foreach (Control control in controls)
         {
             ApplyAutomationProperties(control);
         }
 
-        // Opening on KeyDown lets ContextMenu treat the matching KeyUp as a request to close.
+        // Supply missing platform gestures on release. Shift+F10 has its own source press route.
         host.AddHandler(InputElement.KeyUpEvent, HandleContextMenuKey, RoutingStrategies.Bubble);
     }
 
@@ -258,19 +284,20 @@ internal static class InputAccessibility
             string name = !string.IsNullOrWhiteSpace(text)
                 ? AvaloniaTranslationUtils.RemoveAvaloniaMnemonics(text)
                 : GetToolTip(control) ?? HumanizeName(control.Name ?? control.GetType().Name);
-            AutomationProperties.SetName(control, name);
-            if (control is MenuItem item && string.IsNullOrWhiteSpace(labelText))
+            if (string.IsNullOrWhiteSpace(labelText)
+                && (control is MenuItem
+                    || (control is Button && !string.IsNullOrWhiteSpace(text))
+                    || (control is HyperlinkButton { Content: null or "" } && GetToolTip(control) is not null)))
             {
-                // A plugin can replace a placeholder after translation. Retain explicit automation names.
-                item.PropertyChanged += (_, change) =>
-                {
-                    if (change.Property == MenuItem.HeaderProperty && AutomationProperties.GetName(item) == name
-                        && GetContentText(item.Header) is { Length: > 0 } caption)
-                    {
-                        name = AvaloniaTranslationUtils.RemoveAvaloniaMnemonics(caption);
-                        AutomationProperties.SetName(item, name);
-                    }
-                };
+                // Menu headers and button captions can replace translated placeholders after initialization.
+                // A later explicit automation name takes precedence even when it has the same text.
+                control.SetCurrentValue(AutomationProperties.NameProperty, name);
+                control.PropertyChanged += CaptionChanged;
+                UpdateCaptionAccessKey(control, text);
+            }
+            else
+            {
+                AutomationProperties.SetName(control, name);
             }
         }
 
@@ -284,6 +311,79 @@ internal static class InputAccessibility
             && GetMnemonic(text) is char mnemonic)
         {
             AutomationProperties.SetAccessKey(control, $"Alt+{char.ToUpperInvariant(mnemonic)}");
+        }
+    }
+
+    private static void CaptionChanged(object? sender, AvaloniaPropertyChangedEventArgs e)
+    {
+        if (sender is not Control control || (e.Property != MenuItem.HeaderProperty && e.Property != ContentControl.ContentProperty))
+        {
+            return;
+        }
+
+        if (!control.GetDiagnostic(AutomationProperties.NameProperty).IsOverriddenCurrentValue
+            || AutomationProperties.GetLabeledBy(control) is not null)
+        {
+            control.PropertyChanged -= CaptionChanged;
+            return;
+        }
+
+        if (control is HyperlinkButton { Content: string link })
+        {
+            // Runtime link text can contain literal underscores in author and branch names.
+            control.SetCurrentValue(AutomationProperties.NameProperty, link);
+            UpdateCaptionAccessKey(control, null);
+        }
+        else if (GetText(control) is { Length: > 0 } caption)
+        {
+            control.SetCurrentValue(AutomationProperties.NameProperty, AvaloniaTranslationUtils.RemoveAvaloniaMnemonics(caption));
+            UpdateCaptionAccessKey(control, caption);
+        }
+    }
+
+    private static void UpdateCaptionAccessKey(Control control, string? text)
+    {
+        bool generated = control.GetDiagnostic(AutomationProperties.AccessKeyProperty).IsOverriddenCurrentValue;
+        if (GetMnemonic(text) is char mnemonic)
+        {
+            if (generated || string.IsNullOrWhiteSpace(AutomationProperties.GetAccessKey(control)))
+            {
+                control.SetCurrentValue(AutomationProperties.AccessKeyProperty, $"Alt+{char.ToUpperInvariant(mnemonic)}");
+            }
+        }
+        else if (generated)
+        {
+            control.SetCurrentValue(AutomationProperties.AccessKeyProperty, string.Empty);
+        }
+    }
+
+    private static void HandleShiftContextMenuPress(TopLevel host, KeyEventArgs e)
+    {
+        if (e.Key != Key.F10 || e.Source is not Control focused || TopLevel.GetTopLevel(focused) != host
+            || ApplicationForms.FindTopLevel(host) != host)
+        {
+            return;
+        }
+
+        if (e.KeyModifiers != KeyModifiers.Shift || FindContextMenuOwner(focused) is null)
+        {
+            ShiftContextMenuPresses.Remove(host);
+            return;
+        }
+
+        // Windows raises the keyboard context request on Shift+F10 down, but on Apps up.
+        // Remember the press at the owning top level because opening can move focus to a PopupRoot.
+        ShiftContextMenuPresses.TryAdd(host, InitializedMarker);
+        e.Handled = true;
+        focused.RaiseEvent(new ContextRequestedEventArgs());
+    }
+
+    private static void HandleShiftContextMenuRelease(TopLevel host, KeyEventArgs e)
+    {
+        if (e.Key == Key.F10 && ApplicationForms.FindTopLevel(host) is { } owner && ShiftContextMenuPresses.Remove(owner))
+        {
+            // Do not retry a cancelled opening or close the popup on the release of its opening key.
+            e.Handled = true;
         }
     }
 
@@ -304,19 +404,26 @@ internal static class InputAccessibility
             return;
         }
 
-        Control? focused = TopLevel.GetTopLevel(host)?.FindFocusedControl();
-        for (Control? control = focused; control is not null; control = control.GetLogicalParent() as Control)
+        Control? control = FindContextMenuOwner(TopLevel.GetTopLevel(host)?.FindFocusedControl());
+        if (control is not null)
         {
-            if (control.ContextMenu is null)
-            {
-                continue;
-            }
-
             // Direct Open bypasses Opening, including dynamic contents and cancellation.
             control.RaiseEvent(new ContextRequestedEventArgs());
             e.Handled = true;
-            return;
         }
+    }
+
+    private static Control? FindContextMenuOwner(Control? focused)
+    {
+        for (Control? control = focused; control is not null; control = control.GetLogicalParent() as Control)
+        {
+            if (control.ContextMenu is not null)
+            {
+                return control;
+            }
+        }
+
+        return focused?.GetSelfAndVisualAncestors().OfType<Control>().FirstOrDefault(control => control.ContextMenu is not null);
     }
 
     private static string? GetText(Control control)

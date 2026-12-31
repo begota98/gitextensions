@@ -170,19 +170,15 @@ Inactive remote is completely invisible to git.");
             {
                 if (entry?.Remote is null)
                 {
-                    return new TextBlock
-                    {
-                        Text = entry?.Header ?? string.Empty,
-                        [!TextBlock.ForegroundProperty] = new DynamicResourceExtension("GitExtensionsNativeListGroupHeadingBrush"),
-                        FontWeight = FontWeight.SemiBold,
-                        Margin = new Avalonia.Thickness(4, 4, 4, 2),
-                    };
+                    // Avalonia supplies native ListView groups as non-selectable header rows.
+                    return Remotes.CreateGroupHeader(entry, entry?.Header ?? string.Empty);
                 }
 
                 TextBlock item = new()
                 {
                     Text = entry.Remote.Name ?? string.Empty,
-                    Margin = new Avalonia.Thickness(12, 1, 4, 1),
+                    Margin = new Avalonia.Thickness(4, 0),
+                    VerticalAlignment = VerticalAlignment.Center,
                 };
                 item[!TextBlock.ForegroundProperty] = new DynamicResourceExtension(entry.Remote.Disabled
                     ? "GitExtensionsKnownColorGrayTextBrush"
@@ -226,8 +222,8 @@ Inactive remote is completely invisible to git.");
         Save.Click += SaveClick;
         RemoteName.TextChanged += RemoteName_TextChanged;
         RemoteName.GotFocus += RemoteName_Enter;
-        Url.GotFocus += Url_Enter;
-        comboBoxPushUrl.GotFocus += ComboBoxPushUrl_Enter;
+        NativeComboBoxInteraction.AddEnterHandler(Url, Url_Enter);
+        NativeComboBoxInteraction.AddEnterHandler(comboBoxPushUrl, ComboBoxPushUrl_Enter);
         checkBoxSepPushUrl.IsCheckedChanged += checkBoxSepPushUrl_CheckedChanged;
         folderBrowserButtonUrl.PathShowingControl = Url;
         folderBrowserButtonPushUrl.PathShowingControl = comboBoxPushUrl;
@@ -238,8 +234,8 @@ Inactive remote is completely invisible to git.");
         TestConnection.Click += TestConnectionClick;
 
         RemoteBranches.SelectionChanged += RemoteBranchesSelectionChanged;
-        RemoteRepositoryCombo.LostFocus += RemoteRepositoryComboValidated;
-        DefaultMergeWithCombo.LostFocus += DefaultMergeWithComboValidated;
+        NativeComboBoxInteraction.AddLeaveHandler(RemoteRepositoryCombo, RemoteRepositoryComboValidated);
+        NativeComboBoxInteraction.AddLeaveHandler(DefaultMergeWithCombo, DefaultMergeWithComboValidated);
         DefaultMergeWithCombo.DropDownOpened += DefaultMergeWithComboDropDown;
         SaveDefaultPushPull.Click += SaveDefaultPushPullClick;
     }

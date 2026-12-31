@@ -724,17 +724,19 @@ public sealed class VisualParityTests
                 GetThemeResource<IBrush>(Application.Current!, "GitExtensionsMenuRenderedBackgroundBrush"));
             contextMenu.Close();
 
-            MenuItem captionItem = new() { Header = "Branches", Classes = { "gitextensions-menu-caption" } };
+            MenuItem captionItem = new() { Header = "Branches", IsEnabled = false, Classes = { "gitextensions-menu-caption" } };
             ContextMenu captionMenu = new() { Items = { captionItem } };
             captionMenu.Open(target);
             Dispatcher.UIThread.RunJobs();
             captionItem.Opacity.Should().Be(1);
             GetMenuLayoutRoot(captionItem).Background.Should().Be(
                 GetThemeResource<IBrush>(Application.Current!, "GitExtensionsMenuRenderedBackgroundBrush"));
-            captionItem.GetVisualDescendants()
+            ContentPresenter header = captionItem.GetVisualDescendants()
                 .OfType<ContentPresenter>()
-                .Single(presenter => presenter.Name == "PART_HeaderPresenter")
-                .Opacity.Should().Be(0.7);
+                .Single(presenter => presenter.Name == "PART_HeaderPresenter");
+            captionItem.FontStyle.Should().Be(FontStyle.Italic);
+            header.Opacity.Should().Be(1);
+            header.Foreground.Should().Be(GetThemeResource<IBrush>(Application.Current!, "GitExtensionsDisabledForegroundBrush"));
             captionMenu.Close();
 
             Separator contextSeparator = new();
@@ -1261,9 +1263,9 @@ public sealed class VisualParityTests
         [.. TreeConnectorControl.GetCurrentItemLines(x: 10, top: 0, bottom: 18, middle: 9, hasChevron: true)];
 
         lines.Should().Equal(
-            (new Point(10, 0), new Point(10, 3)),
-            (new Point(10, 15), new Point(10, 18)),
-            (new Point(16, 9), new Point(20, 9)));
+            (new Point(10, 0), new Point(10, 1)),
+            (new Point(10, 17), new Point(10, 18)),
+            (new Point(18, 9), new Point(20, 9)));
     }
 
     [AvaloniaTest]
@@ -1583,6 +1585,7 @@ public sealed class VisualParityTests
     {
         Application application = Application.Current
             ?? throw new InvalidOperationException("The Avalonia application was not created.");
+        bool originalVisualStyle = AppSettings.UseSystemVisualStyle;
         ThemeId originalTheme = AppSettings.ThemeId;
         string[] originalThemeVariations = AppSettings.ThemeVariations;
         ThemeVariant? originalVariant = application.RequestedThemeVariant;
@@ -1605,6 +1608,7 @@ public sealed class VisualParityTests
             RevisionGraphLaneColor.NonRelativeColor.Should().Be(firstUseGraphNonRelativeColor);
             RevisionGraphLaneColor.NonRelativeBrush.Should().BeSameAs(firstUseGraphNonRelativeBrush);
 
+            AppSettings.UseSystemVisualStyle.Value = false;
             AppSettings.ThemeId = ThemeId.DefaultDark;
             AvaloniaThemeSettings.ApplyAppSettings();
             application.RequestedThemeVariant.Should().Be(ThemeVariant.Dark);
@@ -1623,6 +1627,15 @@ public sealed class VisualParityTests
             RevisionGraphLaneColor.NonRelativeColor.Should().Be(firstUseGraphNonRelativeColor,
                 "the source graph palette is cached at first use even when other theme resources reload");
             RevisionGraphLaneColor.NonRelativeBrush.Should().BeSameAs(firstUseGraphNonRelativeBrush);
+
+            AppSettings.UseSystemVisualStyle.Value = true;
+            AvaloniaThemeSettings.ApplyAppSettings();
+            GetResourceBrushColor(application, "GitExtensionsNativeTabBorderBrush", ThemeVariant.Dark).Should().Be(Colors.Black);
+            foreach (string tabRole in new[] { "NativeTabSelected", "NativeTabUnselected", "NativeTabHover", "BrowseTabSelected", "BrowseTabUnselected" })
+            {
+                GetResourceBrushColor(application, $"GitExtensions{tabRole}BackgroundBrush", ThemeVariant.Dark)
+                    .Should().Be(Color.Parse("#333333"));
+            }
 
             AppSettings.ThemeId = ThemeId.WindowsAppColorModeId;
             AvaloniaThemeSettings.ApplyAppSettings();
@@ -1647,10 +1660,49 @@ public sealed class VisualParityTests
         }
         finally
         {
+            AppSettings.UseSystemVisualStyle.Value = originalVisualStyle;
             AppSettings.ThemeId = originalTheme;
             AppSettings.ThemeVariations = originalThemeVariations;
             AvaloniaThemeSettings.ApplyAppSettings();
             application.RequestedThemeVariant = originalVariant;
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(true, "#EDEDED")]
+    [TestCase(false, "#305070")]
+    public void Tab_hover_should_blend_Control_and_HotTrack_only_for_custom_paint(bool useSystemVisualStyle, string expected)
+    {
+        Application application = Application.Current!;
+        ThemeVariant variant = ThemeVariant.Light;
+        bool hadResources = application.Resources.ThemeDictionaries.TryGetValue(variant, out IThemeVariantProvider? previous);
+        ThemeSettings previousSettings = ThemeModule.Settings;
+        Theme custom = new(
+            new Dictionary<AppColor, System.Drawing.Color> { [AppColor.PanelBackground] = System.Drawing.Color.White },
+            new Dictionary<System.Drawing.KnownColor, System.Drawing.Color>
+            {
+                [System.Drawing.KnownColor.Control] = System.Drawing.Color.FromArgb(32, 64, 96),
+                [System.Drawing.KnownColor.HotTrack] = System.Drawing.Color.FromArgb(96, 128, 160),
+            },
+            new ThemeId("tab-hover"));
+        application.Resources.ThemeDictionaries[variant] = new ResourceDictionary();
+        try
+        {
+            AvaloniaThemeResources.Apply(application, new ThemeSettings(custom, Theme.Default, ThemeVariations.None, useSystemVisualStyle));
+            GetResourceBrushColor(application, "GitExtensionsNativeTabHoverBackgroundBrush", variant).Should().Be(Color.Parse(expected));
+        }
+        finally
+        {
+            if (hadResources)
+            {
+                application.Resources.ThemeDictionaries[variant] = previous!;
+            }
+            else
+            {
+                application.Resources.ThemeDictionaries.Remove(variant);
+            }
+
+            GitExtUtils.GitUI.Theming.ColorHelper.ThemeSettings = previousSettings;
         }
     }
 
@@ -2104,12 +2156,24 @@ public sealed class VisualParityTests
             .Should().Be(Color.Parse(isDark ? "#3B3B3B" : "#E5E5E5"));
         GetResourceBrushColor(application, "GitExtensionsBrowseTabUnselectedBackgroundBrush", themeVariant)
             .Should().Be(Color.Parse(isDark ? "#202020" : "#F3F3F3"));
+        GetResourceBrushColor(application, "GitExtensionsNativeTabSelectedBackgroundBrush", themeVariant)
+            .Should().Be(Color.Parse(isDark ? "#323232" : "#F9F9F9"));
+        GetResourceBrushColor(application, "GitExtensionsNativeTabUnselectedBackgroundBrush", themeVariant)
+            .Should().Be(Color.Parse(isDark ? "#202020" : "#F3F3F3"));
+        GetResourceBrushColor(application, "GitExtensionsNativeTabHoverBackgroundBrush", themeVariant)
+            .Should().Be(Color.Parse(settings.UseSystemVisualStyle ? "#EDEDED" : "#232F43"));
         GetResourceBrushColor(application, "GitExtensionsNativeScrollBarBackgroundBrush", themeVariant)
             .Should().Be(Color.Parse(isDark ? "#171717" : "#F0F0F0"));
         GetResourceBrushColor(application, "GitExtensionsNativeScrollBarThumbBrush", themeVariant)
             .Should().Be(Color.Parse(isDark ? "#959595" : "#858585"));
         GetResourceBrushColor(application, "GitExtensionsTreeConnectorBrush", themeVariant)
             .Should().Be(Color.Parse("#6D6D6D"));
+        GetResourceBrushColor(application, "GitExtensionsTreeCollapsedBrush", themeVariant)
+            .Should().Be(Color.Parse(isDark ? "#D9D9D9" : "#8B8B8B"));
+        GetResourceBrushColor(application, "GitExtensionsTreeExpandedBrush", themeVariant)
+            .Should().Be(Color.Parse(isDark ? "#FFFFFF" : "#1B1B1B"));
+        GetResourceBrushColor(application, "GitExtensionsTreeExpandedHoverBrush", themeVariant)
+            .Should().Be(Color.Parse(isDark ? "#D9D9D9" : "#6A6A6A"));
         GetResourceBrushColor(application, "GitExtensionsRevisionAuthoredBrush", themeVariant)
             .Should().Be(ToMediaColor(AvaloniaThemeResources.ResolveAppColor(settings, AppColor.AuthoredHighlight)));
         GetResourceBrushColor(application, "GitExtensionsRevisionSelectedSubjectBrush", themeVariant)

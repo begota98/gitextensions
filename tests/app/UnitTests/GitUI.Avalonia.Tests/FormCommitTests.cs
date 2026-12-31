@@ -3,9 +3,12 @@ using System.Diagnostics;
 using System.Reflection;
 using System.Text;
 using Avalonia;
+using Avalonia.Automation;
+using Avalonia.Automation.Peers;
 using Avalonia.Controls;
 using Avalonia.Controls.ApplicationLifetimes;
 using Avalonia.Controls.Platform;
+using Avalonia.Controls.Presenters;
 using Avalonia.Controls.Primitives;
 using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
@@ -30,6 +33,7 @@ using GitUI.CommandsDialogs;
 using GitUI.Compat;
 using GitUI.Editor;
 using GitUI.HelperDialogs;
+using GitUI.Hotkey;
 using GitUI.ScriptsEngine;
 using GitUI.SpellChecker;
 using GitUI.Theming;
@@ -37,6 +41,7 @@ using GitUI.UserControls;
 using GitUIPluginInterfaces;
 using Microsoft.VisualStudio.Threading;
 using NSubstitute;
+using ResourceManager;
 using ToolStripMenuItem = GitUI.Compat.WinFormsControls.ToolStripMenuItem;
 using WinFormsShims = GitExtensions.Shims.WinForms;
 
@@ -970,6 +975,9 @@ public sealed class FormCommitTests
     [AvaloniaTest]
     public async Task FormCommit_should_match_the_96_dpi_designer_shell_and_control_order()
     {
+        using DialogThemeProbe palette = new();
+        AppSettings.ThemeId = ThemeId.DefaultLight;
+        AvaloniaThemeSettings.ApplyAppSettings();
         FormCommit form = new(new GitUICommands(_serviceContainer, CreateRepositoryWithStagedAndUnstagedChanges()));
         try
         {
@@ -1007,11 +1015,55 @@ public sealed class FormCommitTests
                 new GridLength(1, GridUnitType.Star));
             splitLeft.Bounds.Size.Should().Be(new Size(391, 610));
             splitRight.Bounds.Size.Should().Be(new Size(509, 610));
+            foreach (Grid split in new[] { splitLeft, splitRight })
+            {
+                foreach (int row in new[] { 0, 2 })
+                {
+                    Border frame = split.Children.OfType<Border>().Single(border => Grid.GetRow(border) == row);
+                    Grid panel = split.Children.OfType<Grid>().Single(grid => Grid.GetRow(grid) == row);
+                    frame.IsHitTestVisible.Should().BeFalse();
+                    frame.BorderThickness.Should().Be(new Thickness(1));
+                    frame.BorderBrush.Should().BeSameAs(AvaloniaThemeResources.GetThemeBrush("GitExtensionsSectionBorderBrush"));
+                    panel.Bounds.Should().Be(frame.Bounds.Deflate(frame.BorderThickness));
+                }
+            }
+
+            form.Background.Should().BeSameAs(AvaloniaThemeResources.GetThemeBrush("GitExtensionsOtherBackgroundBrush"));
+            foreach (Grid split in new[] { splitMain, splitLeft, splitRight })
+            {
+                GridSplitter splitter = split.Children.OfType<GridSplitter>().Single();
+                splitter.Background.Should().BeAssignableTo<Avalonia.Media.ISolidColorBrush>().Which.Color.A.Should().Be(0);
+            }
+
+            Border status = form.FindControl<Border>("commitStatusStrip")!;
+            status.BorderBrush.Should().BeSameAs(AvaloniaThemeResources.GetThemeBrush("GitExtensionsStatusStripTopBrush"));
+            status.Background.Should().BeSameAs(AvaloniaThemeResources.GetThemeBrush("GitExtensionsKnownColorControlBrush"));
+            NativeStatusStripSizingGrip grip = status.GetVisualDescendants().OfType<NativeStatusStripSizingGrip>().Single();
+            TextBlock cursorColumn = form.FindControl<TextBlock>("commitCursorColumn")!;
+            cursorColumn.Bounds.Width.Should().Be(40);
+            cursorColumn.Bounds.Right.Should().BeLessThanOrEqualTo(grip.Bounds.Left);
+            grip.TranslatePoint(new Point(grip.Bounds.Width, grip.Bounds.Height), status)!.Value
+                .Should().Be(new Point(status.Bounds.Width, status.Bounds.Height));
+            form.InputHitTest(status.TranslatePoint(new Point(status.Bounds.Width - 6, status.Bounds.Height - 10), form)!.Value)
+                .Should().BeSameAs(grip);
+            Image branchIcon = form.FindControl<Image>("toolStripStatusBranchIcon")!;
+            Border branchSlot = branchIcon.GetVisualParent().Should().BeOfType<Border>().Which;
+            branchSlot.Bounds.Size.Should().Be(new Size(17, 17));
+            branchIcon.Bounds.Size.Should().Be(new Size(16, 16));
+            branchIcon.Bounds.Right.Should().Be(branchSlot.Bounds.Width);
+            branchIcon.VerticalAlignment.Should().Be(Avalonia.Layout.VerticalAlignment.Center);
+            Avalonia.Media.RenderOptions.GetBitmapInterpolationMode(branchIcon).Should().Be(Avalonia.Media.Imaging.BitmapInterpolationMode.None);
+            tableLayoutPanel1.Background.Should().BeSameAs(status.Background);
+            foreach (FileStatusList list in new[] { unstaged, staged })
+            {
+                list.FindControl<StackPanel>("Toolbar")!.Background.Should().BeAssignableTo<Avalonia.Media.ILinearGradientBrush>();
+            }
+
             flowCommitButtons.Bounds.Width.Should().Be(171);
             toolbarCommit.Bounds.Width.Should().Be(324);
             topToolStripPanel.GetVisualAncestors().Should().Contain(toolStripContainer);
             contentPanel.GetVisualAncestors().Should().Contain(toolStripContainer);
-            form.FindControl<StackPanel>("toolbarSelectionFilter")!.GetVisualAncestors().Should().Contain(topToolStripPanel);
+            form.FindControl<NativeToolStrip>("toolbarSelectionFilter")!.GetVisualAncestors().Should().Contain(topToolStripPanel);
             unstaged.GetVisualAncestors().Should().Contain(contentPanel);
 
             Grid toolbarStaged = form.FindControl<Grid>("toolbarStaged")!;
@@ -1195,6 +1247,142 @@ public sealed class FormCommitTests
             form.Close();
             await form.WaitForClosePersistenceAsync();
         }
+    }
+
+    [AvaloniaTest]
+    [TestCase(Key.D1, PhysicalKey.Digit1)]
+    [TestCase(Key.D2, PhysicalKey.Digit2)]
+    [TestCase(Key.D3, PhysicalKey.Digit3)]
+    [TestCase(Key.D4, PhysicalKey.Digit4)]
+    public async Task FormCommit_should_focus_the_original_pane_for_each_default_shortcut(Key key, PhysicalKey physical)
+    {
+        AppSettings.SerializedHotkeys.Value.Should().BeNullOrEmpty();
+        FormCommit form = new(new GitUICommands(_serviceContainer, CreateRepositoryWithStagedAndUnstagedChanges()));
+        try
+        {
+            form.Show();
+            FileStatusList unstaged = form.FindControl<FileStatusList>("Unstaged")!;
+            FileStatusList staged = form.FindControl<FileStatusList>("Staged")!;
+            TextEditor diff = form.FindControl<FileViewer>("SelectedDiff")!.TextEditor;
+            await WaitForCountsAsync(unstaged, 1, staged, 1);
+            await WaitUntilAsync(() => diff.Text.Contains("unstaged line", StringComparison.Ordinal));
+            TextBox message = form.GetTestAccessor().Message.GetVisualDescendants().OfType<TextBox>().Single();
+            Control source = key == Key.D4 ? diff.TextArea : message;
+            source.Focus().Should().BeTrue();
+            form.FocusManager!.GetFocusedElement().Should().BeSameAs(source);
+
+            form.PressKey(key, physical, RawInputModifiers.Control);
+            Dispatcher.UIThread.RunJobs();
+
+            Control target = key switch
+            {
+                Key.D1 => unstaged,
+                Key.D2 => diff.TextArea,
+                Key.D3 => staged,
+                Key.D4 => message,
+                _ => throw new ArgumentOutOfRangeException(nameof(key)),
+            };
+            if (target is FileStatusList)
+            {
+                target.IsKeyboardFocusWithin.Should().BeTrue();
+                form.GetCurrentFilesList().Should().BeSameAs(target);
+            }
+            else
+            {
+                form.FocusManager!.GetFocusedElement().Should().BeSameAs(target);
+            }
+        }
+        finally
+        {
+            form.Close();
+            await form.WaitForClosePersistenceAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(RawInputModifiers.Control, "feat: ", 6)]
+    [TestCase(RawInputModifiers.Control | RawInputModifiers.Shift, "feat(): ", 5)]
+    public async Task ConventionalCommit_shortcut_should_select_feat_and_insert_the_prefix_on_Enter(
+        RawInputModifiers modifiers, string expected, int caret)
+    {
+        AppSettings.UseFormCommitMessage.Value = true;
+        GitModule module = CreateRepositoryWithTwoUnstagedChanges();
+        using FormCommit form = new(new GitUICommands(_serviceContainer, module)) { Width = 1200, Height = 820 };
+        try
+        {
+            form.Show();
+            await WaitForCountsAsync(form.FindControl<FileStatusList>("Unstaged")!, 2, form.FindControl<FileStatusList>("Staged")!, 0);
+            form.UpdateLayout();
+            EditNetSpell message = form.GetTestAccessor().Message;
+            TextBox input = message.GetVisualDescendants().OfType<TextBox>().Single();
+            MenuFlyout templates = (MenuFlyout)form.FindControl<DropDownButton>("commitTemplatesToolStripMenuItem")!.Flyout!;
+            message.Text = string.Empty;
+            form.ClickControl(input);
+            input.IsFocused.Should().BeTrue();
+
+            double widthAtOpen = 0;
+            templates.Opening += (_, _) =>
+            {
+                foreach (MenuItem parent in templates.Items.OfType<MenuItem>())
+                {
+                    parent.AddHandler(MenuItem.SubmenuOpenedEvent, (_, _) => widthAtOpen = parent.Bounds.Width);
+                }
+            };
+
+            form.PressKey(Key.T, PhysicalKey.T, modifiers);
+            await WaitUntilAsync(() => templates.IsOpen, () => "the shortcut should open Templates");
+            MenuItem conventional = templates.Items.OfType<MenuItem>().Single(parent =>
+                parent.Items.OfType<MenuItem>().Any(item => Equals(item.Header, FeatCommitTypeForTest)));
+            MenuItem feat = conventional.Items.OfType<MenuItem>().Single(item => Equals(item.Header, FeatCommitTypeForTest));
+            await WaitUntilAsync(() => conventional.IsSubMenuOpen && feat.IsAttachedToVisualTree() && feat.Bounds.Width > 0,
+                () => "the shortcut should open Conventional Commits and display its feat row");
+            conventional.GetVisualAncestors().OfType<MenuFlyoutPresenter>().Single().SelectedItem.Should().BeSameAs(conventional);
+            conventional.SelectedItem.Should().BeSameAs(feat);
+            feat.IsSelected.Should().BeTrue();
+            feat.IsEffectivelyVisible.Should().BeTrue();
+            TopLevel popup = TopLevel.GetTopLevel(feat)!;
+            popup.FocusManager!.GetFocusedElement().Should().BeSameAs(feat);
+            widthAtOpen.Should().BePositive().And.Be(conventional.Bounds.Width, "the submenu must anchor to the final width of its parent row");
+            message.Text.Should().BeEmpty();
+            WinFormsToolStripMenuSizer.GetShortcutDisplayString(feat).Should().Be("Ctrl+T, Ctrl+Shift+T");
+            conventional.Items.OfType<MenuItem>().Last().Icon.Should().BeOfType<Image>().Which.Source.Should().Be(GitUI.Properties.Images.Information);
+
+            int clicks = 0;
+            feat.Click += (_, _) => clicks++;
+            popup.PressKey(Key.Enter, PhysicalKey.Enter);
+            await WaitUntilAsync(() => !templates.IsOpen && !conventional.IsSubMenuOpen && input.IsFocused,
+                () => "Enter should close both menus and return keyboard focus to the message editor");
+            clicks.Should().Be(1);
+            message.Text.Should().Be(expected);
+            input.CaretIndex.Should().Be(caret);
+            message.SelectionStart.Should().Be(caret);
+            message.SelectionLength.Should().Be(0);
+        }
+        finally
+        {
+            form.Close();
+            await form.WaitForClosePersistenceAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(WinFormsShims.Keys.F7, WinFormsShims.Keys.None, "F7")]
+    [TestCase(WinFormsShims.Keys.None, WinFormsShims.Keys.F8, "F8")]
+    [TestCase(WinFormsShims.Keys.None, WinFormsShims.Keys.None, null)]
+    public void ConventionalCommit_shortcut_column_should_only_list_assigned_keys(WinFormsShims.Keys prefix, WinFormsShims.Keys scope, string? expected)
+    {
+        IHotkeySettingsManager hotkeys = _serviceContainer.GetRequiredService<IHotkeySettingsManager>();
+        hotkeys.SaveSettings([new HotkeySettings(
+            FormCommit.HotkeySettingsName,
+            new HotkeyCommand((int)FormCommit.Command.ConventionalCommit_PrefixMessage, nameof(FormCommit.Command.ConventionalCommit_PrefixMessage)) { KeyData = prefix },
+            new HotkeyCommand((int)FormCommit.Command.ConventionalCommit_PrefixMessageWithScope, nameof(FormCommit.Command.ConventionalCommit_PrefixMessageWithScope)) { KeyData = scope })]);
+
+        using FormCommit form = new(new GitUICommands(_serviceContainer, CreateCleanRepository()));
+        form.PopulateCommitTemplates();
+        MenuFlyout templates = (MenuFlyout)form.FindControl<DropDownButton>("commitTemplatesToolStripMenuItem")!.Flyout!;
+        MenuItem feat = templates.Items.OfType<MenuItem>().SelectMany(parent => parent.Items.OfType<MenuItem>())
+            .Single(item => Equals(item.Header, FeatCommitTypeForTest));
+        WinFormsToolStripMenuSizer.GetShortcutDisplayString(feat).Should().Be(expected);
     }
 
     [AvaloniaTest]
@@ -1384,6 +1572,193 @@ public sealed class FormCommitTests
     }
 
     [AvaloniaTest]
+    public async Task FormCommit_signing_combo_should_keep_focus_after_picking_an_item()
+    {
+        using FormCommit form = new(new GitUICommands(_serviceContainer, CreateRepositoryWithTwoUnstagedChanges()));
+        form.Show();
+        try
+        {
+            await WaitForCountsAsync(form.FindControl<FileStatusList>("Unstaged")!, 2, form.FindControl<FileStatusList>("Staged")!, 0);
+            DropDownButton options = form.FindControl<DropDownButton>("tsmiOptions")!;
+            Flyout flyout = (Flyout)options.Flyout!;
+            ComboBox signing = form.FindControl<ComboBox>("gpgSignCommitToolStripComboBox")!;
+            Click(options);
+            await WaitUntilAsync(() => flyout.IsOpen && signing.Bounds.Height > 0);
+            Click(signing);
+            await WaitUntilAsync(() => signing.IsDropDownOpen && signing.ContainerFromIndex(1) is { Bounds.Height: > 0 });
+            Click(signing.ContainerFromIndex(1)!);
+            await WaitUntilAsync(() => !signing.IsDropDownOpen);
+            Dispatcher.UIThread.RunJobs();
+            flyout.IsOpen.Should().BeTrue();
+            signing.SelectedIndex.Should().Be(1);
+            signing.IsFocused.Should().BeTrue();
+            TextBox author = form.FindControl<TextBox>("toolAuthor")!;
+            Click(author);
+            author.IsFocused.Should().BeTrue();
+            flyout.Hide();
+            Dispatcher.UIThread.RunJobs();
+            signing.IsFocused.Should().BeFalse();
+        }
+        finally
+        {
+            form.Close();
+            await form.WaitForClosePersistenceAsync();
+        }
+
+        static void Click(Control control)
+        {
+            TopLevel root = TopLevel.GetTopLevel(control)!;
+            Point point = control.TranslatePoint(new Point(control.Bounds.Width / 2, control.Bounds.Height / 2), root)!.Value;
+            root.MouseMove(point);
+            root.MouseDown(point, MouseButton.Left);
+            root.MouseUp(point, MouseButton.Left);
+            Dispatcher.UIThread.RunJobs();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task FormCommit_signing_combo_should_paint_the_popup_renderer_and_focused_selection([Values] bool dark)
+    {
+        using FormCommit form = new(new GitUICommands(_serviceContainer, CreateRepositoryWithTwoUnstagedChanges()))
+        {
+            RequestedThemeVariant = dark ? Avalonia.Styling.ThemeVariant.Dark : Avalonia.Styling.ThemeVariant.Light,
+        };
+        form.Show();
+        try
+        {
+            await WaitForCountsAsync(form.FindControl<FileStatusList>("Unstaged")!, 2, form.FindControl<FileStatusList>("Staged")!, 0);
+            DropDownButton options = form.FindControl<DropDownButton>("tsmiOptions")!;
+            Flyout flyout = (Flyout)options.Flyout!;
+            ComboBox signing = form.FindControl<ComboBox>("gpgSignCommitToolStripComboBox")!;
+            TextBox author = form.FindControl<TextBox>("toolAuthor")!;
+            flyout.ShowAt(options);
+            await WaitUntilAsync(() => flyout.IsOpen && signing.Bounds.Height > 0);
+            TopLevel popup = TopLevel.GetTopLevel(signing) ?? throw new AssertionException("The signing selector must be attached.");
+            Border face = signing.GetVisualDescendants().OfType<Border>().Single(part => part.Name == "Background");
+            Border arrow = signing.GetVisualDescendants().OfType<Border>().Single(part => part.Name == "DropDownOverlay");
+            ContentControl caption = signing.GetVisualDescendants().OfType<ContentControl>().Single(part => part.Name == "ContentPresenter");
+            signing.SelectedIndex = 1;
+            author.Focus().Should().BeTrue();
+            Dispatcher.UIThread.RunJobs();
+            popup.UpdateLayout();
+            Point park = author.TranslatePoint(new Point(8, 8), popup)!.Value;
+            popup.MouseMove(park);
+            CheckState(false, false);
+            popup.MouseMove(signing.TranslatePoint(new Point(40, 10), popup)!.Value);
+            CheckState(true, false);
+            popup.MouseMove(signing.TranslatePoint(new Point(signing.Bounds.Width - 8, 10), popup)!.Value);
+            CheckState(true, false);
+            signing.Focus(NavigationMethod.Pointer).Should().BeTrue();
+            CheckState(true, true);
+            popup.MouseMove(park);
+            CheckState(false, true);
+            author.Focus().Should().BeTrue();
+            CheckState(false, false);
+            signing.SelectedIndex.Should().Be(1);
+            signing.IsDropDownOpen.Should().BeFalse();
+            form.FindControl<TextBox>("toolStripGpgKeyTextBox")!.IsVisible.Should().BeFalse();
+            flyout.Hide();
+
+            void CheckState(bool hovered, bool focused)
+            {
+                Dispatcher.UIThread.RunJobs();
+                popup.UpdateLayout();
+                signing.IsPointerOver.Should().Be(hovered);
+                signing.IsKeyboardFocusWithin.Should().Be(focused);
+                bool hot = hovered || focused;
+                string rim = hot ? dark ? "#2864B4" : "#A0A0A0" : dark ? "#323232" : "#FFFFFF";
+                double pixel = 1 / WinFormsTextMeasurer.GetRenderScaling(signing);
+                face.BorderThickness.Should().Be(new Thickness(pixel));
+                arrow.BorderThickness.Should().Be(new Thickness(pixel, 0, 0, 0));
+                arrow.Margin.Should().Be(new Thickness(0, pixel, pixel, pixel));
+                AssertColor(face.BorderBrush, rim);
+                AssertColor(face.Background, dark ? "#202020" : "#F0F0F0");
+                arrow.IsVisible.Should().BeTrue();
+                if (dark && !hot)
+                {
+                    arrow.Background.Should().BeAssignableTo<Avalonia.Media.ILinearGradientBrush>();
+                }
+                else
+                {
+                    AssertColor(arrow.Background, dark ? "#2F4159" : "#F0F0F0");
+                }
+
+                if (focused)
+                {
+                    AssertColor(caption.Background, "#0078D7");
+                    AssertColor(caption.Foreground, "#FFFFFF");
+                }
+                else
+                {
+                    caption.Background.Should().BeNull();
+                }
+            }
+
+            static void AssertColor(Avalonia.Media.IBrush? brush, string expected)
+                => brush.Should().BeAssignableTo<Avalonia.Media.ISolidColorBrush>().Which.Color.Should().Be(Avalonia.Media.Color.Parse(expected));
+        }
+        finally
+        {
+            form.Close();
+            await form.WaitForClosePersistenceAsync();
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task FormCommit_options_should_fit_the_framed_author_and_GPG_key()
+    {
+        using FormCommit form = new(new GitUICommands(_serviceContainer, CreateRepositoryWithTwoUnstagedChanges()));
+        form.Show();
+        try
+        {
+            await WaitForCountsAsync(form.FindControl<FileStatusList>("Unstaged")!, 2, form.FindControl<FileStatusList>("Staged")!, 0);
+            DropDownButton options = form.FindControl<DropDownButton>("tsmiOptions")!;
+            Flyout flyout = (Flyout)options.Flyout!;
+            Border body = (Border)flyout.Content!;
+            TextBox author = form.FindControl<TextBox>("toolAuthor")!;
+            TextBox key = form.FindControl<TextBox>("toolStripGpgKeyTextBox")!;
+            ComboBox signing = form.FindControl<ComboBox>("gpgSignCommitToolStripComboBox")!;
+            signing.SelectedIndex = 0;
+            flyout.ShowAt(options);
+            await WaitUntilAsync(() => flyout.IsOpen && body.Bounds.Height > 0);
+            double collapsedHeight = body.Bounds.Height;
+            key.IsVisible.Should().BeFalse();
+            signing.Classes.Should().Contain("gitextensions-popup-combo");
+            signing.Classes.Should().Contain("gitextensions-toolbar-input");
+
+            signing.SelectedIndex = 3;
+            await WaitUntilAsync(() => key.Bounds.Height > 0);
+            body.Bounds.Height.Should().BeGreaterThan(collapsedHeight);
+            key.TranslatePoint(new Point(0, key.Bounds.Height), body)!.Value.Y.Should()
+                .BeLessThanOrEqualTo(body.Bounds.Height - body.BorderThickness.Bottom - 2);
+            foreach (TextBox input in new[] { author, key })
+            {
+                input.Should().BeOfType<NativeToolStripTextBox>();
+                (input.Bounds.Width * WinFormsTextMeasurer.GetRenderScaling(input)).Should().BeApproximately(230, 0.01);
+                input.TranslatePoint(new Point(0, input.Bounds.Height), body)!.Value.Y.Should()
+                    .BeLessThanOrEqualTo(body.Bounds.Height - body.BorderThickness.Bottom);
+                Border frame = input.GetVisualDescendants().OfType<Border>().Single(border => border.Name == "NativeFrame");
+                frame.BorderThickness.Should().Be(new Thickness(1 / WinFormsTextMeasurer.GetRenderScaling(input)));
+                frame.BorderBrush.Should().BeAssignableTo<Avalonia.Media.ISolidColorBrush>().Which.Color.Should().Be(AvaloniaThemeResources.ToMediaColor(
+                    AvaloniaThemeResources.ResolveNativeSystemColor(false, System.Drawing.KnownColor.WindowFrame)));
+                input.Focus().Should().BeTrue();
+                frame.BorderBrush.Should().BeSameAs(AvaloniaThemeResources.GetThemeBrush("GitExtensionsNativeFixedSingleBorderBrush"));
+                input.GetVisualDescendants().OfType<Border>().Single(border => border.Name == "NativeUnderline").IsVisible.Should().BeFalse();
+            }
+
+            signing.SelectedIndex = 0;
+            await WaitUntilAsync(() => body.Bounds.Height == collapsedHeight);
+            key.IsVisible.Should().BeFalse();
+            flyout.Hide();
+        }
+        finally
+        {
+            form.Close();
+            await form.WaitForClosePersistenceAsync();
+        }
+    }
+
+    [AvaloniaTest]
     public void FormCommit_should_build_the_complete_commit_argument_contract()
     {
         bool useFormCommitMessage = AppSettings.UseFormCommitMessage;
@@ -1418,6 +1793,42 @@ public sealed class FormCommitTests
     }
 
     [AvaloniaTest]
+    public async Task FormCommit_should_underline_only_the_hovered_status_link()
+    {
+        GitModule module = CreateCleanRepository();
+        FormCommit form = new(new GitUICommands(_serviceContainer, module));
+        try
+        {
+            form.Show();
+            HyperlinkButton author = form.FindControl<HyperlinkButton>("commitAuthorStatus")!;
+            HyperlinkButton remote = form.FindControl<HyperlinkButton>("remoteNameLabel")!;
+            await WaitUntilAsync(() => author.Content is string { Length: > 0 } && remote.Content is string { Length: > 0 } name && name != "(Remote name)");
+            form.UpdateLayout();
+            form.MouseMove(new Point(1, 1), RawInputModifiers.None);
+            AutomationProperties.GetHelpText(author).Should().Be("Click to change author information.");
+            foreach (HyperlinkButton link in new[] { author, remote })
+            {
+                ControlAutomationPeer.CreatePeerForElement(link)!.GetName().Should().Be((string)link.Content!);
+                TextBlock text = link.GetVisualDescendants().OfType<TextBlock>().Single();
+                text.TextDecorations.Should().BeNullOrEmpty();
+                Point point = text.TranslatePoint(new Point(text.Bounds.Width / 2, text.Bounds.Height / 2), form)!.Value;
+                form.MouseMove(point, RawInputModifiers.None);
+                link.IsPointerOver.Should().BeTrue();
+                text.TextDecorations.Should().ContainSingle().Which.Location.Should().Be(Avalonia.Media.TextDecorationLocation.Underline);
+                ContentPresenter presenter = link.GetVisualDescendants().OfType<ContentPresenter>().Single(c => c.Name == "PART_ContentPresenter");
+                presenter.Background.Should().BeAssignableTo<Avalonia.Media.ISolidColorBrush>().Which.Color.A.Should().Be(0);
+                form.MouseMove(new Point(1, 1), RawInputModifiers.None);
+                text.TextDecorations.Should().BeNullOrEmpty();
+            }
+        }
+        finally
+        {
+            form.Close();
+            await form.WaitForClosePersistenceAsync();
+        }
+    }
+
+    [AvaloniaTest]
     public async Task FormCommit_should_keep_the_existing_title_when_HEAD_becomes_detached()
     {
         GitModule module = CreateCleanRepository();
@@ -1441,6 +1852,7 @@ public sealed class FormCommitTests
 
             string detachedName = module.GetSelectedBranch();
             await WaitUntilAsync(() => branch.Text == detachedName && Equals(remote.Content, string.Empty));
+            AutomationProperties.GetName(remote).Should().BeNullOrEmpty();
             form.Title.Should().Be(trackedTitle);
         }
         finally
@@ -1465,6 +1877,8 @@ public sealed class FormCommitTests
             form.Show();
             HyperlinkButton remote = form.FindControl<HyperlinkButton>("remoteNameLabel")!;
             await WaitUntilAsync(() => (remote.Content as string)?.StartsWith($"origin/{currentBranch}", StringComparison.Ordinal) == true);
+            AutomationPeer remotePeer = ControlAutomationPeer.CreatePeerForElement(remote)!;
+            remotePeer.GetName().Should().Be((string)remote.Content!);
 
             string? preselectedBranch = null;
             using IDisposable observer = Window.WindowOpenedEvent.AddClassHandler<Window>((window, _) =>
@@ -1494,6 +1908,7 @@ public sealed class FormCommitTests
                 preselectedBranch.Should().Be(currentBranch);
                 await WaitUntilAsync(() => Equals(remote.Content, "origin/integration"),
                     () => "closing the remotes dialog refreshes the label while notification is deferred");
+                remotePeer.GetName().Should().Be("origin/integration");
             }
             finally
             {
@@ -1525,6 +1940,7 @@ public sealed class FormCommitTests
             MenuFlyout flyout = (MenuFlyout)history.Flyout!;
             flyout.IsOpen.Should().BeTrue();
             MenuItem saved = flyout.Items.OfType<MenuItem>().Single(item => Equals(item.Tag, previous));
+            saved.GetVisualAncestors().OfType<NativeFilterToolStripDropDownPanel>().Should().ContainSingle();
             Click(saved);
             Dispatcher.UIThread.RunJobs();
 
@@ -1560,15 +1976,15 @@ public sealed class FormCommitTests
         CommitTemplateManager templates = new(() => module);
         templates.Register(registeredName, () => "Registered body", icon: null, isRegex: false);
         CommitTemplateItem.SaveToSettings([new CommitTemplateItem(savedName, "Saved body", icon: null, isRegex: false)]);
-        FormCommit form = new(new GitUICommands(_serviceContainer, module));
+        FormCommit form = new(new GitUICommands(_serviceContainer, module)) { Width = 1200, Height = 820 };
         try
         {
             form.Show();
             form.UpdateLayout();
             DropDownButton button = form.FindControl<DropDownButton>("commitTemplatesToolStripMenuItem")!;
             MenuFlyout flyout = (MenuFlyout)button.Flyout!;
-            flyout.ShowAt(button);
-            Dispatcher.UIThread.RunJobs();
+            form.ClickControl(button);
+            await WaitUntilAsync(() => flyout.IsOpen && flyout.Items.OfType<Separator>().FirstOrDefault()?.IsAttachedToVisualTree() == true);
             flyout.IsOpen.Should().BeTrue();
             object?[] items = [.. flyout.Items];
             int savedIndex = Array.FindIndex(items, item => item is MenuItem menu && Equals(menu.Header, savedName));
@@ -1576,6 +1992,7 @@ public sealed class FormCommitTests
             items[savedIndex - 1].Should().BeOfType<Separator>();
             items[savedIndex - 2].Should().BeOfType<MenuItem>().Which.Header.Should().Be(registeredName);
             items[savedIndex + 1].Should().BeOfType<Separator>();
+            ((Separator)items[savedIndex - 1]!).GetVisualAncestors().OfType<NativeFilterToolStripDropDownPanel>().Should().ContainSingle();
         }
         finally
         {
@@ -1887,6 +2304,149 @@ public sealed class FormCommitTests
     }
 
     [AvaloniaTest]
+    public async Task FormCommit_selection_filter_and_section_insets_should_follow_the_source_on_scale_changes([Values] bool dark)
+    {
+        using DialogThemeProbe palette = new();
+        AppSettings.ThemeVariations = ThemeVariations.None;
+        AppSettings.ThemeId = dark ? ThemeId.DefaultDark : ThemeId.DefaultLight;
+        AvaloniaThemeSettings.ApplyAppSettings();
+        bool visible = AppSettings.CommitDialogSelectionFilter;
+        try
+        {
+            AppSettings.CommitDialogSelectionFilter.Value = true;
+            using FormCommit form = new(new GitUICommands(_serviceContainer, CreateRepositoryWithTwoUnstagedChanges()));
+            try
+            {
+                form.Show();
+                await WaitForCountsAsync(form.FindControl<FileStatusList>("Unstaged")!, 2, form.FindControl<FileStatusList>("Staged")!, 0);
+                ToolbarComboBox filter = form.FindControl<ToolbarComboBox>("selectionFilter")!;
+                NativeToolStrip strip = form.FindControl<NativeToolStrip>("toolbarSelectionFilter")!;
+                strip.GripVisible.Should().BeTrue();
+                strip.TryFindResource("GitExtensionsStandaloneToolStripBackgroundBrush", form.ActualThemeVariant, out object? background).Should().BeTrue();
+                strip.Background.Should().BeSameAs(background);
+                strip.Items.Should().Equal(form.FindControl<Label>("toolStripLabel1")!, filter);
+                CheckLayout(1, 121);
+                CheckLayout(1.5, 272);
+                CheckLayout(1.25, 189);
+                CheckLayout(1, 121);
+
+                void CheckLayout(double scale, int width)
+                {
+                    form.SetRenderScaling(scale);
+                    Dispatcher.UIThread.RunJobs();
+                    form.UpdateLayout();
+                    (filter.Width * scale).Should().BeApproximately(width, 0.01);
+                    (filter.Bounds.Width * scale).Should().BeApproximately(width, 1);
+                    filter.IsEffectivelyVisible.Should().BeTrue();
+                    foreach (Grid split in new[] { form.FindControl<Grid>("splitLeft")!, form.FindControl<Grid>("splitRight")! })
+                    {
+                        foreach (int row in new[] { 0, 2 })
+                        {
+                            Border frame = split.Children.OfType<Border>().Single(border => Grid.GetRow(border) == row);
+                            Grid panel = split.Children.OfType<Grid>().Single(grid => Grid.GetRow(grid) == row);
+                            frame.UseLayoutRounding.Should().BeTrue();
+                            panel.UseLayoutRounding.Should().BeFalse();
+                            panel.Margin.Should().Be(new Thickness(1 / scale));
+                            frame.BorderThickness.Should().Be(panel.Margin);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                form.Close();
+                await form.WaitForClosePersistenceAsync();
+            }
+        }
+        finally
+        {
+            AppSettings.CommitDialogSelectionFilter.Value = visible;
+        }
+    }
+
+    [AvaloniaTest]
+    public async Task FormCommit_selection_filter_should_share_the_toolbar_frame_across_the_edit_and_arrow([Values] bool dark)
+    {
+        bool visible = AppSettings.CommitDialogSelectionFilter;
+        try
+        {
+            AppSettings.CommitDialogSelectionFilter.Value = true;
+            using FormCommit form = new(new GitUICommands(_serviceContainer, CreateRepositoryWithTwoUnstagedChanges()))
+            {
+                RequestedThemeVariant = dark ? Avalonia.Styling.ThemeVariant.Dark : Avalonia.Styling.ThemeVariant.Light,
+            };
+            form.Show();
+            try
+            {
+                FileStatusList unstaged = form.FindControl<FileStatusList>("Unstaged")!;
+                await WaitForCountsAsync(unstaged, 2, form.FindControl<FileStatusList>("Staged")!, 0);
+                ComboBox filter = form.FindControl<ComboBox>("selectionFilter")!;
+                filter.IsEditable.Should().BeTrue();
+                Border face = filter.GetVisualDescendants().OfType<Border>().Single(part => part.Name == "Background");
+                Border arrow = filter.GetVisualDescendants().OfType<Border>().Single(part => part.Name == "DropDownOverlay");
+                TextBox edit = filter.GetVisualDescendants().OfType<TextBox>().Single(part => part.Name == "PART_EditableTextBox");
+                Point park = unstaged.TranslatePoint(new Point(5, 5), form)!.Value;
+                form.MouseMove(park);
+                CheckFrame(false);
+                foreach (double x in new[] { 40, filter.Bounds.Width - 8 })
+                {
+                    form.MouseMove(filter.TranslatePoint(new Point(x, 10), form)!.Value);
+                    CheckFrame(true);
+                    form.MouseMove(park);
+                    CheckFrame(false);
+                }
+
+                edit.Focus().Should().BeTrue();
+                Dispatcher.UIThread.RunJobs();
+                filter.IsKeyboardFocusWithin.Should().BeTrue();
+                AssertColor(face.BorderBrush, dark ? "#2864B4" : "#A0A0A0");
+                filter.Text = "[";
+                form.ApplySelectionFilter();
+                Dispatcher.UIThread.RunJobs();
+                filter.Classes.Should().Contain("file-filter-invalid");
+                filter.TryFindResource("GitExtensionsInvalidFilterBackgroundBrush", form.ActualThemeVariant, out object? invalid).Should().BeTrue();
+                edit.Background.Should().BeSameAs(invalid);
+
+                void CheckFrame(bool hovered)
+                {
+                    Dispatcher.UIThread.RunJobs();
+                    form.UpdateLayout();
+                    filter.IsPointerOver.Should().Be(hovered);
+                    filter.IsKeyboardFocusWithin.Should().BeFalse();
+                    filter.IsDropDownOpen.Should().BeFalse();
+                    double pixel = 1 / WinFormsTextMeasurer.GetRenderScaling(filter);
+                    AssertColor(face.BorderBrush, hovered ? dark ? "#2864B4" : "#A0A0A0" : dark ? "#323232" : "#FFFFFF");
+                    face.BorderThickness.Should().Be(new Thickness(pixel));
+                    AssertColor(face.Background, dark ? "#323232" : "#FFFFFF");
+                    arrow.IsVisible.Should().BeTrue();
+                    arrow.BorderThickness.Should().Be(new Thickness(pixel, 0, 0, 0));
+                    arrow.BorderBrush.Should().BeSameAs(face.BorderBrush);
+                    if (dark && !hovered)
+                    {
+                        arrow.Background.Should().BeAssignableTo<Avalonia.Media.ILinearGradientBrush>();
+                    }
+                    else
+                    {
+                        AssertColor(arrow.Background, dark ? "#2F4159" : "#F0F0F0");
+                    }
+                }
+
+                static void AssertColor(Avalonia.Media.IBrush? brush, string expected)
+                    => brush.Should().BeAssignableTo<Avalonia.Media.ISolidColorBrush>().Which.Color.Should().Be(Avalonia.Media.Color.Parse(expected));
+            }
+            finally
+            {
+                form.Close();
+                await form.WaitForClosePersistenceAsync();
+            }
+        }
+        finally
+        {
+            AppSettings.CommitDialogSelectionFilter.Value = visible;
+        }
+    }
+
+    [AvaloniaTest]
     public async Task FormCommit_should_restore_selection_filter_and_visibility_settings()
     {
         bool selectionFilterVisible = AppSettings.CommitDialogSelectionFilter;
@@ -1905,7 +2465,7 @@ public sealed class FormCommitTests
                 form.Show();
                 FormCommit.TestAccessor accessor = form.GetTestAccessor();
                 ComboBox selectionFilter = form.FindControl<ComboBox>("selectionFilter")!;
-                StackPanel toolbarSelectionFilter = form.FindControl<StackPanel>("toolbarSelectionFilter")!;
+                NativeToolStrip toolbarSelectionFilter = form.FindControl<NativeToolStrip>("toolbarSelectionFilter")!;
                 FileStatusList unstaged = form.FindControl<FileStatusList>("Unstaged")!;
                 await WaitUntilAsync(() => unstaged.GitItemStatuses.Count == 2);
 

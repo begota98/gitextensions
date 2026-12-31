@@ -10,7 +10,9 @@ using Avalonia.Media.Imaging;
 using Avalonia.Styling;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using GitUI;
 using GitUI.CommandsDialogs;
+using Microsoft.VisualStudio.Threading;
 using SkiaSharp;
 using Point = Avalonia.Point;
 
@@ -21,6 +23,68 @@ namespace GitExtensionsTests;
 [Category("P8.6i.126")]
 public sealed class BrowseTabOutlineTests
 {
+    [AvaloniaTest]
+    public void Workspace_pages_and_the_diff_splitter_should_show_the_same_live_page_brush()
+    {
+        AvaloniaSynchronizationContext.InstallIfNeeded();
+        JoinableTaskContext? previous = ThreadHelper.HasJoinableTaskContext ? ThreadHelper.JoinableTaskContext : null;
+        using JoinableTaskContext context = new(Thread.CurrentThread, SynchronizationContext.Current);
+        ThreadHelper.JoinableTaskContext = context;
+        try
+        {
+            using TabFixture fixture = new("#FFE5E5E5", "#FFF9F9F9");
+            RevisionDiffControl diff = new();
+            fixture.SelectedBodies[1].Child = diff;
+            fixture.Tabs.SelectedIndex = 1;
+            fixture.Layout();
+            GridSplitter splitter = diff.FindControl<GridSplitter>("DiffSplitter")!;
+            Point origin = fixture.GetOrigin(splitter);
+            splitter.Bounds.Width.Should().Be(6);
+            foreach (string color in new[] { "#F9F9F9", "#202020", "#F6F2DE" })
+            {
+                SolidColorBrush page = new(Color.Parse(color));
+                fixture.Window.Resources["GitExtensionsNativeTabPageBackgroundBrush"] = page;
+                SolidColorBrush edge = new(Color.Parse(color == "#F9F9F9" ? "#F3F3F3" : "#3B3B3B"));
+                fixture.Window.Resources["GitExtensionsNativeTabPageEdgeBrush"] = edge;
+                fixture.Layout();
+                Border frame = fixture.Tabs.GetVisualDescendants().OfType<Border>()
+                    .Single(border => border.Classes.Contains("gitextensions-workspace-page-frame"));
+                frame.Background.Should().BeSameAs(page);
+                using SKBitmap bitmap = fixture.Capture();
+                bitmap.GetPixel(bitmap.Width - 1, bitmap.Height - 10).Should().Be(ToSkColor(edge.Color));
+                bitmap.GetPixel(bitmap.Width - 10, bitmap.Height - 1).Should().Be(ToSkColor(edge.Color));
+                bitmap.GetPixel((int)origin.X + 3, (int)origin.Y + 80).Should().Be(ToSkColor(page.Color));
+            }
+
+            FileStatusList files = diff.FindControl<FileStatusList>("DiffFiles")!;
+            TextBlock gap = files.FindControl<TextBlock>("lblSplitter")!;
+            gap.Bounds.Height.Should().Be(2);
+            files.Bind(static () => { }, isFileTreeMode: true);
+            foreach (string color in new[] { "#FFFFFF", "#323232", "#FAE8C3" })
+            {
+                SolidColorBrush pane = new(Color.Parse(color));
+                fixture.Window.Resources["GitExtensionsWindowBackgroundBrush"] = pane;
+                fixture.Layout();
+                gap.Bounds.Height.Should().Be(1);
+                Point start = fixture.GetOrigin(gap);
+                start.Should().Be(fixture.GetOrigin(files));
+                using SKBitmap bitmap = fixture.Capture();
+                for (int x = (int)start.X; x < start.X + gap.Bounds.Width; x++)
+                {
+                    bitmap.GetPixel(x, (int)start.Y).Should().Be(ToSkColor(pane.Color), "the file tree inherits the pane color at column {0}", x);
+                }
+            }
+
+            files.SetDiffs([], isFileTreeMode: false);
+            fixture.Layout();
+            gap.Bounds.Height.Should().Be(0);
+        }
+        finally
+        {
+            ThreadHelper.JoinableTaskContext = previous!;
+        }
+    }
+
     [AvaloniaTest]
     [TestCase("#FFE5E5E5", "#FFF9F9F9")]
     [TestCase("#FF424242", "#FF202020")]
@@ -61,6 +125,25 @@ public sealed class BrowseTabOutlineTests
         using SKBitmap unselected = fixture.Capture();
         unselected.GetPixel((int)unselectedOrigin.X, (int)unselectedOrigin.Y + 3).Should().Be(outline);
         unselected.GetPixel(0, (int)unselectedOrigin.Y + 3).Should().Be(SKColors.White);
+        int pageTop = (int)pageOrigin.Y - 1;
+        unselected.GetPixel(10, pageTop).Should().Be(outline, "the frame continues below unselected headers");
+        unselected.GetPixel(unselected.Width - 10, pageTop).Should().Be(outline, "the frame continues past the last header");
+        Border current = fixture.GetOutline(1);
+        unselected.GetPixel((int)fixture.GetOrigin(current).X + 10, pageTop).Should().Be(ToSkColor(Color.Parse(selectedArgb)),
+            "the active header opens onto the page");
+    }
+
+    [AvaloniaTest]
+    public void Workspace_page_should_clip_overflow_before_the_native_frame()
+    {
+        using TabFixture fixture = new("#FFE5E5E5", "#FFF9F9F9");
+        fixture.Window.Resources["GitExtensionsNativeTabPageEdgeBrush"] = Brushes.Red;
+        fixture.SelectedBodies[0].Child = new Border { Margin = new Thickness(-2), Background = Brushes.Green };
+        fixture.Layout();
+        using SKBitmap frame = fixture.Capture();
+        frame.GetPixel(20, frame.Height - 2).Should().Be(ToSkColor(Colors.Green));
+        frame.GetPixel(20, frame.Height - 1).Should().Be(ToSkColor(Colors.Red));
+        frame.GetPixel(frame.Width - 1, frame.Height - 10).Should().Be(ToSkColor(Colors.Red));
     }
 
     [AvaloniaTest]

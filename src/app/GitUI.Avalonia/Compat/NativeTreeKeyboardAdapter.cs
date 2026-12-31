@@ -13,6 +13,16 @@ namespace GitUI.Compat;
 internal sealed class NativeTreeKeyboardAdapter
 {
     private const int IncrementalSearchIdleMilliseconds = 1000;
+
+    public static readonly AttachedProperty<bool> SelectOnCollapseProperty =
+        AvaloniaProperty.RegisterAttached<TreeView, bool>("SelectOnCollapse", typeof(NativeTreeKeyboardAdapter));
+
+    private static readonly AttachedProperty<NativeTreeKeyboardAdapter?> KeyboardAdapterProperty =
+        AvaloniaProperty.RegisterAttached<TreeView, NativeTreeKeyboardAdapter?>("KeyboardAdapter", typeof(NativeTreeKeyboardAdapter));
+
+    private static readonly AttachedProperty<FileTreeCaret?> FileTreeCaretProperty =
+        AvaloniaProperty.RegisterAttached<TreeView, FileTreeCaret?>("FileTreeCaret", typeof(NativeTreeKeyboardAdapter));
+
     private readonly TreeView _tree;
     private readonly Func<long> _getTextInputTimestamp;
     private readonly Func<bool> _isUpdating;
@@ -22,6 +32,12 @@ internal sealed class NativeTreeKeyboardAdapter
     private bool _caretHadFocus;
     private string _incrementalSearch = string.Empty;
     private long _lastTextInputTimestamp;
+
+    static NativeTreeKeyboardAdapter()
+    {
+        InputElement.GettingFocusEvent.AddClassHandler<TreeView>(OnGettingFocus);
+        TreeViewItem.CollapsedEvent.AddClassHandler<TreeView>(OnItemCollapsed, RoutingStrategies.Tunnel);
+    }
 
     internal NativeTreeKeyboardAdapter(TreeView tree, Func<long>? getTextInputTimestamp = null, Func<bool>? isUpdating = null)
     {
@@ -34,7 +50,7 @@ internal sealed class NativeTreeKeyboardAdapter
         tree.AddHandler(InputElement.KeyDownEvent, OnKeyDown, RoutingStrategies.Tunnel);
         tree.AddHandler(InputElement.TextInputEvent, OnTextInput, RoutingStrategies.Tunnel);
         tree.PropertyChanged += OnTreePropertyChanged;
-        tree.AddHandler(TreeViewItem.CollapsedEvent, OnItemCollapsed, RoutingStrategies.Tunnel);
+        tree.SetValue(KeyboardAdapterProperty, this);
         RegisterItems(tree);
         if (tree.SelectedItem is TreeViewItem selected)
         {
@@ -42,8 +58,30 @@ internal sealed class NativeTreeKeyboardAdapter
         }
     }
 
-    public static void AttachExpansionKeys(TreeView tree)
-        => tree.AddHandler(InputElement.KeyDownEvent, OnExpansionKeyDown, RoutingStrategies.Tunnel);
+    /// <summary>
+    ///  Gets whether collapsing a branch selects it when the selection would otherwise disappear.
+    /// </summary>
+    public static bool GetSelectOnCollapse(TreeView tree) => tree.GetValue(SelectOnCollapseProperty);
+
+    /// <summary>
+    ///  Sets whether collapsing a branch selects it when the selection would otherwise disappear.
+    /// </summary>
+    public static void SetSelectOnCollapse(TreeView tree, bool value) => tree.SetValue(SelectOnCollapseProperty, value);
+
+    /// <summary>
+    ///  Keeps the separate file-tree caret in step with a collapsed branch and enables native arrow expansion.
+    /// </summary>
+    public static void AttachExpansionKeys(TreeView tree, Func<object?, object?> getCaret, Action<object> rememberCaret)
+    {
+        tree.SetValue(FileTreeCaretProperty, new FileTreeCaret(getCaret, rememberCaret));
+        tree.AddHandler(InputElement.KeyDownEvent, OnExpansionKeyDown, RoutingStrategies.Tunnel);
+    }
+
+    private static TreeViewItem? GetCaretContainer(TreeView tree)
+    {
+        object? row = tree.GetValue(FileTreeCaretProperty)?.Resolve(tree.SelectedItem) ?? tree.SelectedItem;
+        return row is null ? null : tree.TreeContainerFromItem(row) as TreeViewItem;
+    }
 
     private static void OnExpansionKeyDown(object? sender, KeyEventArgs e)
     {
@@ -53,7 +91,7 @@ internal sealed class NativeTreeKeyboardAdapter
         }
 
         TreeViewItem? row = (e.Source as Control)?.FindAncestorOfType<TreeViewItem>(includeSelf: true)
-            ?? (tree.SelectedItem is { } item ? tree.TreeContainerFromItem(item) as TreeViewItem : null);
+            ?? GetCaretContainer(tree);
         if (row is not null && TrySetExpansion(row, expanded: e.Key == Key.Right))
         {
             e.Handled = true;
@@ -300,14 +338,63 @@ internal sealed class NativeTreeKeyboardAdapter
         }
     }
 
-    private void OnItemCollapsed(object? sender, RoutedEventArgs e)
+    private static void OnGettingFocus(TreeView tree, FocusChangingEventArgs e)
     {
-        if (!_isUpdating() && e.Source is TreeViewItem item && _caretPath.Skip(1).Contains(item))
+        // Avalonia moves pointer focus to the first focusable ancestor of the chevron.
+        // MultiSelectTreeView already selects the clicked folder on press. Standard trees
+        // leave the caret on its current item unless collapse hides it.
+        if (e.NavigationMethod == NavigationMethod.Pointer
+            && e.NewFocusedElement is Border { TemplatedParent: TreeViewItem { IsSelected: false } } header
+            && GetSelectOnCollapse(tree)
+            && GetCaretContainer(tree) is { } caret
+            && header.FindDescendantOfType<NativeTreeExpander>() is { IsPointerOver: true })
         {
-            // The native caret cannot remain in a collapsed descendant. Do not
-            // steal keyboard focus when the tree's container was already unfocused.
-            SelectCaret(item, _tree.IsKeyboardFocusWithin);
+            if (tree.IsKeyboardFocusWithin)
+            {
+                e.TryCancel();
+            }
+            else
+            {
+                e.TrySetNewFocusedElement(caret);
+            }
         }
+    }
+
+    private static void OnItemCollapsed(TreeView tree, RoutedEventArgs e)
+    {
+        if (!GetSelectOnCollapse(tree) || e.Source is not TreeViewItem parent)
+        {
+            return;
+        }
+
+        // Repository nodes retain their caret path even during a rebuild. Other trees can
+        // supply either explicit items or generated containers for data-bound file rows.
+        NativeTreeKeyboardAdapter? adapter = tree.GetValue(KeyboardAdapterProperty);
+        object? node = adapter is null ? tree.TreeItemFromContainer(parent) : parent;
+
+        // MultiSelectTreeView can keep the native caret on a Ctrl-deselected file.
+        FileTreeCaret? fileTree = tree.GetValue(FileTreeCaretProperty);
+        object? caret = fileTree?.Resolve(tree.SelectedItem);
+        if (node is null || adapter?._isUpdating() == true || (caret is null && tree.SelectedItems.Count == 0)
+            || !(adapter?._caretPath.Skip(1).Contains(parent) ?? HasSelectedDescendantOrCaret(parent, caret)))
+        {
+            return;
+        }
+
+        // The native caret cannot remain in a collapsed descendant. Do not steal focus
+        // from another pane or manufacture a directional keyboard cue on a mouse click.
+        SelectCaret(tree, parent, node, tree.IsKeyboardFocusWithin ? NavigationMethod.Unspecified : null);
+
+        // A folder can already be the primary selection while a second, hidden row
+        // still owns the file tree's caret and its independently painted icon.
+        fileTree?.Remember(node);
+        return;
+
+        static bool HasSelectedDescendantOrCaret(TreeViewItem branch, object? caret)
+            => branch.GetRealizedContainers().OfType<TreeViewItem>()
+                .Any(child => child.IsSelected
+                    || (caret is not null && ReferenceEquals(child.DataContext, caret))
+                    || HasSelectedDescendantOrCaret(child, caret));
     }
 
     private void RememberCaret(TreeViewItem selected)
@@ -442,19 +529,33 @@ internal sealed class NativeTreeKeyboardAdapter
                 && control.FindAncestorOfType<TreeViewItem>() == selected)?.Bounds.Height ?? 0;
 
     private void SelectCaret(TreeViewItem target, bool focus = true)
+        => SelectCaret(_tree, target, target, focus ? NavigationMethod.Directional : null);
+
+    private static void SelectCaret(TreeView tree, TreeViewItem target, object item, NavigationMethod? focus)
     {
         // Directional focus lets Avalonia paint its keyboard cue. Set the
         // single native caret explicitly, never the consumer's logical flags.
-        ScrollViewer? scroll = _tree.GetVisualDescendants().OfType<ScrollViewer>()
-            .FirstOrDefault(viewer => viewer.FindAncestorOfType<TreeView>() == _tree);
+        ScrollViewer? scroll = tree.GetVisualDescendants().OfType<ScrollViewer>()
+            .FirstOrDefault(viewer => viewer.FindAncestorOfType<TreeView>() == tree);
         double? horizontal = scroll?.Offset.X;
-        if (focus)
+        if (focus.HasValue)
         {
-            target.Focus(NavigationMethod.Directional);
+            target.Focus(focus.Value);
         }
 
-        _tree.SelectedItem = target;
-        target.BringIntoView();
+        tree.SelectedItem = item;
+
+        // During Collapsed the item's arranged bounds can still include the disappearing children.
+        double rowHeight = target.IsExpanded || target.ItemCount == 0 ? 0 : GetRowHeight(target);
+        if (rowHeight > 0)
+        {
+            target.BringIntoView(new Rect(0, 0, target.Bounds.Width, rowHeight));
+        }
+        else
+        {
+            target.BringIntoView();
+        }
+
         if (scroll is not null && horizontal.HasValue)
         {
             // Native caret navigation reveals its row vertically without resetting
@@ -463,6 +564,8 @@ internal sealed class NativeTreeKeyboardAdapter
                 Math.Max(0, scroll.Extent.Width - scroll.Viewport.Width)), scroll.Offset.Y);
         }
     }
+
+    private sealed record FileTreeCaret(Func<object?, object?> Resolve, Action<object> Remember);
 
     private readonly record struct VisibleNode(TreeViewItem Item, TreeViewItem? Parent);
 }

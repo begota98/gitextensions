@@ -42,6 +42,22 @@ public class ToolbarComboBox : ComboBox
     {
         Classes.Add("gitextensions-toolbar-input");
         DropDownOpened += (_, _) => QueueResizeDropDownWidth();
+
+        // Align the host and its clip together when the containing panel starts on a half pixel.
+        PixelStrokeAlignment.AlignFrame(this, trackAncestorMovement: true);
+        Resources["GitExtensionsToolbarComboFrameThickness"] = new Thickness(1);
+        WinFormsTextMeasurer.ObserveRenderScaling(this, () =>
+        {
+            // The native ComboBox has one device pixel of frame, independent of its FlatStyle.
+            double pixel = 1 / WinFormsTextMeasurer.GetRenderScaling(this);
+            Resources["GitExtensionsToolbarComboFrameThickness"] = new Thickness(pixel);
+            if (Classes.Contains("gitextensions-popup-combo"))
+            {
+                // FlatStyle.Popup also has a one-device-pixel arrow divider.
+                Resources["GitExtensionsToolbarComboArrowMargin"] = new Thickness(0, pixel, pixel, pixel);
+                Resources["GitExtensionsToolbarComboArrowDivider"] = new Thickness(pixel, 0, 0, 0);
+            }
+        });
     }
 
     /// <summary>
@@ -60,6 +76,19 @@ public class ToolbarComboBox : ComboBox
 
     protected override Type StyleKeyOverride => typeof(ComboBox);
 
+    internal void ScaleSize()
+    {
+        double designerWidth = Width;
+        WinFormsTextMeasurer.ObserveRenderScaling(this, () =>
+        {
+            // DpiUtil.Scale(Size) truncates before AdjustForDpiScaling rounds the hosted width.
+            // The native combo determines its own height independently of the requested size.
+            double scale = WinFormsTextMeasurer.GetRenderScaling(this);
+            int width = (int)(designerWidth * scale);
+            Width = Math.Round(width * scale) / scale;
+        });
+    }
+
     /// <summary>
     ///  Applies the source ComboBoxExtensions Graphics.MeasureString width calculation.
     /// </summary>
@@ -68,9 +97,23 @@ public class ToolbarComboBox : ComboBox
     public void ResizeDropDownWidth(int minWidth = BranchDropDownMinWidth, int maxWidth = BranchDropDownMaxWidth)
     {
         _resizeBounds = (minWidth, maxWidth);
-        int width = Items.Cast<object?>().Select(item =>
-            (int)WinFormsGraphicsTextMeasurer.MeasureSize(this, item?.ToString() ?? string.Empty).Width)
-            .DefaultIfEmpty(0).Max();
+        int width = 0;
+        foreach (object? item in Items)
+        {
+            string caption = item?.ToString() ?? string.Empty;
+            int measured = (int)WinFormsGraphicsTextMeasurer.MeasureSize(this, caption).Width;
+
+            // Avalonia draws the list border and item padding inside the measured width.
+            // Keep the source measurement, but also fit the shaped line between those insets.
+            const int ListInsets = 2 * (1 + 3);
+            double line = WinFormsGraphicsTextMeasurer.MeasurePortableSize(caption, FontFamily, FontStyle, FontWeight, FontSize).Width;
+            width = Math.Max(width, Math.Max(measured, (int)Math.Ceiling(line) + ListInsets));
+            if (width >= maxWidth)
+            {
+                break;
+            }
+        }
+
         double scrollBarWidth = _popup?.Child?.GetVisualDescendants().OfType<ScrollBar>()
             .Where(scrollBar => scrollBar.Orientation == Orientation.Vertical && scrollBar.IsVisible)
             .Select(scrollBar => scrollBar.Bounds.Width).DefaultIfEmpty(0).Max() ?? 0;

@@ -110,6 +110,8 @@ public sealed partial class RepoObjectsTree : GitModuleControl
     public RepoObjectsTree()
     {
         InitializeComponent();
+        NativeToolStrip.ConfigureFixedImageToolbar(leftPanelToolStrip);
+        btnSearch.ConfigureNativeFlatImageAutoSize();
         _scrollAdapter = new NativeTreeScrollAdapter(treeMain);
         _txtBranchCriterion = CreateSearchBox();
         Grid.SetColumn(_txtBranchCriterion, 0);
@@ -300,15 +302,17 @@ public sealed partial class RepoObjectsTree : GitModuleControl
     /// </summary>
     /// <param name="getRefs">Function to get refs.</param>
     /// <param name="getStashRevs">Lazy accessor for stash commits.</param>
+    /// <param name="worktrees">The worktree fetch shared with the caller, so the worktrees are not fetched twice.</param>
     /// <param name="forceRefresh">Refresh may be required as references may have been changed.</param>
     public void RefreshRevisionsLoading(
         Func<RefsFilter, IReadOnlyList<IGitRef>> getRefs,
         Lazy<IReadOnlyCollection<GitRevision>> getStashRevs,
+        Task<IReadOnlyList<GitWorktree>> worktrees,
         bool forceRefresh)
     {
         _branchesTree.Refresh(getRefs);
         _remotesTree.Refresh(getRefs);
-        _worktreeTree.Refresh();
+        _worktreeTree.Refresh(worktrees);
         _tagTree.Refresh(getRefs);
         _stashTree.Refresh(getStashRevs);
         RefreshBisectTree(getRefs);
@@ -1284,9 +1288,12 @@ internal readonly record struct TreeSelectionState(IReadOnlySet<string> Selected
 internal sealed class TreeConnectorControl : Control
 {
     private const double ChevronCenter = 10;
-    private const double ChevronGapHalfHeight = 6;
-    private const double ChevronGapHalfWidth = 6;
+
+    // The native glyph slot leaves two DIPs clear on each side of the 12-DIP hit target.
+    private const double ChevronGap = 8;
     private static readonly DashStyle DottedLine = new([1, 1], 0);
+    private (double Scale, double X, double Y) _phase = (1, 0, 0);
+    private bool _hasChevron;
 
     public static readonly StyledProperty<double> IndentProperty =
         AvaloniaProperty.Register<TreeConnectorControl, double>(nameof(Indent), 19);
@@ -1302,6 +1309,7 @@ internal sealed class TreeConnectorControl : Control
     public TreeConnectorControl()
     {
         RenderOptions.SetEdgeMode(this, EdgeMode.Aliased);
+        LayoutUpdated += OnLayoutUpdated;
     }
 
     public double Indent
@@ -1342,19 +1350,26 @@ internal sealed class TreeConnectorControl : Control
             return;
         }
 
-        IBrush brush = GetConnectorBrush();
-        Pen pen = new(brush, 1, DottedLine, PenLineCap.Flat, PenLineJoin.Miter, 10);
+        // GDI alternates one device pixel of ink and one clear pixel, starting at the tree client origin.
+        // Using a DIP pen and restarting at the top of each row doubles dots on odd-height rows.
+        // Snap after accounting for fractional borders. Rounding 1.5 and 28.5 to even would
+        // restart an identical phase on the two sides of an odd-height row.
+        (double scale, double phaseX, double phaseY) = _phase;
+        int left = (int)Math.Floor(phaseX + 0.5);
+        int rowTop = (int)Math.Floor(phaseY + 0.5);
+        using DrawingContext.PushedState transform = context.PushTransform(
+            new Matrix(1 / scale, 0, 0, 1 / scale, (left - phaseX) / scale, (rowTop - phaseY) / scale));
+        Pen pen = new(GetConnectorBrush(), 1, DottedLine);
         double middle = Bounds.Height / 2;
         (int index, int count) = GetSiblingPosition(item);
         double origin = ShowRootLines ? ChevronCenter : ChevronCenter - Indent;
         double x = origin + (item.Level * Indent);
         double top = item.Level == 0 && index == 0 ? middle : 0;
         double bottom = index == count - 1 ? middle : Bounds.Height;
-        bool hasChevron = item.Items.Count > 0;
 
-        foreach ((Avalonia.Point start, Avalonia.Point end) in GetCurrentItemLines(x, top, bottom, middle, hasChevron))
+        foreach ((Avalonia.Point start, Avalonia.Point end) in GetCurrentItemLines(x, top, bottom, middle, _hasChevron))
         {
-            context.DrawLine(pen, start, end);
+            DrawLine(start, end);
         }
 
         for (TreeViewItem? ancestor = GetParentItem(item);
@@ -1365,12 +1380,35 @@ internal sealed class TreeConnectorControl : Control
             if (ancestorIndex < ancestorCount - 1)
             {
                 double ancestorX = origin + (ancestor.Level * Indent);
-                context.DrawLine(
-                    pen,
-                    new Avalonia.Point(ancestorX, 0),
-                    new Avalonia.Point(ancestorX, Bounds.Height));
+                DrawLine(new Avalonia.Point(ancestorX, 0), new Avalonia.Point(ancestorX, Bounds.Height));
             }
         }
+
+        void DrawLine(Avalonia.Point start, Avalonia.Point end)
+        {
+            if (start.X == end.X)
+            {
+                double x = Math.Round(start.X * scale) + 0.5;
+                int first = NextEven(rowTop + (int)Math.Round(start.Y * scale)) - rowTop;
+                int last = (int)Math.Round(end.Y * scale);
+                if (first < last)
+                {
+                    context.DrawLine(pen, new Avalonia.Point(x, first), new Avalonia.Point(x, last));
+                }
+            }
+            else
+            {
+                double y = NextEven(rowTop + (int)Math.Floor(start.Y * scale)) - rowTop + 0.5;
+                int first = NextEven(left + (int)Math.Round(start.X * scale)) - left;
+                int last = (int)Math.Round(end.X * scale);
+                if (first < last)
+                {
+                    context.DrawLine(pen, new Avalonia.Point(first, y), new Avalonia.Point(last, y));
+                }
+            }
+        }
+
+        static int NextEven(int pixel) => (pixel + 1) & ~1;
     }
 
     internal static IEnumerable<(Avalonia.Point Start, Avalonia.Point End)> GetCurrentItemLines(
@@ -1387,21 +1425,50 @@ internal sealed class TreeConnectorControl : Control
             yield break;
         }
 
-        double upperEnd = Math.Min(bottom, middle - ChevronGapHalfHeight);
+        double upperEnd = Math.Min(bottom, middle - ChevronGap);
         if (top < upperEnd)
         {
             yield return (new Avalonia.Point(x, top), new Avalonia.Point(x, upperEnd));
         }
 
-        double lowerStart = Math.Max(top, middle + ChevronGapHalfHeight);
+        double lowerStart = Math.Max(top, middle + ChevronGap);
         if (lowerStart < bottom)
         {
             yield return (new Avalonia.Point(x, lowerStart), new Avalonia.Point(x, bottom));
         }
 
         yield return (
-            new Avalonia.Point(x + ChevronGapHalfWidth, middle),
+            new Avalonia.Point(x + ChevronGap, middle),
             new Avalonia.Point(x + ChevronCenter, middle));
+    }
+
+    private void OnLayoutUpdated(object? sender, EventArgs e)
+    {
+        // Expanding a preceding row can move this item without changing this control's bounds.
+        if (!IsEffectivelyVisible || this.FindAncestorOfType<TreeView>() is not TreeView tree
+            || this.TranslatePoint(default, tree) is not Avalonia.Point offset
+            || offset.Y >= tree.Bounds.Height || offset.Y + Bounds.Height <= 0)
+        {
+            return;
+        }
+
+        // An outer border may put the tree itself between pixels. Its client starts at
+        // the physical origin used by PointToScreen, even if the row starts half a pixel later.
+        double scale = WinFormsTextMeasurer.GetRenderScaling(this);
+        Avalonia.Point origin = PixelStrokeAlignment.GetRenderOrigin(tree);
+        PixelPoint client = PixelPoint.FromPoint(origin, scale);
+        double x = ((origin.X + offset.X) * scale) - client.X;
+        double y = ((origin.Y + offset.Y) * scale) - client.Y;
+        (double, double, double) phase = (scale, x % 2, y % 2);
+
+        // Deferred children can expose the chevron without moving or resizing the retained connector.
+        bool hasChevron = TemplatedParent is TreeViewItem { ItemCount: > 0 };
+        if (_phase != phase || _hasChevron != hasChevron)
+        {
+            _phase = phase;
+            _hasChevron = hasChevron;
+            InvalidateVisual();
+        }
     }
 
     private static TreeViewItem? GetParentItem(TreeViewItem item)

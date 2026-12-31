@@ -37,6 +37,33 @@ public class IconButton : Button
         set => SetValue(IconProperty, value);
     }
 
+    // Flat, borderless, auto-sized WinForms image buttons use six device pixels of chrome.
+    internal void ConfigureNativeFlatImageAutoSize()
+    {
+        Thickness designerPadding = Padding;
+        WinFormsTextMeasurer.ObserveRenderScaling(this, UpdateSize);
+        PropertyChanged += (_, e) =>
+        {
+            if (e.Property == IconProperty)
+            {
+                UpdateSize();
+            }
+        };
+        UpdateSize();
+
+        void UpdateSize()
+        {
+            double scale = WinFormsTextMeasurer.GetRenderScaling(this);
+
+            // ControlDpiExtensions.AdjustForDpiScaling replaces ButtonBase image padding.
+            Padding = scale == 1 ? designerPadding : new Thickness((int)(4 * scale) / scale, 0);
+            Size image = Icon?.Size ?? default;
+            const int flatChrome = 6;
+            Width = MinWidth = ((int)(image.Width * scale) + ((Padding.Left + Padding.Right) * scale) + flatChrome) / scale;
+            Height = MinHeight = ((int)(image.Height * scale) + ((Padding.Top + Padding.Bottom) * scale) + flatChrome) / scale;
+        }
+    }
+
     protected override Type StyleKeyOverride => typeof(Button);
 }
 
@@ -174,6 +201,46 @@ public class IconSplitButton : NativeToolStripSplitButton
     }
 }
 
+/// <summary>Arranges the fixed-pixel parts painted by ScriptsEngine.SplitButton.</summary>
+internal sealed class ScriptSplitButtonPanel : Panel
+{
+    private const int SplitSectionWidth = 18;
+    private const int BorderSize = 4;
+
+    public ScriptSplitButtonPanel()
+    {
+        WinFormsTextMeasurer.ObserveRenderScaling(this, InvalidateArrange);
+    }
+
+    protected override Size ArrangeOverride(Size finalSize)
+    {
+        double scale = WinFormsTextMeasurer.GetRenderScaling(this);
+        foreach (Control child in Children)
+        {
+            child.Arrange(GetPartBounds(child.Name, finalSize, scale));
+        }
+
+        return finalSize;
+    }
+
+    internal static Rect GetPartBounds(string? name, Size size, double scale)
+    {
+        // The button and its image scale, but the GDI split rectangle, alignment inset and polygon use device pixels.
+        double pixel = 1 / scale;
+        double split = Math.Max(0, size.Width - (SplitSectionWidth * pixel));
+        double middle = Math.Floor(size.Height * scale / 2);
+        return name switch
+        {
+            "PART_PrimaryButton" or "PART_SplitFocus" => new Rect(0, 0, split, size.Height),
+            "PART_SecondaryButton" => new Rect(split, 0, size.Width - split, size.Height),
+            "PART_SplitImage" => new Rect(4 * pixel, 0, 16, size.Height),
+            "PART_SplitArrow" => new Rect(split + (7 * pixel), (middle - 1) * pixel, 5 * pixel, 3 * pixel),
+            "PART_Divider" => new Rect(split - pixel, BorderSize * pixel, 2 * pixel, Math.Max(0, size.Height - (((2 * BorderSize) - 1) * pixel))),
+            _ => new Rect(size),
+        };
+    }
+}
+
 /// <summary>
 /// Applies the source horizontal ImageBeforeText CommonLayoutOptions to opted-in toolbar content.
 /// </summary>
@@ -252,10 +319,12 @@ internal sealed class NativeToolStripSplitContent : Panel
     {
         // The primary button owns a separate client. Native layout intersects the
         // resulting text/image rectangles with this two-pixel-inset field.
+        double scale = WinFormsTextMeasurer.GetRenderScaling(this);
         System.Drawing.Rectangle field = new(2, 2,
-            Math.Max(0, (int)finalSize.Width - 4), Math.Max(0, (int)finalSize.Height - 4));
-        System.Drawing.Size imageSize = _owner.Icon is null ? default : new(16, 16);
-        System.Drawing.Size textSize = new((int)_captionSize.Width, (int)_captionSize.Height);
+            Math.Max(0, (int)Math.Round(finalSize.Width * scale) - 4), Math.Max(0, (int)Math.Round(finalSize.Height * scale) - 4));
+        int imageExtent = (int)Math.Round(16 * scale);
+        System.Drawing.Size imageSize = _owner.Icon is null ? default : new(imageExtent, imageExtent);
+        System.Drawing.Size textSize = new((int)Math.Round(_captionSize.Width * scale), (int)Math.Round(_captionSize.Height * scale));
         HorizontalAlignment imageAlign = Translate(_owner.ImageAlign);
         HorizontalAlignment textAlign = Translate(_owner.TextAlign);
         bool rightToLeft = _owner.FlowDirection == FlowDirection.RightToLeft;
@@ -309,8 +378,8 @@ internal sealed class NativeToolStripSplitContent : Panel
 
         image = System.Drawing.Rectangle.Intersect(image, field);
         text = System.Drawing.Rectangle.Intersect(text, field);
-        _image.Arrange(ToRect(image));
-        _caption.Arrange(ToRect(text));
+        _image.Arrange(ToRect(image, scale));
+        _caption.Arrange(ToRect(text, scale));
         return finalSize;
     }
 
@@ -375,8 +444,8 @@ internal sealed class NativeToolStripSplitContent : Panel
             region.Y + ((region.Height - size.Height) / 2), size.Width, size.Height);
     }
 
-    private static Rect ToRect(System.Drawing.Rectangle rectangle)
-        => new(rectangle.X, rectangle.Y, Math.Max(0, rectangle.Width), Math.Max(0, rectangle.Height));
+    private static Rect ToRect(System.Drawing.Rectangle rectangle, double scale)
+        => new(rectangle.X / scale, rectangle.Y / scale, Math.Max(0, rectangle.Width) / scale, Math.Max(0, rectangle.Height) / scale);
 }
 
 /// <summary>
@@ -411,6 +480,9 @@ public class NativeToolStripSplitButton : SplitButton
     public static readonly StyledProperty<bool> UseSystemVisualStyleProperty =
         AvaloniaProperty.Register<NativeToolStripSplitButton, bool>(nameof(UseSystemVisualStyle), true);
 
+    public static readonly StyledProperty<IBrush?> SystemHoverBevelBrushProperty =
+        AvaloniaProperty.Register<NativeToolStripSplitButton, IBrush?>(nameof(SystemHoverBevelBrush));
+
     public static readonly StyledProperty<IBrush?> ProfessionalSelectedBrushProperty =
         AvaloniaProperty.Register<NativeToolStripSplitButton, IBrush?>(nameof(ProfessionalSelectedBrush));
 
@@ -440,6 +512,14 @@ public class NativeToolStripSplitButton : SplitButton
     {
         AddHandler(PointerPressedEvent, NativePointerPressed, RoutingStrategies.Tunnel);
         AddHandler(PointerReleasedEvent, NativePointerReleased, RoutingStrategies.Tunnel, handledEventsToo: true);
+        WinFormsTextMeasurer.ObserveRenderScaling(this, () =>
+        {
+            if (UseNativeToolStripLayout)
+            {
+                ApplyNativeLayout();
+                InvalidateMeasure();
+            }
+        });
     }
 
     /// <summary>Gets or sets whether the source ToolStrip allocation and input route applies.</summary>
@@ -454,6 +534,13 @@ public class NativeToolStripSplitButton : SplitButton
     {
         get => GetValue(UseSystemVisualStyleProperty);
         set => SetValue(UseSystemVisualStyleProperty, value);
+    }
+
+    /// <summary>Gets or sets the System renderer's inner edge for the selected split button.</summary>
+    public IBrush? SystemHoverBevelBrush
+    {
+        get => GetValue(SystemHoverBevelBrushProperty);
+        set => SetValue(SystemHoverBevelBrushProperty, value);
     }
 
     /// <summary>Gets or sets the native ProfessionalColorTable selected fill.</summary>
@@ -630,6 +717,7 @@ public class NativeToolStripSplitButton : SplitButton
         }
         else if (change.Property == FlyoutProperty)
         {
+            WinFormsToolStripMenuSizer.UpdateToolbarDropDown(this, Flyout, change.OldValue);
             ApplyFlyoutInputRoute();
         }
         else if (change.Property == UseSystemVisualStyleProperty)
@@ -641,6 +729,7 @@ public class NativeToolStripSplitButton : SplitButton
         {
             ApplyNativeLayout();
             InvalidateArrange();
+            _systemFrame?.InvalidateVisual();
         }
         else if (change.Property == IsPointerOverProperty || change.Property == IsFocusedProperty
             || change.Property == IsEnabledProperty || change.Property == IsEffectivelyEnabledProperty)
@@ -652,7 +741,7 @@ public class NativeToolStripSplitButton : SplitButton
 
             UpdateNativeStates();
         }
-        else if (change.Property == BorderBrushProperty || change.Property == ForegroundProperty)
+        else if (change.Property == BorderBrushProperty || change.Property == ForegroundProperty || change.Property == SystemHoverBevelBrushProperty)
         {
             _systemFrame?.InvalidateVisual();
         }
@@ -667,6 +756,7 @@ public class NativeToolStripSplitButton : SplitButton
     protected override void OnAttachedToLogicalTree(LogicalTreeAttachmentEventArgs e)
     {
         base.OnAttachedToLogicalTree(e);
+        WinFormsToolStripMenuSizer.UpdateToolbarDropDown(this, Flyout);
         ApplyFlyoutInputRoute();
     }
 
@@ -730,6 +820,7 @@ public class NativeToolStripSplitButton : SplitButton
         // The native default is eleven pixels plus a one-pixel splitter, not two
         // independently padded/minimum-width Fluent buttons. Content still uses
         // the framework's original primary presenter and translation API.
+        double scale = WinFormsTextMeasurer.GetRenderScaling(this);
         if (_primaryButton is not null)
         {
             _partValues.Add(_primaryButton.SetValue(MinWidthProperty, 0, BindingPriority.Template));
@@ -745,13 +836,13 @@ public class NativeToolStripSplitButton : SplitButton
         if (_secondaryButton is not null)
         {
             _partValues.Add(_secondaryButton.SetValue(MinWidthProperty, 0, BindingPriority.Template));
-            _partValues.Add(_secondaryButton.SetValue(WidthProperty, 11, BindingPriority.Template));
+            _partValues.Add(_secondaryButton.SetValue(WidthProperty, NativeToolStrip.GetSplitButtonDropDownWidth(scale) / scale, BindingPriority.Template));
             _partValues.Add(_secondaryButton.SetValue(FlowDirectionProperty, FlowDirection, BindingPriority.Template));
         }
 
         if (_splitter is not null)
         {
-            _partValues.Add(_splitter.SetValue(WidthProperty, 1, BindingPriority.Template));
+            _partValues.Add(_splitter.SetValue(WidthProperty, NativeToolStrip.GetSplitButtonDividerWidth(scale), BindingPriority.Template));
         }
 
         if (_partGrid is not null)
@@ -771,23 +862,30 @@ public class NativeToolStripSplitButton : SplitButton
         }
     }
 
-    private Rect GetButtonBounds(Size size) => new(
-        FlowDirection == FlowDirection.RightToLeft ? 12 : 0,
-        0,
-        Math.Max(0, Math.Max(0, size.Width - Math.Min(size.Width, 11)) - 1),
-        Math.Max(0, size.Height));
+    private Rect GetButtonBounds(Size size)
+    {
+        double scale = WinFormsTextMeasurer.GetRenderScaling(this);
+        double arrow = Math.Min(size.Width, NativeToolStrip.GetSplitButtonDropDownWidth(scale) / scale);
+        double divider = NativeToolStrip.GetSplitButtonDividerWidth(scale);
+        return new Rect(FlowDirection == FlowDirection.RightToLeft ? arrow + divider : 0,
+            0, Math.Max(0, size.Width - arrow - divider), Math.Max(0, size.Height));
+    }
 
-    private Rect GetSplitterBounds(Size size) => new(
-        FlowDirection == FlowDirection.RightToLeft ? Math.Min(size.Width, 11) : GetButtonBounds(size).Right,
-        0,
-        1,
-        Math.Max(0, size.Height));
+    private Rect GetSplitterBounds(Size size)
+    {
+        double scale = WinFormsTextMeasurer.GetRenderScaling(this);
+        double arrow = Math.Min(size.Width, NativeToolStrip.GetSplitButtonDropDownWidth(scale) / scale);
+        return new Rect(FlowDirection == FlowDirection.RightToLeft ? arrow : GetButtonBounds(size).Right,
+            0, NativeToolStrip.GetSplitButtonDividerWidth(scale), Math.Max(0, size.Height));
+    }
 
-    private Rect GetDropDownButtonBounds(Size size) => new(
-        FlowDirection == FlowDirection.RightToLeft ? 0 : GetButtonBounds(size).Right + 1,
-        0,
-        Math.Min(size.Width, 11),
-        Math.Max(0, size.Height));
+    private Rect GetDropDownButtonBounds(Size size)
+    {
+        double scale = WinFormsTextMeasurer.GetRenderScaling(this);
+        double arrow = Math.Min(size.Width, NativeToolStrip.GetSplitButtonDropDownWidth(scale) / scale);
+        return new Rect(FlowDirection == FlowDirection.RightToLeft ? 0 : GetButtonBounds(size).Right + NativeToolStrip.GetSplitButtonDividerWidth(scale),
+            0, arrow, Math.Max(0, size.Height));
+    }
 
     private void ReleasePartValues()
     {
@@ -976,6 +1074,20 @@ internal sealed class NativeToolStripSplitButtonFrame : Control
         if (_owner.UseNativeToolStripLayout && _owner.UseSystemVisualStyle && _owner.IsEffectivelyEnabled
             && (_owner.PaintSelected || _owner.PaintButtonPressed))
         {
+            if (!_owner.PaintButtonPressed && !_owner.PaintDropDownPressed && _owner.SystemHoverBevelBrush is { } bevel
+                && Bounds.Width > 2 && Bounds.Height > 3)
+            {
+                // The System renderer shades the lower edge of both halves and the primary
+                // edge adjoining the splitter, whichever half selected the item.
+                context.FillRectangle(bevel, new Rect(1, Bounds.Height - 2, Bounds.Width - 2, 1));
+                Rect primary = _owner.ButtonBounds;
+                if (primary.Width > 1)
+                {
+                    double edge = _owner.FlowDirection == FlowDirection.RightToLeft ? primary.Left : primary.Right - 1;
+                    context.FillRectangle(bevel, new Rect(edge, 1, 1, Bounds.Height - 3));
+                }
+            }
+
             NativeToolStripSplitButton.FillOutline(context, _owner.BorderBrush, new Rect(Bounds.Size));
             if (_owner.BorderBrush is not null)
             {
@@ -1028,6 +1140,13 @@ public class IconDropDownButton : DropDownButton
         Classes.Add("gitextensions-icon-drop-down-button");
         AddHandler(PointerPressedEvent, NativePointerPressed, RoutingStrategies.Tunnel);
         AddHandler(PointerReleasedEvent, NativePointerReleased, RoutingStrategies.Tunnel);
+        WinFormsTextMeasurer.ObserveRenderScaling(this, () =>
+        {
+            if (UseNativeToolStripLayout)
+            {
+                InvalidateMeasure();
+            }
+        });
     }
 
     public static readonly StyledProperty<IImage?> IconProperty =
@@ -1067,7 +1186,7 @@ public class IconDropDownButton : DropDownButton
         UpdateNativeContentTemplate();
         Size measured = base.MeasureOverride(availableSize);
         return _nativeContentTemplate is not null && ReferenceEquals(ContentTemplate, _nativeContentTemplate)
-            ? NativeToolStripDropDownButtonContent.GetPreferredSize(this) : measured;
+            ? NativeToolStripDropDownButtonContent.GetPreferredSize(this, WinFormsTextMeasurer.GetRenderScaling(this)) : measured;
     }
 
     protected override void OnPropertyChanged(AvaloniaPropertyChangedEventArgs change)
@@ -1081,6 +1200,7 @@ public class IconDropDownButton : DropDownButton
         }
         else if (change.Property == FlyoutProperty)
         {
+            WinFormsToolStripMenuSizer.UpdateToolbarDropDown(this, Flyout, change.OldValue);
             ApplyNativeFlyout();
         }
         else if (change.Property == IsPointerOverProperty || change.Property == IsFocusedProperty
@@ -1099,6 +1219,7 @@ public class IconDropDownButton : DropDownButton
     protected override void OnAttachedToLogicalTree(LogicalTreeAttachmentEventArgs e)
     {
         base.OnAttachedToLogicalTree(e);
+        WinFormsToolStripMenuSizer.UpdateToolbarDropDown(this, Flyout);
         ApplyNativeFlyout();
     }
 
@@ -1261,9 +1382,12 @@ internal sealed class NativeToolStripDropDownButtonContent : Panel
 
     protected override bool BypassFlowDirectionPolicies => true;
 
-    internal static Size GetPreferredSize(IconDropDownButton owner)
-        => new((owner.Icon is null ? 0 : ImageExtent) + (ContentBorder * 2) + ArrowWidth + (ArrowPadding * 2),
-            (owner.Icon is null ? 0 : ImageExtent) + (ContentBorder * 2));
+    internal static Size GetPreferredSize(IconDropDownButton owner, double scale)
+    {
+        double image = owner.Icon is null ? 0 : Math.Round(ImageExtent * scale);
+        double arrow = Math.Round(ArrowWidth * scale) + (2 * Math.Round(ArrowPadding * scale));
+        return new Size((image + (ContentBorder * 2) + arrow) / scale, (image + (ContentBorder * 2)) / scale);
+    }
 
     protected override void OnAttachedToVisualTree(VisualTreeAttachmentEventArgs e)
     {
@@ -1283,23 +1407,29 @@ internal sealed class NativeToolStripDropDownButtonContent : Panel
         _image.IsVisible = _owner.Icon is not null;
         _image.Measure(new Size(ImageExtent, ImageExtent));
         _arrow.Measure(new Size(ArrowWidth, 3));
-        return GetPreferredSize(_owner);
+        return GetPreferredSize(_owner, WinFormsTextMeasurer.GetRenderScaling(this));
     }
 
     protected override Size ArrangeOverride(Size finalSize)
     {
-        int arrowAllocation = ArrowWidth + (ArrowPadding * 2);
-        int contentWidth = Math.Max(0, (int)finalSize.Width - arrowAllocation);
-        int x = ContentBorder + ((contentWidth - (ContentBorder * 2) - ImageExtent) / 2);
+        double scale = WinFormsTextMeasurer.GetRenderScaling(this);
+        int width = (int)Math.Round(finalSize.Width * scale);
+        int height = (int)Math.Round(finalSize.Height * scale);
+        int image = (int)Math.Round(ImageExtent * scale);
+        int arrow = (int)Math.Round(ArrowWidth * scale);
+        int arrowPadding = (int)Math.Round(ArrowPadding * scale);
+        int arrowAllocation = arrow + (arrowPadding * 2);
+        int contentWidth = Math.Max(0, width - arrowAllocation);
+        int x = ContentBorder + ((contentWidth - (ContentBorder * 2) - image) / 2);
         if (_owner.FlowDirection == FlowDirection.RightToLeft)
         {
             x += arrowAllocation;
         }
 
-        int y = ((int)finalSize.Height - ImageExtent) / 2;
-        _image.Arrange(_owner.Icon is null ? default : new Rect(x, y, ImageExtent, ImageExtent));
-        int arrowLeft = _owner.FlowDirection == FlowDirection.RightToLeft ? ArrowPadding : (int)finalSize.Width - arrowAllocation;
-        _arrow.Arrange(new Rect(arrowLeft, ((int)finalSize.Height / 2) - 1, ArrowWidth, 3));
+        int y = (height - image) / 2;
+        _image.Arrange(_owner.Icon is null ? default : new Rect(x / scale, y / scale, image / scale, image / scale));
+        int arrowLeft = _owner.FlowDirection == FlowDirection.RightToLeft ? arrowPadding : width - arrowAllocation;
+        _arrow.Arrange(new Rect(arrowLeft / scale, ((height / 2) - Math.Round(scale)) / scale, arrow / scale, 3));
         return finalSize;
     }
 

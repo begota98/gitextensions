@@ -127,6 +127,69 @@ public sealed class FileStatusListTests
 
     [AvaloniaTest]
     [NonParallelizable]
+    public void File_status_toolbar_should_measure_each_visible_item_at_the_native_device_pixel_size()
+    {
+        using AppSettingsTestScope settings = new();
+        using FileStatusList files = new() { CanUseFindInCommitFilesGitGrep = true };
+        files.Bind(static () => { }, canAutoRefresh: true);
+        StackPanel toolbar = files.FindControl<StackPanel>("Toolbar")!;
+        Control refresh = files.FindControl<Button>("btnRefresh")!;
+        Window window = new() { Width = 800, Height = 450, Content = files };
+        try
+        {
+            window.Show();
+            foreach ((double scale, int ordinaryWidth, int splitWidth, int dropdownWidth, int height) in new[]
+            {
+                (1.0, 23, 32, 29, 22), (1.25, 29, 39, 34, 24), (1.5, 34, 45, 42, 28), (1.0, 23, 32, 29, 22),
+            })
+            {
+                refresh.IsVisible = false;
+                window.SetRenderScaling(scale);
+                Dispatcher.UIThread.RunJobs();
+                window.UpdateLayout();
+                VerifyItems();
+                refresh.IsVisible = true;
+                Dispatcher.UIThread.RunJobs();
+                window.UpdateLayout();
+                VerifyItems();
+
+                void VerifyItems()
+                {
+                    double expectedX = 0;
+                    foreach (Control item in toolbar.Children.Where(item => item.IsVisible))
+                    {
+                        (item.TranslatePoint(default, toolbar)!.Value.X * scale).Should().BeApproximately(expectedX, 0.01);
+                        int expectedWidth = item switch
+                        {
+                            Separator => 6,
+                            IconSplitButton => splitWidth,
+                            IconDropDownButton => dropdownWidth,
+                            _ => ordinaryWidth,
+                        };
+                        (item.Bounds.Width * scale).Should().BeApproximately(expectedWidth, 0.01);
+                        (item.Bounds.Height * scale).Should().BeApproximately(item is Separator ? height + Math.Round(scale) + Math.Round(2 * scale) : height, 0.01);
+                        if (item is IconSplitButton split)
+                        {
+                            (split.DropDownButtonBounds.Width * scale).Should().BeApproximately(Math.Round(11 * scale), 0.01);
+                            (split.SplitterBounds.Width * scale).Should().BeApproximately(1, 0.01);
+                            (split.DropDownButtonBounds.X * scale).Should().BeApproximately(splitWidth - Math.Round(11 * scale), 0.01);
+                            Image icon = split.GetVisualDescendants().OfType<Image>().Single();
+                            (icon.Bounds.Width * scale).Should().BeApproximately(Math.Round(16 * scale), 0.01);
+                        }
+
+                        expectedX += expectedWidth;
+                    }
+                }
+            }
+        }
+        finally
+        {
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
     [TestCase("btnAsTree", "tsmiGroupByFilePathTree", true)]
     [TestCase("btnFindInFilesGitGrep", "tsmiFindUsingInputBox", false)]
     public void File_status_toolbar_popup_should_draw_the_original_checked_item(string ownerName, string itemName, bool hasIcon)
@@ -164,6 +227,68 @@ public sealed class FileStatusListTests
             window.Close();
             DiffListSortService.Instance.DiffListSorting = previousSort;
         }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase("btnSettings", "tsmiToolbar")]
+    [TestCase("btnFindInFilesGitGrep", "tsmiFindUsingOptions")]
+    public void File_status_submenus_should_keep_the_professional_renderer_and_size_their_own_rows(string buttonName, string parentName)
+    {
+        using AppSettingsTestScope settings = new();
+        using FileStatusList control = new() { CanUseFindInCommitFilesGitGrep = true };
+        control.Bind(() => { }, canAutoRefresh: true);
+        Window window = new() { Width = 900, Height = 600, Content = control };
+        window.Resources["GitExtensionsToolStripSeparatorUseSystemVisualStyle"] = true;
+        Control button = control.FindControl<Control>(buttonName)!;
+        MenuFlyout menu = (MenuFlyout)(button is SplitButton split ? split.Flyout : ((DropDownButton)button).Flyout)!;
+        try
+        {
+            window.Show();
+            menu.ShowAt(button);
+            Dispatcher.UIThread.RunJobs();
+            MenuItem parent = menu.Items.OfType<MenuItem>().Single(item => item.Name == parentName);
+            NativeToolStripDropDownMenuItem.GetUseSystemVisualStyle(parent).Should().BeFalse();
+            parent.IsSubMenuOpen = true;
+            Dispatcher.UIThread.RunJobs();
+
+            MenuItem[] rows = parent.Items.OfType<MenuItem>().ToArray();
+            rows.Should().NotBeEmpty();
+            rows[0].Bounds.Width.Should().BePositive();
+            rows[0].Bounds.Height.Should().BePositive();
+            NativeToolStripDropDownLayout.Group group = rows[0].GetValue(NativeFilterToolStripDropDownPanel.GroupProperty)!;
+            group.Should().NotBeNull().And.NotBeSameAs(parent.GetValue(NativeFilterToolStripDropDownPanel.GroupProperty));
+            rows.Should().OnlyContain(row => row.GetValue(NativeFilterToolStripDropDownPanel.GroupProperty) == group);
+            rows.Should().OnlyContain(row => row.Bounds.Width == rows[0].Bounds.Width && row.Bounds.Height == rows[0].Bounds.Height);
+            rows.Should().OnlyContain(row => !NativeToolStripDropDownMenuItem.GetUseSystemVisualStyle(row));
+
+            if (button is DropDownButton)
+            {
+                foreach (string name in new[] { "tsmiEditGitIgnore", "tmsiEditLocallyIgnoredFiles" })
+                {
+                    MenuItem edit = menu.Items.OfType<MenuItem>().Single(item => item.Name == name);
+                    edit.Icon.Should().BeOfType<Image>().Which.Source.Should().BeSameAs(Images.EditGitIgnore);
+                }
+
+                MenuItem icon = rows.First(row => row.Icon is Image && row.IsChecked);
+                MenuItem tick = rows.First(row => row.Icon is null && row.IsChecked);
+                Part<Border>(icon, "PART_NativeCheckBackground").IsVisible.Should().BeTrue();
+                Part<Border>(tick, "PART_NativeCheckBackground").IsVisible.Should().BeTrue();
+                Part<ContentControl>(icon, "PART_ToggleIconPresenter").IsVisible.Should().BeFalse();
+                Part<ContentControl>(icon, "PART_IconPresenter").IsVisible.Should().BeTrue();
+                Part<ContentControl>(tick, "PART_ToggleIconPresenter").IsVisible.Should().BeTrue();
+                Part<ContentPresenter>(tick, "PART_HeaderPresenter").TranslatePoint(default, tick)!.Value.X.Should()
+                    .Be(Part<ContentPresenter>(icon, "PART_HeaderPresenter").TranslatePoint(default, icon)!.Value.X);
+            }
+        }
+        finally
+        {
+            menu.Hide();
+            window.Close();
+        }
+
+        static T Part<T>(MenuItem item, string name) where T : Control
+            => item.GetVisualDescendants().OfType<T>().Single(part => part.Name == name && ReferenceEquals(part.TemplatedParent, item));
     }
 
     [AvaloniaTest]
@@ -2713,6 +2838,61 @@ public sealed class FileStatusListTests
         finally
         {
             host.SetValue(null, previousHost);
+            window.Close();
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase("revision")]
+    [TestCase("index")]
+    [TestCase("worktree")]
+    public async Task FileStatusList_should_scope_the_save_shortcut_to_exportable_files(string revision)
+    {
+        using AppSettingsTestScope settings = new();
+        using JoinableTaskContextTestScope context = new();
+        using GitModuleTestHelper repository = new(nameof(FileStatusListTests));
+        IStorageProvider storage = Substitute.For<IStorageProvider>();
+        storage.SaveFilePickerAsync(Arg.Any<FilePickerSaveOptions>()).Returns(Task.FromResult<IStorageFile?>(null));
+        IStorageProviderFactory factory = Substitute.For<IStorageProviderFactory>();
+        factory.CreateProvider(Arg.Any<TopLevel>()).Returns(storage);
+        using IDisposable locator = FileRevealTests.InstallStorageFactory(factory);
+        using ServiceContainer services = new();
+        GitExtensions.ServiceContainerRegistry.RegisterServices(services);
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(new GitUICommands(services, repository.Module));
+        using FileStatusList control = new() { UICommandsSource = source };
+        ObjectId selectedId = revision switch
+        {
+            "index" => ObjectId.IndexId,
+            "worktree" => ObjectId.WorkTreeId,
+            _ => ObjectId.Random(),
+        };
+        GitItemStatus file = new("selected.txt") { IsTracked = true, IsChanged = true };
+        control.SetDiffs(null, new GitRevision(selectedId), [file]);
+        Window window = new() { Width = 640, Height = 360, Content = control };
+        bool reachedParent = false;
+        window.KeyDown += (_, e) => reachedParent |= e.Key == Key.S && e.KeyModifiers == KeyModifiers.Control;
+        try
+        {
+            window.Show();
+            Dispatcher.UIThread.RunJobs();
+            control.SelectedGitItem = file;
+            control.Focus();
+            Dispatcher.UIThread.RunJobs();
+            control.IsKeyboardFocusWithin.Should().BeTrue();
+
+            window.KeyPress(Key.S, RawInputModifiers.Control, PhysicalKey.S, keySymbol: null);
+            window.KeyRelease(Key.S, RawInputModifiers.Control, PhysicalKey.S, keySymbol: null);
+            using CancellationTokenSource deadline = new(TimeSpan.FromSeconds(10));
+            await ThreadHelper.JoinPendingOperationsAsync(deadline.Token);
+
+            reachedParent.Should().Be(selectedId.IsArtificial, "FormCommit owns Ctrl+S for Stage All");
+            await storage.Received(selectedId.IsArtificial ? 0 : 1).SaveFilePickerAsync(Arg.Any<FilePickerSaveOptions>());
+            control.FindControl<ContextMenu>("ItemContextMenu")!.IsOpen.Should().BeFalse();
+        }
+        finally
+        {
             window.Close();
         }
     }

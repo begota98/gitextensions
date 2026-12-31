@@ -1,5 +1,4 @@
 using System.Diagnostics;
-using Avalonia.Controls;
 using GitCommands;
 using GitExtensions.Extensibility.Settings;
 using GitExtUtils.GitUI.Theming;
@@ -28,6 +27,7 @@ public partial class ColorsSettingsPage : SettingsPageWithHeader, IColorsSetting
         _NO_TRANSLATE_cbSelectTheme.SelectionChanged += ComboBoxTheme_SelectedIndexChanged;
         chkUseSystemVisualStyle.IsCheckedChanged += ChkUseSystemVisualStyle_CheckedChanged;
         chkColorblind.IsCheckedChanged += ChkColorblind_CheckedChanged;
+
         sbOpenThemeFolder.Click += SbOpenThemeFolder_Click;
         tsmiApplicationFolder.Click += tsmiApplicationFolder_Click;
         tsmiUserFolder.Click += tsmiUserFolder_Click;

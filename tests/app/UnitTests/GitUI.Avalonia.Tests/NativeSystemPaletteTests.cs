@@ -61,11 +61,13 @@ public sealed class NativeSystemPaletteTests
     [TestCase(false, "GitExtensionsNativeTreeSearchBackgroundBrush", KnownColor.Info, "#FFFFE1")]
     [TestCase(false, "GitExtensionsNativeTreeSearchForegroundBrush", KnownColor.InfoText, "#000000")]
     [TestCase(false, "GitExtensionsNativeTreeDefaultBackgroundBrush", KnownColor.Window, "#FFFFFF")]
+    [TestCase(false, "GitExtensionsNativeDisabledNumberEditBackgroundBrush", KnownColor.Control, "#F0F0F0")]
     [TestCase(false, "GitExtensionsNativeDisabledGutterBackgroundBrush", KnownColor.InactiveBorder, "#F4F7FC")]
     [TestCase(false, "GitExtensionsNativeGrayTextBrush", KnownColor.GrayText, "#6D6D6D")]
     [TestCase(true, "GitExtensionsNativeTreeSearchBackgroundBrush", KnownColor.Info, "#50503C")]
     [TestCase(true, "GitExtensionsNativeTreeSearchForegroundBrush", KnownColor.InfoText, "#BEBEBE")]
     [TestCase(true, "GitExtensionsNativeTreeDefaultBackgroundBrush", KnownColor.Window, "#323232")]
+    [TestCase(true, "GitExtensionsNativeDisabledNumberEditBackgroundBrush", KnownColor.Window, "#323232")]
     [TestCase(true, "GitExtensionsNativeDisabledGutterBackgroundBrush", KnownColor.InactiveBorder, "#3C3F41")]
     [TestCase(true, "GitExtensionsNativeGrayTextBrush", KnownColor.GrayText, "#969696")]
     public void Raw_system_consumers_should_not_take_the_custom_css_override(bool dark, string key, KnownColor sourceColor, string expected)
@@ -83,19 +85,28 @@ public sealed class NativeSystemPaletteTests
                 [KnownColor.Info] = DrawingColor.Magenta,
                 [KnownColor.InfoText] = DrawingColor.Cyan,
                 [KnownColor.Window] = DrawingColor.Lime,
+                [KnownColor.Control] = DrawingColor.Coral,
                 [KnownColor.InactiveBorder] = DrawingColor.Red,
                 [KnownColor.GrayText] = DrawingColor.Yellow,
             },
             new ThemeId("native-system-consumers-custom"));
         try
         {
-            AvaloniaThemeResources.Apply(application, new ThemeSettings(theme, Theme.Default, ThemeVariations.None, useSystemVisualStyle: false));
+            // Reproduce the raw light palette from the original renderer capture on every host.
+            ThemeSettings settings = new(theme, Theme.Default, ThemeVariations.None, useSystemVisualStyle: false);
+            AvaloniaThemeResources.ApplyPalette(application, settings, lightToolStripHighlight: null);
             ((ISolidColorBrush)resources[key]!).Color.Should().Be(Color.Parse(expected));
             ((ISolidColorBrush)resources["GitExtensionsKnownColorGrayTextBrush"]!).Color.Should().Be(Colors.Yellow);
             DrawingColor native = AvaloniaThemeResources.ResolveNativeSystemColor(dark, sourceColor);
             Color.FromArgb(native.A, native.R, native.G, native.B).Should().Be(Color.Parse(expected));
             ((ISolidColorBrush)resources["GitExtensionsWindowBackgroundBrush"]!).Color.Should().Be(Colors.Lime,
                 "the raw source boundary does not disable configurable control colors");
+            ((ISolidColorBrush)resources["GitExtensionsNativeCheckedListSelectionBackgroundBrush"]!).Color.Should()
+                .Be(Color.Parse(dark ? "#2864B4" : "#0078D7"));
+            ((ISolidColorBrush)resources["GitExtensionsNativeCheckedListSelectionForegroundBrush"]!).Color.Should()
+                .Be(dark ? Colors.Black : Colors.White);
+            ((ISolidColorBrush)resources["GitExtensionsNativeCheckedListDisabledSelectionBackgroundBrush"]!).Color.Should()
+                .Be(Color.Parse(dark ? "#3C3F41" : "#F4F7FC"));
             ((ISolidColorBrush)resources["GitExtensionsNativeToolStripSplitProfessionalSelectedBrush"]!).Color.Should()
                 .Be(Color.Parse(dark ? "#2F4159" : "#B3D7F2"));
             ((ISolidColorBrush)resources["GitExtensionsNativeToolStripSplitProfessionalPressedBrush"]!).Color.Should()

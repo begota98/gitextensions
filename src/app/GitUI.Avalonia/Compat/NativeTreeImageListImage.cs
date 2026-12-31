@@ -15,26 +15,30 @@ namespace GitUI.Compat;
 internal sealed class NativeTreeImageListImage : IImage
 {
     private static readonly ConditionalWeakTable<Bitmap, NativeTreeImageListImage> _cache = new();
+    private static readonly ConditionalWeakTable<Bitmap, Dictionary<(int Pixels, bool Padded, bool Tab), NativeTreeImageListImage>> _scaled = new();
+    private readonly Bitmap _source;
     private readonly WriteableBitmap _bitmap;
     private readonly ConcurrentDictionary<Color, Lazy<WriteableBitmap>> _opaqueVariants = new();
     private readonly ConcurrentQueue<Color> _opaqueVariantOrder = new();
     private readonly NativeTreeImageListImage? _original;
     private readonly Func<Color?>? _getBackdrop;
 
-    private NativeTreeImageListImage(Bitmap original)
+    private NativeTreeImageListImage(Bitmap original, Bitmap? sourceBitmap = null, bool tab = false)
     {
+        _source = sourceBitmap ?? original;
         AlphaFormat sourceAlpha = original.AlphaFormat ?? AlphaFormat.Premul;
         using WriteableBitmap source = new(original.PixelSize, original.Dpi, PixelFormat.Bgra8888, sourceAlpha);
         using ILockedFramebuffer sourceBuffer = source.Lock();
         original.CopyPixels(sourceBuffer);
         _bitmap = new WriteableBitmap(original.PixelSize, original.Dpi, PixelFormat.Bgra8888, AlphaFormat.Premul);
         using ILockedFramebuffer destination = _bitmap.Lock();
-        Transform(sourceBuffer, destination);
+        Transform(sourceBuffer, destination, tab);
     }
 
     private NativeTreeImageListImage(NativeTreeImageListImage original, Func<Color?> getBackdrop)
     {
         _original = original;
+        _source = original._source;
         _bitmap = original._bitmap;
         _getBackdrop = getBackdrop;
     }
@@ -51,6 +55,7 @@ internal sealed class NativeTreeImageListImage : IImage
         // again when only the caption changes. Vector images have no original ImageList path.
         return original switch
         {
+            ScaledImage scaled => Create(scaled.Original),
             NativeTreeImageListImage native => native._original ?? native,
             Bitmap bitmap => _cache.GetValue(bitmap, static value => new NativeTreeImageListImage(value)),
             _ => original,
@@ -62,13 +67,83 @@ internal sealed class NativeTreeImageListImage : IImage
             ? new NativeTreeImageListImage(native, getBackdrop)
             : original;
 
+    internal static IImage Scale(IImage original, int pixels, bool padded, bool tab)
+    {
+        Bitmap? source = original is NativeTreeImageListImage native ? native._source : original as Bitmap;
+        if (source is null || source.PixelSize != new PixelSize(16, 16))
+        {
+            return original;
+        }
+
+        // Only layout on the UI thread populates this cache. Drop references, never an active render lease.
+        Dictionary<(int Pixels, bool Padded, bool Tab), NativeTreeImageListImage> variants = _scaled.GetOrCreateValue(source);
+        if (!variants.TryGetValue((pixels, padded, tab), out NativeTreeImageListImage? atlas))
+        {
+            if (variants.Count >= 4)
+            {
+                variants.Clear();
+            }
+
+            atlas = ScaleBitmap(source, pixels, padded, tab);
+            variants.Add((pixels, padded, tab), atlas);
+        }
+
+        return new ScaledImage(original, atlas);
+    }
+
+    private static NativeTreeImageListImage ScaleBitmap(Bitmap source, int pixels, bool padded, bool tab)
+    {
+        if (source is AssociatedFileBitmap file && !padded && !tab)
+        {
+            using WriteableBitmap icon = new(new PixelSize(pixels, pixels), source.Dpi, PixelFormat.Bgra8888, AlphaFormat.Premul);
+            file.ScaleTo(icon);
+            return new NativeTreeImageListImage(icon, source);
+        }
+
+        // GDI+ samples transparent pixels outside the PNG. Give the Skia sampler a transparent border.
+        using RenderTargetBitmap border = new(new PixelSize(18, 18));
+        using (DrawingContext context = border.CreateDrawingContext())
+        {
+            context.DrawImage(source, new Rect(1, 1, 16, 16));
+        }
+
+        // RepoObjectsTree scales the entire 16 by 18 ImageList slot. FileStatusList.Scale sizes the
+        // icon separately. The native color mask is applied to the result of the bilinear draw.
+        double scaleX = pixels / 16d;
+        int slotHeight = pixels * 18 / 16;
+        double scaleY = padded ? slotHeight / 18d : scaleX;
+        double top = padded ? (slotHeight - pixels) / 2 : scaleX;
+        using RenderTargetBitmap scaled = new(new PixelSize(pixels, pixels));
+        using (DrawingContext context = scaled.CreateDrawingContext())
+        using (context.PushRenderOptions(new RenderOptions { BitmapInterpolationMode = BitmapInterpolationMode.MediumQuality }))
+        {
+            context.DrawImage(border, new Rect(
+                ((1 - scaleX) / 2) - scaleX, ((1 - scaleY) / 2) - top, 18 * scaleX, 18 * scaleY));
+        }
+
+        return new NativeTreeImageListImage(scaled, source, tab);
+    }
+
     public void Draw(DrawingContext context, Rect sourceRect, Rect destRect)
+        => Draw(context, sourceRect, destRect, _getBackdrop);
+
+    private void Draw(DrawingContext context, Rect sourceRect, Rect destRect, Func<Color?>? getBackdrop)
     {
         NativeTreeImageListImage original = _original ?? this;
-        Bitmap image = _getBackdrop?.Invoke() is Color { A: byte.MaxValue } backdrop
+        Bitmap image = getBackdrop?.Invoke() is Color { A: byte.MaxValue } backdrop
             ? original.GetOpaqueVariant(backdrop)
             : original._bitmap;
         ((IImage)image).Draw(context, sourceRect, destRect);
+    }
+
+    internal sealed class ScaledImage(IImage original, NativeTreeImageListImage atlas) : IImage
+    {
+        internal IImage Original { get; } = original;
+
+        public Size Size => Original.Size;
+
+        public void Draw(DrawingContext context, Rect sourceRect, Rect destRect)
+            => atlas.Draw(context, sourceRect * (atlas.Size.Width / Size.Width), destRect, (Original as NativeTreeImageListImage)?._getBackdrop);
     }
 
     private WriteableBitmap GetOpaqueVariant(Color backdrop)
@@ -116,7 +191,7 @@ internal sealed class NativeTreeImageListImage : IImage
         return bitmap;
     }
 
-    private static unsafe void Transform(ILockedFramebuffer source, ILockedFramebuffer destination)
+    private static unsafe void Transform(ILockedFramebuffer source, ILockedFramebuffer destination, bool tab)
     {
         for (int y = 0; y < source.Size.Height; y++)
         {
@@ -130,7 +205,9 @@ internal sealed class NativeTreeImageListImage : IImage
                 converted[3] = alpha;
                 for (int channel = 0; channel < 3; channel++)
                 {
-                    converted[channel] = ConvertChannel(pixel[channel], alpha, source.AlphaFormat);
+                    // Native scaled tab headers apply alpha once more when painting their ImageList.
+                    byte masked = ConvertChannel(pixel[channel], alpha, source.AlphaFormat);
+                    converted[channel] = tab ? (byte)(((masked * alpha) + 127) / 255) : masked;
                 }
             }
         }

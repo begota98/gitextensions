@@ -1,6 +1,9 @@
 using Avalonia;
 using Avalonia.Automation;
+using Avalonia.Automation.Peers;
+using Avalonia.Automation.Provider;
 using Avalonia.Controls;
+using Avalonia.Controls.Presenters;
 using Avalonia.Controls.Primitives;
 using Avalonia.Headless;
 using Avalonia.Headless.NUnit;
@@ -193,6 +196,44 @@ public sealed class FileStatusListFamilyTests
         {
             AppSettings.SerializedHotkeys.Value = serializedHotkeys!;
         }
+    }
+
+    [AvaloniaTest]
+    public void FileStatusList_should_reload_context_menu_gestures_for_the_active_tab()
+    {
+        IHotkeySettingsLoader loader = Substitute.For<IHotkeySettingsLoader>();
+        loader.LoadHotkeys(RevisionDiffControl.HotkeySettingsName).Returns(
+        [
+            Shortcut(RevisionDiffControl.Command.FindInCommitFilesUsingGitGrep_DiffTab, WinFormsShims.Keys.F8),
+            Shortcut(RevisionDiffControl.Command.FindInCommitFilesUsingGitGrep_FileTreeTab, WinFormsShims.Keys.F9),
+            Shortcut(RevisionDiffControl.Command.OpenInVisualStudio, WinFormsShims.Keys.F10),
+            Shortcut(RevisionDiffControl.Command.AddFileToGitIgnore, WinFormsShims.Keys.F11),
+        ]);
+        IGitUICommands commands = Substitute.For<IGitUICommands>();
+        commands.GetService(typeof(IHotkeySettingsLoader)).Returns(loader);
+        IGitUICommandsSource source = Substitute.For<IGitUICommandsSource>();
+        source.UICommands.Returns(commands);
+        using FileStatusList control = new() { UICommandsSource = source };
+        MenuItem grep = control.FindControl<MenuItem>("tsmiOpenFindInCommitFilesGitGrepDialog")!;
+        MenuItem save = control.FindControl<MenuItem>("tsmiSaveAs")!;
+
+        control.ReloadHotkeys();
+        grep.InputGesture.Should().Be(new KeyGesture(Key.F8));
+        save.InputGesture.Should().Be(new KeyGesture(Key.S, KeyModifiers.Control));
+        control.FindControl<MenuItem>("tsmiOpenInVisualStudio")!.InputGesture.Should().Be(new KeyGesture(Key.F10));
+        control.FindControl<MenuItem>("tsmiAddFileToGitIgnore")!.InputGesture.Should().Be(new KeyGesture(Key.F11));
+
+        control.SetDiffs([], isFileTreeMode: true);
+        control.ReloadHotkeys();
+        grep.InputGesture.Should().Be(new KeyGesture(Key.F9));
+
+        loader.LoadHotkeys(RevisionDiffControl.HotkeySettingsName).Returns(Array.Empty<HotkeyCommand>());
+        control.ReloadHotkeys();
+        grep.InputGesture.Should().BeNull();
+        save.InputGesture.Should().Be(new KeyGesture(Key.S, KeyModifiers.Control));
+
+        static HotkeyCommand Shortcut(RevisionDiffControl.Command command, WinFormsShims.Keys key)
+            => new((int)command, command.ToString()) { KeyData = key };
     }
 
     [AvaloniaTest]
@@ -481,6 +522,13 @@ public sealed class FileStatusListFamilyTests
             ClickMenuItem(collapseAll);
             root.IsExpanded.Should().BeFalse();
 
+            ClickMenuItem(expandAll);
+            tree.SelectedItems.Add(root.Items[0]);
+            tree.SelectedItems.Cast<object>().Should().HaveCount(2);
+            ClickMenuItem(collapseAll);
+            root.IsExpanded.Should().BeFalse();
+            tree.SelectedItems.Cast<object>().Should().ContainSingle().Which.Should().BeSameAs(root.DataContext);
+
             window.UpdateLayout();
             TextBox filter = control.FindControl<ComboBox>("cboFilterComboBox")!.GetVisualDescendants()
                 .OfType<TextBox>().Single(item => item.Name == "PART_EditableTextBox");
@@ -704,6 +752,435 @@ public sealed class FileStatusListFamilyTests
     }
 
     [AvaloniaTest]
+    [TestCase(DiffListSortType.FilePath, true)]
+    [TestCase(DiffListSortType.FilePath, false)]
+    [TestCase(DiffListSortType.FilePathFlat, false)]
+    public void FileStatusList_should_include_the_label_margins_and_row_height_in_tree_selection(
+        DiffListSortType sortType, bool isFileTreeMode)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.TruncatePathMethod.Value = TruncatePathMethod.None;
+        DiffListSortType originalSort = DiffListSortService.Instance.DiffListSorting;
+        using FileStatusList control = new() { GroupByRevision = !isFileTreeMode };
+        Window window = new() { Width = 500, Height = 320, Content = control };
+        try
+        {
+            DiffListSortService.Instance.DiffListSorting = sortType;
+            window.Show();
+            GitItemStatus first = new("src/first.txt") { IsTracked = true, IsChanged = true };
+            GitItemStatus last = new("src/last.txt") { IsTracked = true, IsChanged = true };
+            control.SetDiffs([new FileStatusWithDescription(null, new GitRevision(ObjectId.Random()), "Files", [first, last])], isFileTreeMode);
+            Dispatcher.UIThread.RunJobs();
+            control.SelectFileOrFolder(RelativePath.From(last.Name)).Should().BeTrue();
+            window.UpdateLayout();
+
+            TreeView tree = control.FindControl<TreeView>(isFileTreeMode ? "tvFiles" : "tvDiffFiles")!;
+            TextBlock label = tree.GetVisualDescendants().OfType<TextBlock>()
+                .Single(text => AutomationProperties.GetName(text)?.EndsWith("last.txt", StringComparison.Ordinal) == true);
+            ContentPresenter header = label.GetVisualAncestors().OfType<ContentPresenter>()
+                .First(presenter => presenter.Name == "PART_HeaderPresenter");
+            Border row = header.GetVisualAncestors().OfType<Border>().First(border => border.Name == "PART_LayoutRoot");
+            Thickness padding = WinFormsTextMeasurer.GetTextRendererPadding(tree);
+            label.Padding.Should().Be(padding);
+            Rect bounds = header.Bounds;
+            Point point = label.TranslatePoint(new Point(label.Bounds.Width - (padding.Right / 2), label.Bounds.Height / 2), window)!.Value;
+            window.MouseMove(point);
+            window.MouseDown(point, MouseButton.Left);
+            try
+            {
+                window.UpdateLayout();
+                tree.IsKeyboardFocusWithin.Should().BeTrue();
+                label.FindAncestorOfType<TreeViewItem>()!.IsSelected.Should().BeTrue();
+                CheckTreeIcon(header, "NativeTreeSelectionBackground", "NativeTreeSelectionBorder");
+                header.Bounds.Should().Be(bounds);
+                header.Bounds.Height.Should().Be(row.Bounds.Height);
+                double end = label.TranslatePoint(default, header)!.Value.X + padding.Left + label.TextLayout.WidthIncludingTrailingWhitespace;
+                (header.Bounds.Width - end).Should().BeApproximately(padding.Right, 1);
+            }
+            finally
+            {
+                window.MouseUp(point, MouseButton.Left);
+            }
+        }
+        finally
+        {
+            window.Close();
+            DiffListSortService.Instance.DiffListSorting = originalSort;
+        }
+    }
+
+    [AvaloniaTest]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void FileStatusList_should_paint_only_the_caret_icon_across_selection_and_focus_changes(bool isFileTreeMode)
+    {
+        using AppSettingsTestScope settings = new();
+        DiffListSortType originalSort = DiffListSortService.Instance.DiffListSorting;
+        using FileStatusList control = new() { SelectionMode = SelectionMode.Multiple };
+        TextBox editor = new();
+        DockPanel.SetDock(editor, Dock.Bottom);
+        Window window = new() { Width = 500, Height = 320, Content = new DockPanel { Children = { editor, control } } };
+        try
+        {
+            DiffListSortService.Instance.DiffListSorting = DiffListSortType.FilePath;
+            window.Show();
+            editor.Focus().Should().BeTrue();
+            GitItemStatus first = new("first.txt") { IsTracked = true, IsChanged = true };
+            GitItemStatus last = new("last.txt") { IsTracked = true, IsChanged = true };
+            control.SetDiffs([new FileStatusWithDescription(null, new GitRevision(ObjectId.Random()), "Files", [first, last])], isFileTreeMode);
+            control.SelectFileOrFolder(RelativePath.From(last.Name)).Should().BeTrue();
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+
+            TreeView tree = control.FindControl<TreeView>(isFileTreeMode ? "tvFiles" : "tvDiffFiles")!;
+            ContentPresenter firstHeader = Header(first);
+            ContentPresenter lastHeader = Header(last);
+            TreeViewItem firstRow = firstHeader.FindAncestorOfType<TreeViewItem>()!;
+            TreeViewItem lastRow = lastHeader.FindAncestorOfType<TreeViewItem>()!;
+            Point origin = firstHeader.TranslatePoint(default, window)!.Value;
+            window.MouseMove(new Point(origin.X + 8, origin.Y + 8));
+            window.UpdateLayout();
+            firstRow.IsPointerOver.Should().BeTrue();
+            CheckTreeIcon(firstHeader, "PanelBackground", "PanelBackground");
+            CheckTreeIcon(lastHeader, "NativeTreeInactiveSelectionBackground", "NativeTreeInactiveSelectionBorder");
+
+            tree.SelectedItems!.Add(firstRow.DataContext!);
+            firstRow.Focus().Should().BeTrue();
+            window.UpdateLayout();
+            firstRow.IsSelected.Should().BeTrue();
+            lastRow.IsSelected.Should().BeTrue();
+            CheckTreeIcon(firstHeader, "NativeTreeSelectionBackground", "NativeTreeSelectionBorder");
+            CheckTreeIcon(lastHeader, "PanelBackground", "PanelBackground");
+            tree.TryFindResource("GitExtensionsHighlightBackgroundBrush", tree.ActualThemeVariant, out object? highlight).Should().BeTrue();
+            firstHeader.Background.Should().BeSameAs(highlight);
+            lastHeader.Background.Should().BeSameAs(highlight);
+            firstHeader.TranslatePoint(default, window).Should().Be(origin);
+
+            editor.Focus().Should().BeTrue();
+            CheckTreeIcon(firstHeader, "NativeTreeInactiveSelectionBackground", "NativeTreeInactiveSelectionBorder");
+            CheckTreeIcon(lastHeader, "PanelBackground", "PanelBackground");
+            control.SelectFileOrFolder(RelativePath.From(last.Name)).Should().BeTrue();
+            window.UpdateLayout();
+            editor.IsFocused.Should().BeTrue();
+            CheckTreeIcon(firstHeader, "PanelBackground", "PanelBackground");
+            CheckTreeIcon(lastHeader, "NativeTreeInactiveSelectionBackground", "NativeTreeInactiveSelectionBorder");
+
+            control.ClearSelected();
+            window.UpdateLayout();
+            firstRow.IsSelected.Should().BeFalse();
+            lastRow.IsSelected.Should().BeFalse();
+            CheckTreeIcon(firstHeader, "PanelBackground", "PanelBackground");
+            CheckTreeIcon(lastHeader, "NativeTreeInactiveSelectionBackground", "NativeTreeInactiveSelectionBorder");
+
+            control.SelectedGitItems = [first, last];
+            lastRow.Focus().Should().BeTrue();
+            editor.Focus().Should().BeTrue();
+            CheckTreeIcon(lastHeader, "NativeTreeInactiveSelectionBackground", "NativeTreeInactiveSelectionBorder");
+            control.SelectedGitItems = [first, last];
+            window.UpdateLayout();
+            CheckTreeIcon(firstHeader, "NativeTreeInactiveSelectionBackground", "NativeTreeInactiveSelectionBorder");
+            CheckTreeIcon(lastHeader, "PanelBackground", "PanelBackground");
+
+            ContentPresenter Header(GitItemStatus item)
+                => tree.GetVisualDescendants().OfType<TextBlock>()
+                    .Single(text => AutomationProperties.GetName(text) == item.Name)
+                    .GetVisualAncestors().OfType<ContentPresenter>().First(header => header.Name == "PART_HeaderPresenter");
+        }
+        finally
+        {
+            window.Close();
+            DiffListSortService.Instance.DiffListSorting = originalSort;
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase(false)]
+    [TestCase(true)]
+    public void FileStatusList_should_move_selection_and_caret_together_when_a_folder_collapses(bool isFileTreeMode)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.FileStatusMergeSingleItemWithFolder.Value = false;
+        DiffListSortType originalSort = DiffListSortService.Instance.DiffListSorting;
+        using FileStatusList control = new() { SelectionMode = SelectionMode.Multiple };
+        TextBox editor = new();
+        DockPanel.SetDock(editor, Dock.Bottom);
+        Window window = new() { Width = 500, Height = 320, Content = new DockPanel { Children = { editor, control } } };
+        try
+        {
+            DiffListSortService.Instance.DiffListSorting = DiffListSortType.FilePath;
+            GitItemStatus first = new("src/sub/first.txt") { IsTracked = true, IsChanged = true };
+            GitItemStatus last = new("src/sub/last.txt") { IsTracked = true, IsChanged = true };
+            GitItemStatus outside = new("src/other.txt") { IsTracked = true, IsChanged = true };
+            control.SetDiffs([new FileStatusWithDescription(null, new GitRevision(ObjectId.IndexId), string.Empty, [first, last, outside])], isFileTreeMode);
+            window.Show();
+            control.SelectFileOrFolder(RelativePath.From(last.Name)).Should().BeTrue();
+            Layout();
+
+            TreeView tree = control.FindControl<TreeView>(isFileTreeMode ? "tvFiles" : "tvDiffFiles")!;
+            TreeViewItem leaf = (TreeViewItem)tree.TreeContainerFromItem(tree.SelectedItem!)!;
+            TreeViewItem folder = leaf.FindAncestorOfType<TreeViewItem>()!;
+            NativeTreeExpander arrow = folder.GetVisualDescendants().OfType<NativeTreeExpander>()
+                .Single(button => button.TemplatedParent == folder);
+            arrow.IsEffectivelyVisible.Should().BeTrue();
+            Click(Header(leaf));
+            control.SelectedGitItems.Should().Equal(last);
+            TextBlock caption = Header(folder).GetVisualDescendants().OfType<TextBlock>().Single();
+            Point point = caption.TranslatePoint(new Rect(caption.Bounds.Size).Center, window)!.Value;
+            window.MouseMove(point);
+            Layout();
+            caption.IsPointerOver.Should().BeTrue();
+            caption.TextDecorations.Should().BeNullOrEmpty();
+            Click(arrow);
+            folder.IsExpanded.Should().BeFalse();
+            tree.SelectedItem.Should().BeSameAs(folder.DataContext);
+            tree.SelectedItems.Cast<object>().Should().ContainSingle();
+            folder.IsSelected.Should().BeTrue();
+            folder.IsKeyboardFocusWithin.Should().BeTrue();
+            leaf.IsKeyboardFocusWithin.Should().BeFalse();
+            control.SelectedGitItems.Should().BeEquivalentTo([first, last]);
+
+            ContentPresenter label = Header(folder);
+            CheckTreeIcon(label, "NativeTreeSelectionBackground", "NativeTreeSelectionBorder");
+            tree.TryFindResource("GitExtensionsHighlightBackgroundBrush", tree.ActualThemeVariant, out object? highlight).Should().BeTrue();
+            label.Background.Should().BeSameAs(highlight, "the collapsed folder's caption is selected along with its icon");
+
+            window.MouseMove(point);
+            Layout();
+            caption.TextDecorations.Should().BeNullOrEmpty();
+            leaf.IsEffectivelyVisible.Should().BeFalse();
+            IExpandCollapseProvider provider = (IExpandCollapseProvider)ControlAutomationPeer.CreatePeerForElement(folder)!;
+            provider.Expand();
+            Layout();
+            tree.SelectedItem.Should().BeSameAs(folder.DataContext);
+            leaf.IsEffectivelyVisible.Should().BeTrue();
+            leaf.IsSelected.Should().BeFalse();
+            CheckTreeIcon(Header(leaf), "PanelBackground", "PanelBackground");
+
+            tree.SelectedItems.Add(leaf.DataContext);
+            leaf.Focus().Should().BeTrue();
+            editor.Focus().Should().BeTrue();
+            tree.SelectedItems.Cast<object>().Should().HaveCount(2);
+            tree.SelectedItem.Should().BeSameAs(folder.DataContext);
+            CheckTreeIcon(Header(leaf), "NativeTreeInactiveSelectionBackground", "NativeTreeInactiveSelectionBorder");
+            provider.Collapse();
+            Layout();
+            leaf.IsEffectivelyVisible.Should().BeFalse();
+            editor.IsFocused.Should().BeTrue();
+            tree.SelectedItems.Cast<object>().Should().ContainSingle().Which.Should().BeSameAs(folder.DataContext);
+            CheckTreeIcon(label, "NativeTreeInactiveSelectionBackground", "NativeTreeInactiveSelectionBorder");
+            tree.TryFindResource("GitExtensionsInactiveSelectionBackgroundBrush", tree.ActualThemeVariant, out object? inactive).Should().BeTrue();
+            label.Background.Should().BeSameAs(inactive);
+
+            provider.Expand();
+            Layout();
+            CheckTreeIcon(Header(leaf), "PanelBackground", "PanelBackground");
+            folder.Focus(NavigationMethod.Directional).Should().BeTrue();
+            window.KeyPress(Key.Left, RawInputModifiers.None, PhysicalKey.ArrowLeft, keySymbol: null);
+            window.KeyRelease(Key.Left, RawInputModifiers.None, PhysicalKey.ArrowLeft, keySymbol: null);
+            Layout();
+            folder.IsExpanded.Should().BeFalse();
+            folder.IsKeyboardFocusWithin.Should().BeTrue();
+            leaf.IsEffectivelyVisible.Should().BeFalse();
+            tree.SelectedItem.Should().BeSameAs(folder.DataContext);
+            CheckTreeIcon(label, "NativeTreeSelectionBackground", "NativeTreeSelectionBorder");
+
+            TreeViewItem root = folder.FindAncestorOfType<TreeViewItem>()!;
+            Click(Header(root));
+            root.IsSelected.Should().BeTrue();
+            CheckTreeIcon(Header(root), "NativeTreeSelectionBackground", "NativeTreeSelectionBorder");
+            provider.Expand();
+            Layout();
+            folder.IsExpanded.Should().BeTrue();
+            tree.SelectedItem.Should().BeSameAs(root.DataContext);
+            CheckTreeIcon(Header(root), "NativeTreeSelectionBackground", "NativeTreeSelectionBorder");
+            CheckTreeIcon(label, "PanelBackground", "PanelBackground");
+            editor.Focus().Should().BeTrue();
+            provider.Collapse();
+            Layout();
+            folder.IsExpanded.Should().BeFalse();
+            editor.IsFocused.Should().BeTrue();
+            tree.SelectedItem.Should().BeSameAs(root.DataContext);
+            CheckTreeIcon(Header(root), "NativeTreeInactiveSelectionBackground", "NativeTreeInactiveSelectionBorder");
+            CheckTreeIcon(label, "PanelBackground", "PanelBackground");
+
+            // A plain pointer press on a file expander also selects its folder.
+            Click(arrow);
+            folder.IsExpanded.Should().BeTrue();
+            tree.SelectedItem.Should().BeSameAs(folder.DataContext);
+            CheckTreeIcon(Header(root), "PanelBackground", "PanelBackground");
+            CheckTreeIcon(label, "NativeTreeSelectionBackground", "NativeTreeSelectionBorder");
+            Click(Header(root));
+            root.IsSelected.Should().BeTrue();
+            editor.Focus().Should().BeTrue();
+            Click(arrow);
+            folder.IsExpanded.Should().BeFalse();
+            tree.SelectedItem.Should().BeSameAs(folder.DataContext);
+            CheckTreeIcon(Header(root), "PanelBackground", "PanelBackground");
+            CheckTreeIcon(label, "NativeTreeSelectionBackground", "NativeTreeSelectionBorder");
+        }
+        finally
+        {
+            window.Close();
+            DiffListSortService.Instance.DiffListSorting = originalSort;
+        }
+
+        return;
+
+        void Click(Control target)
+        {
+            Point point = target.TranslatePoint(new Rect(target.Bounds.Size).Center, window)!.Value;
+            window.MouseMove(point);
+            window.MouseDown(point, MouseButton.Left);
+            window.MouseUp(point, MouseButton.Left);
+            Layout();
+        }
+
+        static ContentPresenter Header(TreeViewItem row) => row.GetVisualDescendants().OfType<ContentPresenter>()
+            .Single(presenter => presenter.Name == "PART_HeaderPresenter" && presenter.TemplatedParent == row);
+
+        void Layout()
+        {
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+        }
+    }
+
+    [AvaloniaTest]
+    [NonParallelizable]
+    [TestCase(false, false)]
+    [TestCase(true, true)]
+    public void FileStatusList_should_move_an_unselected_caret_out_of_a_collapsed_folder(bool isFileTreeMode, bool leaveFilePane)
+    {
+        using AppSettingsTestScope settings = new();
+        AppSettings.FileStatusMergeSingleItemWithFolder.Value = false;
+        DiffListSortType originalSort = DiffListSortService.Instance.DiffListSorting;
+        using FileStatusList control = new() { SelectionMode = SelectionMode.Multiple };
+        TextBox editor = new();
+        DockPanel.SetDock(editor, Dock.Bottom);
+        Window window = new() { Width = 500, Height = 320, Content = new DockPanel { Children = { editor, control } } };
+        try
+        {
+            DiffListSortService.Instance.DiffListSorting = DiffListSortType.FilePath;
+            GitItemStatus first = new("src/sub/first.txt") { IsTracked = true, IsChanged = true };
+            GitItemStatus last = new("src/sub/last.txt") { IsTracked = true, IsChanged = true };
+            GitItemStatus outside = new("src/other.txt") { IsTracked = true, IsChanged = true };
+            control.SetDiffs([new FileStatusWithDescription(null, new GitRevision(ObjectId.IndexId), string.Empty, [first, last, outside])], isFileTreeMode);
+            window.Show();
+            control.SelectFileOrFolder(RelativePath.From(last.Name)).Should().BeTrue();
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+
+            TreeView tree = control.FindControl<TreeView>(isFileTreeMode ? "tvFiles" : "tvDiffFiles")!;
+            TreeViewItem leaf = (TreeViewItem)tree.TreeContainerFromItem(tree.SelectedItem!)!;
+            TreeViewItem folder = leaf.FindAncestorOfType<TreeViewItem>()!;
+            control.SelectFileOrFolder(RelativePath.From(outside.Name)).Should().BeTrue();
+            window.UpdateLayout();
+            TreeViewItem other = (TreeViewItem)tree.TreeContainerFromItem(tree.SelectedItem!)!;
+            NativeTreeExpander arrow = folder.GetVisualDescendants().OfType<NativeTreeExpander>()
+                .Single(button => button.TemplatedParent == folder);
+
+            IExpandCollapseProvider provider = (IExpandCollapseProvider)ControlAutomationPeer.CreatePeerForElement(folder)!;
+            Click(Header(leaf));
+            Click(Header(other), RawInputModifiers.Control);
+            control.SelectedGitItems.Should().BeEquivalentTo([last, outside]);
+            Click(Header(leaf), RawInputModifiers.Control);
+            leaf.IsSelected.Should().BeFalse();
+            control.SelectedGitItems.Should().Equal(outside);
+            CheckTreeIcon(Header(leaf), "NativeTreeSelectionBackground", "NativeTreeSelectionBorder");
+            CheckTreeIcon(Header(other), "PanelBackground", "PanelBackground");
+            CollapseAndReopen();
+            (control.SelectNextItem(backwards: false, loop: false)?.Item).Should().BeSameAs(first);
+            Dispatcher.UIThread.RunJobs();
+
+            // The caret can also be outside while a selected file is under the folder.
+            control.SelectFileOrFolder(RelativePath.From(last.Name)).Should().BeTrue();
+            Click(Header(other), RawInputModifiers.Control);
+            control.SelectedGitItems.Should().BeEquivalentTo([last, outside]);
+            CheckTreeIcon(Header(other), "NativeTreeSelectionBackground", "NativeTreeSelectionBorder");
+            CollapseAndReopen();
+
+            // Ctrl-clicking the only selection clears the label but leaves the native caret.
+            control.SelectFileOrFolder(RelativePath.From(last.Name)).Should().BeTrue();
+            leaf.Focus().Should().BeTrue();
+            Click(Header(leaf), RawInputModifiers.Control);
+            tree.SelectedItems.Cast<object>().Should().BeEmpty();
+            CheckTreeIcon(Header(leaf), "NativeTreeSelectionBackground", "NativeTreeSelectionBorder");
+            CollapseAndReopen();
+
+            void CollapseAndReopen()
+            {
+                if (leaveFilePane)
+                {
+                    editor.Focus().Should().BeTrue();
+                    provider.Collapse();
+                }
+                else
+                {
+                    Click(arrow);
+                }
+
+                Dispatcher.UIThread.RunJobs();
+                window.UpdateLayout();
+                folder.IsExpanded.Should().BeFalse();
+                leaf.IsEffectivelyVisible.Should().BeFalse();
+                editor.IsFocused.Should().Be(leaveFilePane);
+                folder.IsKeyboardFocusWithin.Should().Be(!leaveFilePane);
+                tree.SelectedItems.Cast<object>().Should().ContainSingle().Which.Should().BeSameAs(folder.DataContext);
+                control.SelectedGitItems.Should().BeEquivalentTo([first, last]);
+                string role = leaveFilePane ? "NativeTreeInactiveSelection" : "NativeTreeSelection";
+                CheckTreeIcon(Header(folder), role + "Background", role + "Border");
+                CheckTreeIcon(Header(other), "PanelBackground", "PanelBackground");
+
+                provider.Expand();
+                Dispatcher.UIThread.RunJobs();
+                window.UpdateLayout();
+                folder.IsExpanded.Should().BeTrue();
+                tree.SelectedItem.Should().BeSameAs(folder.DataContext);
+                leaf.IsSelected.Should().BeFalse();
+                CheckTreeIcon(Header(leaf), "PanelBackground", "PanelBackground");
+            }
+        }
+        finally
+        {
+            window.Close();
+            DiffListSortService.Instance.DiffListSorting = originalSort;
+        }
+
+        return;
+
+        void Click(Control target, RawInputModifiers modifiers = RawInputModifiers.None)
+        {
+            Point point = target.TranslatePoint(new Rect(target.Bounds.Size).Center, window)!.Value;
+            window.MouseMove(point);
+            window.MouseDown(point, MouseButton.Left, modifiers);
+            window.MouseUp(point, MouseButton.Left, modifiers);
+            Dispatcher.UIThread.RunJobs();
+            window.UpdateLayout();
+        }
+
+        static ContentPresenter Header(TreeViewItem row) => row.GetVisualDescendants().OfType<ContentPresenter>()
+            .Single(presenter => presenter.Name == "PART_HeaderPresenter" && presenter.TemplatedParent == row);
+    }
+
+    private static void CheckTreeIcon(ContentPresenter header, string background, string border)
+    {
+        Border field = header.GetVisualDescendants().OfType<Border>().Single(item => item.Classes.Contains("filestatus-icon"));
+        Image image = field.Child.Should().BeOfType<Image>().Which;
+        image.TranslatePoint(default, header)!.Value.X.Should().Be(1);
+        field.Bounds.Width.Should().Be(20);
+        field.Bounds.Height.Should().Be(header.Bounds.Height);
+        field.Background.Should().BeAssignableTo<ISolidColorBrush>().Which.Color.Should().Be(Resolve(background));
+        field.BorderBrush.Should().BeAssignableTo<ISolidColorBrush>().Which.Color.Should().Be(Resolve(border));
+
+        Color Resolve(string role)
+        {
+            header.TryFindResource($"GitExtensions{role}Brush", header.ActualThemeVariant, out object? brush).Should().BeTrue();
+            return brush.Should().BeAssignableTo<ISolidColorBrush>().Which.Color;
+        }
+    }
+
+    [AvaloniaTest]
     [TestCase(DiffListSortType.FilePathFlat, false, "lstFiles", TruncatePathMethod.TrimStart)]
     [TestCase(DiffListSortType.FilePath, false, "tvDiffFiles", TruncatePathMethod.TrimStart)]
     [TestCase(DiffListSortType.FilePath, true, "tvFiles", TruncatePathMethod.TrimStart)]
@@ -743,6 +1220,13 @@ public sealed class FileStatusListFamilyTests
 
             Resize(250);
             ReadLabelText(row).Should().Contain("new.txt").And.Contain("...").And.NotContain(originalDirectory);
+            if (presentation is TreeView)
+            {
+                ScrollContentPresenter viewport = row.FindAncestorOfType<ScrollContentPresenter>()!;
+                double available = viewport.Bounds.Width - row.TranslatePoint(default, viewport)!.Value.X;
+                row.Bounds.Width.Should().BeLessThanOrEqualTo(Math.Ceiling(available),
+                    "the shortened label and both glyph margins must fit the visible viewport");
+            }
 
             control.SelectedGitItem.Should().BeSameAs(rename);
 
