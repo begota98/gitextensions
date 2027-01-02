@@ -190,6 +190,14 @@ internal static class InputAccessibility
                 if (item.TabIndex is int tabIndex)
                 {
                     KeyboardNavigation.SetTabIndex(control, tabIndex);
+
+                    // WinForms compares TabIndex among siblings. Keep nested Designer indices
+                    // local so the editable child of a composite cannot jump ahead of its parent.
+                    if (control is Panel or HeaderedContentControl or UserControl
+                        && !control.IsSet(KeyboardNavigation.TabNavigationProperty))
+                    {
+                        KeyboardNavigation.SetTabNavigation(control, KeyboardNavigationMode.Local);
+                    }
                 }
 
                 if (item.IsTabStop is bool isTabStop && control is not RadioButton)
@@ -207,6 +215,7 @@ internal static class InputAccessibility
         foreach (RadioButton radioButton in fields.Values.OfType<RadioButton>().Distinct())
         {
             ApplyRadioButtonTabStop(radioButton);
+            radioButton.AddHandler(InputElement.KeyDownEvent, HandleRadioButtonKey, RoutingStrategies.Tunnel);
             radioButton.IsCheckedChanged += (_, _) => ApplyRadioButtonTabStop(radioButton);
         }
 
@@ -232,6 +241,61 @@ internal static class InputAccessibility
 
     private static void ApplyRadioButtonTabStop(RadioButton radioButton)
         => KeyboardNavigation.SetIsTabStop(radioButton, radioButton.IsChecked == true);
+
+    internal static void SelectAdjacentTab(this TabControl tabControl, bool forward)
+    {
+        TabItem[] tabs = [.. tabControl.Items.OfType<TabItem>().Where(tab => tab.IsVisible)];
+        if (tabs.Length == 0)
+        {
+            return;
+        }
+
+        int selectedIndex = Array.IndexOf(tabs, tabControl.SelectedItem);
+        if (selectedIndex < 0)
+        {
+            selectedIndex = forward ? -1 : 0;
+        }
+
+        IFocusManager? focusManager = TopLevel.GetTopLevel(tabControl)?.FocusManager;
+        IInputElement? previousFocus = tabControl.IsKeyboardFocusWithin ? focusManager?.GetFocusedElement() : null;
+        int offset = forward ? 1 : -1;
+        TabItem next = tabs[(selectedIndex + offset + tabs.Length) % tabs.Length];
+        tabControl.SelectedItem = next;
+
+        // WinForms retains focus on the tab pane when selection replaces the focused page.
+        if (previousFocus is not null
+            && (!tabControl.IsKeyboardFocusWithin || ReferenceEquals(focusManager?.GetFocusedElement(), previousFocus)))
+        {
+            next.Focus(NavigationMethod.Directional);
+        }
+    }
+
+    private static void HandleRadioButtonKey(object? sender, KeyEventArgs e)
+    {
+        // WinForms arrow navigation includes unchecked radio siblings before the next enabled field.
+        if (e.KeyModifiers != KeyModifiers.None || e.Key is not (Key.Left or Key.Right or Key.Up or Key.Down)
+            || sender is not RadioButton { Parent: { } parent } button)
+        {
+            return;
+        }
+
+        InputElement[] siblings = [.. parent.GetLogicalChildren().OfType<InputElement>()
+            .Where(item => item is { Focusable: true, IsEffectivelyVisible: true, IsEffectivelyEnabled: true })
+            .OrderBy(item => item.TabIndex)];
+        int index = Array.IndexOf(siblings, button);
+        if (index < 0 || siblings.Length < 2)
+        {
+            return;
+        }
+
+        int step = e.Key is Key.Down or Key.Right ? 1 : -1;
+        InputElement next = siblings[(index + step + siblings.Length) % siblings.Length];
+        e.Handled = next.Focus(NavigationMethod.Directional);
+        if (e.Handled && next is RadioButton radioButton)
+        {
+            radioButton.IsChecked = true;
+        }
+    }
 
     internal static bool IsActionable(Control control)
         => control is Button

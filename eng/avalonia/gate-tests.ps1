@@ -1,4 +1,23 @@
 # parity-scaffolding: Keep the original test runs alongside a consolidated TRX for composition.
+# Scope blame to the gate's dotnet test invocations. Dedicated headless children launch their own vstest.
+$hangBlame = @('--blame-hang-timeout', '5m', '--blame-hang-dump-type', 'mini')
+
+function Assert-NoTestHostAbort([string]$Log, [string]$ResultsDirectory) {
+    # Parallel partitions share the results directory. Follow only this host's attachment ID,
+    # including when Linux copied the results from a temporary directory on ext4.
+    $pattern = '[\\/]([a-f0-9-]{36})[\\/](Sequence_[a-f0-9]{32}\.xml)\s*$'
+    foreach ($line in Select-String -LiteralPath $Log -Pattern $pattern) {
+        $attachment = $line.Matches[0].Groups
+        $sequence = Join-Path $ResultsDirectory $attachment[1].Value $attachment[2].Value
+        if (!(Test-Path -LiteralPath $sequence -PathType Leaf)) { continue }
+        $tests = ([xml][IO.File]::ReadAllText($sequence)).TestSequence.Test
+        $active = @($tests | Where-Object Completed -EQ 'False' | ForEach-Object Name)
+        if ($active.Count) {
+            throw "VSTest aborted during $($active -join ', '). See $sequence and the attachments beside it."
+        }
+    }
+}
+
 function Merge-TestResults([string]$Destination, [string[]]$Sources, [switch]$Retry) {
     $document = [xml][IO.File]::ReadAllText($Sources[0])
     $run = $document.TestRun
@@ -138,10 +157,16 @@ function Invoke-WslScript([string]$Name, [string]$Body) {
     # A CR after a Bash export becomes part of its value, so normalize generated wrappers.
     $Body = $Body.Replace("`r`n", "`n")
     $script = Join-Path $runDirectory "$Name.sh"
-    [IO.File]::WriteAllText($script, "#!/usr/bin/env bash`nset -euo pipefail`n$Body`n", [Text.UTF8Encoding]::new($false))
+    [IO.File]::WriteAllText($script, "#!/usr/bin/env bash`nset -euo pipefail`nexport GITEXTENSIONS_GATE_BLAME='$hangBlame'`n$Body`n", [Text.UTF8Encoding]::new($false))
     # A login shell, because dotnet is only on PATH through the user's profile.
-    & wsl.exe -d Ubuntu -- bash -l (ConvertTo-WslPath $script) *> (Join-Path $runDirectory "$Name.log")
-    return $LASTEXITCODE
+    $log = Join-Path $runDirectory "$Name.log"
+    & wsl.exe -d Ubuntu -- bash -l (ConvertTo-WslPath $script) *> $log
+    $exitCode = $LASTEXITCODE
+    if ($exitCode) {
+        $results = if ($Name -in 'flatpak', 'flatpak-routes') { Join-Path $runDirectory 'flatpak-smoke/flatpak/routes' } else { $runDirectory }
+        Assert-NoTestHostAbort $log $results
+    }
+    return $exitCode
 }
 
 function Assert-PlatformCoverage([string]$Prefix) {
@@ -159,6 +184,7 @@ function Invoke-WindowsHost([string]$Name, [string]$Project, [string]$TestFilter
     $adapterArguments = @('--', 'NUnit.AssemblySelectLimit=100000')
     $log = Join-Path $runDirectory "$Name.log"
     $arguments = @('test', $Project, '--no-build', '--no-restore', '--filter', $TestFilter, '--logger', "trx;LogFileName=$Name.trx", '--results-directory', $runDirectory)
+    $arguments += $hangBlame
     if ($Avalonia) { $arguments += '-p:BuildAvalonia=true' }
     if ($Coverage) {
         $adapterArguments += 'NUnit.NumberOfTestWorkers=0'
@@ -173,6 +199,7 @@ function Invoke-WindowsHost([string]$Name, [string]$Project, [string]$TestFilter
         $env:TEMP = $testTemp.FullName
         $env:TMP = $testTemp.FullName
         $exitCode = Invoke-Dotnet $log ($arguments + $adapterArguments)
+        if ($exitCode) { Assert-NoTestHostAbort $log $runDirectory }
         if ($Coverage -and !$exitCode) { Assert-PlatformCoverage $prefix }
     }
     finally {
@@ -207,13 +234,13 @@ bash '$(ConvertTo-WslPath $repo)/eng/avalonia/wsl-gate.sh' $Mode $quoted
 function Invoke-LinuxToolHost([string]$Name, [string]$Project, [string]$Selection) {
     $options = if ($Selection) { "--no-build --filter '" + $Selection.Replace("'", "'\''") + "'" }
     Invoke-WslScript $Name @"
-output=`$(mktemp -d)
+output=`$(mktemp -d "`$HOME/src/ge-tests.XXXXXXXX")
 trap 'cp -a "`$output/." "$(ConvertTo-WslPath $runDirectory)/" && rm -r -- "`$output"' EXIT
-bash '$(ConvertTo-WslPath $repo)/eng/avalonia/wsl-gate.sh' test-project '$Project' $options -m:1 -v:minimal --logger 'trx;LogFileName=$Name.trx' --results-directory "`$output" -- NUnit.AssemblySelectLimit=100000
+bash '$(ConvertTo-WslPath $repo)/eng/avalonia/wsl-gate.sh' test-project '$Project' $options -m:1 -v:minimal --logger 'trx;LogFileName=$Name.trx' --results-directory "`$output" $hangBlame -- NUnit.AssemblySelectLimit=100000
 "@
 }
 
-function Assert-ConfinedRoutes([string]$AppId) {
+function Assert-ConfinedRoutes([string]$AppId, [string]$TestFilter) {
     $routes = Join-Path $runDirectory 'flatpak-smoke/flatpak/routes'
     Assert-PlatformCoverage (Join-Path $routes 'flatpak-coverage')
     if ((Get-Content -LiteralPath (Join-Path $routes 'app-id.txt') -Raw).Trim() -cne $AppId) {
@@ -221,7 +248,17 @@ function Assert-ConfinedRoutes([string]$AppId) {
     }
     $result = Read-Trx (Join-Path $routes 'flatpak.trx') 0
     Assert-Tests $result 0 0
-    $cases = ([xml](Get-Content -LiteralPath (Join-Path $routes 'flatpak.trx') -Raw)).TestRun.Results.UnitTestResult
+    $run = ([xml](Get-Content -LiteralPath (Join-Path $routes 'flatpak.trx') -Raw)).TestRun
+    $cases = $run.Results.UnitTestResult
+    if ($TestFilter) {
+        # Mandatory smoke cases alone cannot satisfy a requested route.
+        $passedIds = @($cases | Where-Object outcome -EQ 'Passed' | ForEach-Object testId)
+        $names = @($run.TestDefinitions.UnitTest | Where-Object { $_.id -in $passedIds } |
+            ForEach-Object { "$($_.TestMethod.className).$($_.TestMethod.name)" })
+        foreach ($token in ($TestFilter -split '\|' -replace '^FullyQualifiedName~')) {
+            if (!($names -like "*$token*")) { throw "No passing packaged Flatpak route for $token" }
+        }
+    }
     $required = @{
         FormProcess_should_honor_the_Flatpak_terminal_setting = 2
         Flatpak_checklist_should_accept_bundled_Git_without_an_override = 1
@@ -239,13 +276,13 @@ function Assert-ConfinedRoutes([string]$AppId) {
     return $result
 }
 
-function Invoke-FlatpakRoutes {
+function Invoke-FlatpakRoutes([string]$TestFilter) {
     $runtimeEvidence = ConvertTo-WslPath (Join-Path $runDirectory 'flatpak-smoke')
     $exitCode = Invoke-WslScript 'flatpak-routes' @"
 export GITEXTENSIONS_RUNTIME_EVIDENCE=`$(mktemp -d)
 trap 'cp -a "`$GITEXTENSIONS_RUNTIME_EVIDENCE" "$runtimeEvidence" && rm -r -- "`$GITEXTENSIONS_RUNTIME_EVIDENCE"' EXIT
-bash '$(ConvertTo-WslPath $repo)/eng/avalonia/wsl-gate.sh' flatpak-routes
+bash '$(ConvertTo-WslPath $repo)/eng/avalonia/wsl-gate.sh' flatpak-routes '$TestFilter'
 "@
     if ($exitCode -ne 0) { throw "Flatpak routes failed (exit $exitCode)" }
-    Assert-ConfinedRoutes 'com.github.gitextensions.GitExtensions.Avalonia.P83Smoke'
+    Assert-ConfinedRoutes 'com.github.gitextensions.GitExtensions.Avalonia.P83Smoke' $TestFilter
 }

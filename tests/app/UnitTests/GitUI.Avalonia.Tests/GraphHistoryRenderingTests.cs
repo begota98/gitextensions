@@ -357,7 +357,7 @@ public sealed class GraphHistoryRenderingTests
             grid.CancelBackgroundTasks();
             window.Close();
             Dispatcher.UIThread.RunJobs();
-            using CancellationTokenSource cancellation = new(TimeSpan.FromSeconds(10));
+            using CancellationTokenSource cancellation = new(TestTimeouts.Operation);
             await ThreadHelper.JoinPendingOperationsAsync(cancellation.Token);
         }
     }
@@ -483,9 +483,12 @@ public sealed class GraphHistoryRenderingTests
             grid?.GetNativeTestAccessor().SetRevisions([]);
             window?.Close();
             Dispatcher.UIThread.RunJobs();
-            using CancellationTokenSource cancellation = new(TimeSpan.FromSeconds(10));
+            using CancellationTokenSource cancellation = new(TestTimeouts.Operation);
             await ThreadHelper.JoinPendingOperationsAsync(cancellation.Token);
             Dispatcher.UIThread.RunJobs();
+
+            // Stop the grid's repository watchers before the repository is deleted.
+            ((IDisposable?)grid)?.Dispose();
             Trace.Listeners.Remove(trace);
             AppSettings.RevisionGraphShowArtificialCommits.Value = previousArtificial;
             AppSettings.RenderGraphWithDiagonals.Value = previousDiagonals;

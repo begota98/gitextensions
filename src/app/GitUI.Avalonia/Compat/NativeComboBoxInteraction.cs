@@ -7,6 +7,7 @@ using Avalonia.Interactivity;
 using Avalonia.LogicalTree;
 using Avalonia.Threading;
 using Avalonia.VisualTree;
+using GitUI.UserControls;
 
 namespace GitUI.Compat;
 
@@ -21,6 +22,7 @@ internal sealed class NativeComboBoxInteraction : AvaloniaObject
         InputElement.PointerReleasedEvent.AddClassHandler<ComboBox>(OnPointerReleased, RoutingStrategies.Tunnel);
         InputElement.IsPointerOverProperty.Changed.AddClassHandler<ComboBoxItem>(OnItemPointerOverChanged);
         ItemsControl.ItemsSourceProperty.Changed.AddClassHandler<ComboBox>(OnItemsSourceChanged);
+        ComboBox.TextProperty.Changed.AddClassHandler<ComboBox>(OnTextChanged);
         ComboBox.IsDropDownOpenProperty.Changed.AddClassHandler<ComboBox>((comboBox, _) =>
         {
             // Closing a native popup can detach the hovered item before it receives PointerExited.
@@ -60,6 +62,9 @@ internal sealed class NativeComboBoxInteraction : AvaloniaObject
         };
     }
 
+    internal static bool HasOpenEditableDropDown(Window owner)
+        => owner.GetVisualDescendants().OfType<ComboBox>().Any(comboBox => comboBox is { IsEditable: true, IsDropDownOpen: true });
+
     internal static void AddLeaveHandler(ComboBox comboBox, EventHandler<FocusChangedEventArgs> handler)
     {
         comboBox.LostFocus += (_, e) =>
@@ -81,6 +86,20 @@ internal sealed class NativeComboBoxInteraction : AvaloniaObject
         if (ItemsControl.ItemsControlFromItemContainer(item) is ComboBox comboBox && GetOpenOnPress(comboBox))
         {
             comboBox.Classes.Set("gitextensions-combo-row-hover", item.IsPointerOver);
+        }
+    }
+
+    private static void OnTextChanged(ComboBox comboBox, AvaloniaPropertyChangedEventArgs change)
+    {
+        // Avalonia rematches edits to the first case-insensitive item, even after selecting an exact Git ref or Unix path.
+        // CaseSensitiveComboBox corrects the index on validation so it can select the completed text.
+        if (comboBox is { IsEditable: true, Text: string text, SelectedItem: string selected } and not CaseSensitiveComboBox && selected != text)
+        {
+            int exact = comboBox.Items.IndexOf(text);
+            if (exact >= 0)
+            {
+                comboBox.SetCurrentValue(ComboBox.SelectedIndexProperty, exact);
+            }
         }
     }
 

@@ -676,6 +676,112 @@ public sealed class WindowAndDialogBaseTests
     }
 
     [AvaloniaTest]
+    [TestCase(false, false, WindowState.Minimized)]
+    [TestCase(true, true, WindowState.Minimized)]
+    [TestCase(true, false, WindowState.Normal)]
+    public void Activation_should_restore_only_an_unowned_minimized_form_when_configured(bool restore, bool owned, WindowState expected)
+    {
+        using AppSettingsTestScope settings = new();
+        GitCommands.AppSettings.WorkaroundActivateFromMinimize.Value = restore;
+        using LifecycleForm owner = new();
+        using LifecycleForm form = new();
+        if (owned)
+        {
+            owner.Show();
+            form.Show(owner);
+        }
+        else
+        {
+            form.Show();
+        }
+
+        form.RaiseNativeActivation(active: false);
+        form.WindowState = WindowState.Minimized;
+        form.WindowState.Should().Be(WindowState.Minimized);
+
+        form.RaiseNativeActivation(active: true);
+
+        form.WindowState.Should().Be(expected);
+    }
+
+    [Test]
+    public Task Base_window_should_take_its_taskbar_default_from_the_forms_open_at_construction()
+        => DedicatedHeadlessTestSession.RunAsync(() =>
+        {
+            // A first window requires a fresh process, including the headless window registry.
+            ApplicationForms.GetWindows().Should().BeEmpty();
+            using LifecycleForm first = new();
+            first.ShowInTaskbar.Should().BeTrue();
+            first.Show();
+
+            using LifecycleForm second = new();
+            second.ShowInTaskbar.Should().BeFalse();
+            first.Close();
+            second.ShowInTaskbar.Should().BeFalse();
+
+            using LifecycleForm next = new();
+            next.ShowInTaskbar.Should().BeTrue();
+
+            return Task.CompletedTask;
+        });
+
+    [AvaloniaTest]
+    public void Base_window_should_not_close_or_invoke_a_disabled_dialog_button([Values] bool disableParent)
+    {
+        Button accept = new() { IsEnabled = disableParent };
+        Button cancel = new() { IsEnabled = disableParent };
+        using LifecycleForm form = new()
+        {
+            Content = new StackPanel { IsEnabled = !disableParent, Children = { accept, cancel } },
+            AcceptButton = accept,
+            CancelButton = cancel
+        };
+        int clicks = 0;
+        accept.Click += (_, _) => clicks++;
+        cancel.Click += (_, _) => clicks++;
+        form.Show();
+
+        form.KeyPress(Key.Enter, RawInputModifiers.None, PhysicalKey.Enter, keySymbol: null);
+        form.KeyPress(Key.Escape, RawInputModifiers.None, PhysicalKey.Escape, keySymbol: null);
+
+        clicks.Should().Be(0);
+        form.IsVisible.Should().BeTrue();
+    }
+
+    [AvaloniaTest]
+    public void Escape_should_leave_a_modal_form_without_a_cancel_action_open()
+    {
+        using LifecycleForm owner = new();
+        using ModalForm dialog = new();
+        owner.Show();
+        bool openAfterEscape = false;
+        Dispatcher.UIThread.Post(() =>
+        {
+            dialog.PressKey(Key.Escape, PhysicalKey.Escape);
+            openAfterEscape = dialog.IsVisible;
+            if (openAfterEscape)
+            {
+                dialog.Close();
+            }
+        });
+
+        dialog.ShowDialog(owner).Should().Be(DialogResult.Cancel);
+        openAfterEscape.Should().BeTrue();
+    }
+
+    [AvaloniaTest]
+    public void Escape_should_leave_a_modeless_form_without_a_cancel_action_open()
+    {
+        using LifecycleForm form = new();
+        form.Show();
+
+        form.KeyPress(Key.Escape, RawInputModifiers.None, PhysicalKey.Escape, keySymbol: null);
+
+        form.IsVisible.Should().BeTrue();
+        form.DialogResult.Should().Be(DialogResult.None);
+    }
+
+    [AvaloniaTest]
     public void Base_window_should_route_default_and_cancel_buttons_and_preserve_logical_size_across_DPI_changes()
     {
         MockForm form = new(enablePositionRestore: false)

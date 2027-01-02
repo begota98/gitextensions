@@ -8,6 +8,8 @@ source_root="$(cd -- "$script_dir/../.." && pwd -P)"
 mirror_parent="${GITEXTENSIONS_WSL_MIRROR_PARENT:-$HOME/src}"
 mirror_root="${GITEXTENSIONS_WSL_MIRROR:-$mirror_parent/gitextensions-wsl}"
 marker_name="gitextensions-wsl-mirror-source"
+read -r -a hang_blame <<< "${GITEXTENSIONS_GATE_BLAME:-}"
+unset GITEXTENSIONS_GATE_BLAME
 evidence_root="${GITEXTENSIONS_RUNTIME_EVIDENCE:-$source_root/eng/avalonia/parity-evidence/P0.6}"
 
 usage()
@@ -21,7 +23,7 @@ Usage:
   eng/avalonia/wsl-gate.sh gate <dotnet-test-filter>
   eng/avalonia/wsl-gate.sh runtime
   eng/avalonia/wsl-gate.sh flatpak
-  eng/avalonia/wsl-gate.sh flatpak-routes
+  eng/avalonia/wsl-gate.sh flatpak-routes [additional-smoke-filter]
   eng/avalonia/wsl-gate.sh all <dotnet-test-filter>
   eng/avalonia/wsl-gate.sh run <command> [arguments...]
 
@@ -156,7 +158,7 @@ run_tests()
 
     # eng/avalonia/gate.ps1 reads these results back through the Windows mount.
     if [[ -n "${GITEXTENSIONS_GATE_RESULTS:-}" ]]; then
-        output="$(mktemp -d)"
+        output="$(mktemp -d "$mirror_parent/ge-tests.XXXXXXXX")"
         trap 'cp -a "$output/." "$GITEXTENSIONS_GATE_RESULTS/" && rm -r -- "$output"' EXIT
         results=(--logger "trx;LogFileName=${GITEXTENSIONS_GATE_TRX:-linux-focused.trx}" --results-directory "$output")
         if [[ "${GE_COLLECT_PLATFORM_COVERAGE:-0}" == 1 ]]; then
@@ -172,7 +174,7 @@ run_tests()
         -m:1 \
         --no-restore \
         -v:minimal \
-        "$@" "${results[@]}" \
+        "$@" "${results[@]}" "${hang_blame[@]}" \
         -- "${adapter[@]}"
 )
 
@@ -259,7 +261,7 @@ run_flatpak_routes()
         Missing_git_find_action_should StartPushDialog_should_pull Selected_line_patch_failures_should
         Git_tools_folder_input_should Filtered_HEAD_should_place_art
     )
-    if [[ ${3:-} == smoke ]]; then selectors=(); fi
+    if [[ -n ${3:-} ]]; then selectors=(); fi
     selectors+=(BundledFontTests FormCommit_should_resolve_the_bundled_message_font Diff_margin_should_match_WinForms_two_column_geometry
         FormProcess_should_honor_the_Flatpak_terminal_setting
         Flatpak_checklist_should_accept_bundled_Git_without_an_override
@@ -269,6 +271,7 @@ run_flatpak_routes()
     local filter
     printf -v filter 'FullyQualifiedName~%s|' "${selectors[@]}"
     filter=${filter%|}
+    if [[ -n ${3:-} && $3 != smoke ]]; then filter+="|($3)"; fi
     cd "$mirror_root"
     # /tmp is private to Flatpak. Keep the SDK and results on the native build filesystem.
     local scratch
@@ -288,12 +291,15 @@ run_flatpak_routes()
         test "$FLATPAK_ID" = "$1"
         printf "%s\n" "$FLATPAK_ID" > "$2/app-id.txt"
         export PATH="$HOME/.dotnet:$PATH"
+        results=$2
+        filter=$3
+        shift 3
         dotnet test tests/app/UnitTests/GitUI.Avalonia.Tests/GitUI.Avalonia.Tests.csproj \
             --no-build --no-restore -p:BuildAvalonia=true -m:1 -v:minimal \
-            --filter "$3" --logger "trx;LogFileName=flatpak.trx" --results-directory "$2" \
-            "-p:PlatformCoverage=$2/flatpak-coverage" --environment "GE_PLATFORM_COVERAGE=$2/flatpak-coverage" \
-            -- NUnit.AssemblySelectLimit=100000 NUnit.NumberOfTestWorkers=0 NUnit.WorkDirectory="$2"
-        ' routes "$app_id" "$scratch/results" "$filter"
+            --filter "$filter" --logger "trx;LogFileName=flatpak.trx" --results-directory "$results" "$@" \
+            "-p:PlatformCoverage=$results/flatpak-coverage" --environment "GE_PLATFORM_COVERAGE=$results/flatpak-coverage" \
+            -- NUnit.AssemblySelectLimit=100000 NUnit.NumberOfTestWorkers=0 NUnit.WorkDirectory="$results"
+        ' routes "$app_id" "$scratch/results" "$filter" "${hang_blame[@]}"
 )
 
 run_flatpak_smoke()
@@ -361,9 +367,9 @@ case "$command_name" in
         run_in_test_temp run_runtime_smokes
         ;;
     flatpak-routes)
-        [[ $# -eq 1 ]] || { usage >&2; exit 2; }
+        [[ $# -le 2 ]] || { usage >&2; exit 2; }
         sync_source
-        run_flatpak_routes "${GITEXTENSIONS_FLATPAK_APP_ID:-com.github.gitextensions.GitExtensions.Avalonia.P83Smoke}" "$evidence_root/flatpak/routes"
+        run_flatpak_routes "${GITEXTENSIONS_FLATPAK_APP_ID:-com.github.gitextensions.GitExtensions.Avalonia.P83Smoke}" "$evidence_root/flatpak/routes" "${2:-}"
         ;;
     flatpak)
         [[ $# -eq 1 ]] || { usage >&2; exit 2; }

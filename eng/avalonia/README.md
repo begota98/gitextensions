@@ -95,6 +95,12 @@ plus the WinForms solution only when a changed path can affect it. `Exit` forces
 adds the whole test assembly, the Linux inventory comparison and the runtime smokes. A receipt
 names what it did not cover, such as native captures, Flatpak and macOS.
 
+The gate runs the Windows and Linux test hosts with VSTest hang blame. After five minutes
+without test progress, VSTest collects mini dumps and stops the host. The failed leg names
+the active cases from its own `Sequence_*.xml`. Look beside that file in the run directory
+for the dumps. A case active at the time of the stall may be waiting on work from another
+case. Keep dumps local. Nested headless processes retain their own deadlines.
+
 The commands below are the underlying steps, useful when one leg needs direct attention.
 
 P0.6 keeps the Windows checkout authoritative while building and testing from a native-ext4
@@ -106,8 +112,12 @@ sudo apt-get update
 sudo apt-get install libice6 libsm6 libfontconfig1 libwayland-client0 libxkbcommon0 libegl1 \
   rsync lsof weston wayland-utils xserver-xephyr x11-apps x11-utils xdotool imagemagick iproute2 \
   sway wl-clipboard xclip \
-  flatpak flatpak-builder dbus-bin python3-gi
+  flatpak flatpak-builder dbus-bin python3-gi at-spi2-core xdg-desktop-portal-gtk
 ```
+
+The GTK portal check reads the focused location field and selected folder over the isolated
+AT-SPI bus. Its `picker-windows.txt` lists the visited dialogs and any windows still visible
+when a picker fails.
 
 ```powershell
 .\eng\avalonia\windows-runtime-smoke.ps1
